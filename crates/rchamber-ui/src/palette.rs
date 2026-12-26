@@ -83,6 +83,10 @@ enum PaletteCommand {
         root: PathBuf,
         branch: String,
     },
+    NewWorktree,
+    MoveSessionToWorktree,
+    RunOnSeveralModels,
+    OpenRunOverview,
 }
 
 #[derive(Clone, Debug)]
@@ -1560,6 +1564,34 @@ fn action_entries(
     } else {
         entries.retain(|entry| !is_secondary(entry));
     }
+    entries.push(Entry {
+        label: "New worktree…".into(),
+        detail: "create a Git worktree in a local repository".into(),
+        icon: Icon::Branch,
+        shortcut: None,
+        command: PaletteCommand::NewWorktree,
+    });
+    entries.push(Entry {
+        label: "Move session to worktree…".into(),
+        detail: "move the open idle session into a new worktree".into(),
+        icon: Icon::Branch,
+        shortcut: None,
+        command: PaletteCommand::MoveSessionToWorktree,
+    });
+    entries.push(Entry {
+        label: "Run on several models…".into(),
+        detail: "start a parallel run group on several models".into(),
+        icon: Icon::Layers,
+        shortcut: None,
+        command: PaletteCommand::RunOnSeveralModels,
+    });
+    entries.push(Entry {
+        label: "Open run overview".into(),
+        detail: "parallel runs: keep one, archive, fuse final answers".into(),
+        icon: Icon::Layers,
+        shortcut: None,
+        command: PaletteCommand::OpenRunOverview,
+    });
     rank_entries(entries, needle, has_query, limit)
 }
 
@@ -2101,6 +2133,19 @@ fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) 
         PaletteCommand::CheckoutBranch { root, branch } => {
             checkout_branch(app, ctx, &root, &branch)
         }
+        PaletteCommand::NewWorktree => crate::worktrees::open_create(app),
+        PaletteCommand::MoveSessionToWorktree => {
+            if let Some(id) = app.model.active_id().map(str::to_string) {
+                crate::worktrees::open_for_session(app, &id);
+            } else {
+                app.model.toast(
+                    rchamber_app::ToastKind::Info,
+                    "Open an idle session first, then move it to a worktree.",
+                );
+            }
+        }
+        PaletteCommand::RunOnSeveralModels => crate::runs::open_launch(app),
+        PaletteCommand::OpenRunOverview => crate::runs::open_overview(app),
     }
 }
 

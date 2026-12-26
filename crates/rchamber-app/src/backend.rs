@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rchamber_api::ProbeStatus;
@@ -204,6 +204,10 @@ struct Inner {
     known_sessions: HashMap<String, IndexedSession>,
     /// Number of background search-index tasks currently running.
     search_active: Arc<AtomicUsize>,
+    /// Cancellation flags for in-flight parallel run launches, keyed by group.
+    multi_cancels: HashMap<String, Arc<AtomicBool>>,
+    /// Cancellation flags for in-flight fusion requests, keyed by request id.
+    fuse_cancels: HashMap<u64, Arc<AtomicBool>>,
 }
 
 /// Decrements the active search task counter when a background task exits.
@@ -542,6 +546,8 @@ impl Inner {
             next_search_flush: None,
             known_sessions: HashMap::new(),
             search_active: Arc::new(AtomicUsize::new(0)),
+            multi_cancels: HashMap::new(),
+            fuse_cancels: HashMap::new(),
         };
         inner
             .extensions
@@ -1022,6 +1028,42 @@ impl Inner {
         }
         if let Action::SetViewerSelection(selection) = &action {
             self.viewer_selection.set(selection.clone());
+            return Control::Continue;
+        }
+        if let Action::CancelMultiRun { group_id } = &action {
+            if let Some(flag) = self.multi_cancels.get(group_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            return Control::Continue;
+        }
+        if let Action::CancelFuse { request_id } = &action {
+            if let Some(flag) = self.fuse_cancels.get(request_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            return Control::Continue;
+        }
+        if let Action::WorktreeCommandAudit {
+            project,
+            worktree,
+            phase,
+            command,
+            outcome,
+        } = &action
+        {
+            let redacted = crate::worktree::redact_command(command);
+            self.audit(
+                "user",
+                "worktree-command",
+                format!("Worktree {phase} command {outcome}"),
+                outcome.as_str(),
+                json!({
+                    "project": project,
+                    "worktree": worktree,
+                    "phase": phase,
+                    "command": redacted,
+                    "outcome": outcome,
+                }),
+            );
             return Control::Continue;
         }
         if let Action::ConnectServer { id } = &action {
@@ -1588,6 +1630,50 @@ impl Inner {
                 }
                 Err(err) => self.error("Could not undo revert", err),
             },
+            Action::LaunchMultiRun {
+                group_id,
+                group_title,
+                shared_directory,
+                worktree_mode,
+                repo,
+                worktree_root,
+                base,
+                runs,
+            } => {
+                let directory = self
+                    .ssh_directory
+                    .clone()
+                    .unwrap_or_else(|| shared_directory.clone());
+                self.spawn_multi_run(
+                    client.clone(),
+                    group_id,
+                    group_title,
+                    directory,
+                    worktree_mode,
+                    repo,
+                    worktree_root,
+                    base,
+                    runs,
+                );
+            }
+            Action::FuseRuns {
+                request_id,
+                group_id,
+                group_title,
+                judge,
+                directory,
+                answers,
+            } => {
+                self.spawn_fuse(
+                    client.clone(),
+                    request_id,
+                    group_id,
+                    group_title,
+                    judge,
+                    directory,
+                    answers,
+                );
+            }
             Action::SetWorkspace(directory) => {
                 if self.config.ssh.is_some() {
                     self.emit(BackendEvent::Toast {
@@ -1619,6 +1705,30 @@ impl Inner {
                     Err(_) => String::new(),
                 };
                 self.emit(BackendEvent::SessionPreview { id, text });
+            }
+            Action::LoadSessionAnswer { session_id } => {
+                match client.list_messages(&session_id, 50).await {
+                    Ok(messages) => {
+                        let text = messages.iter().rev().find_map(|message| match message {
+                            Message::Assistant(assistant) => {
+                                let text =
+                                    rchamber_api::models::text_from_parts(&assistant.content);
+                                (!text.trim().is_empty()).then_some(text)
+                            }
+                            _ => None,
+                        });
+                        self.emit(BackendEvent::SessionAnswerLoaded {
+                            session_id,
+                            text,
+                            error: None,
+                        });
+                    }
+                    Err(error) => self.emit(BackendEvent::SessionAnswerLoaded {
+                        session_id,
+                        text: None,
+                        error: Some(error.to_string()),
+                    }),
+                }
             }
             Action::LoadOlder(session_id) => {
                 let cursor = self.cursors.get(&session_id).cloned().flatten();
@@ -1687,7 +1797,15 @@ impl Inner {
             | Action::GitApplyPatch { .. }
             | Action::GitFileAction { .. }
             | Action::GitBlob { .. }
-            | Action::GitBranchDiff { .. } => {}
+            | Action::GitBranchDiff { .. }
+            | Action::WorktreeList { .. }
+            | Action::WorktreeCreate { .. }
+            | Action::WorktreeArchive { .. }
+            | Action::WorktreeRestore { .. }
+            | Action::WorktreeCheck { .. }
+            | Action::WorktreeCommandAudit { .. }
+            | Action::CancelMultiRun { .. }
+            | Action::CancelFuse { .. } => {}
             Action::SearchMessages { .. }
             | Action::RefreshSearchStatus
             | Action::ReindexSearch
@@ -1913,8 +2031,367 @@ impl Inner {
                 });
                 Some(Control::Continue)
             }
+            Action::WorktreeList { repo, request_id } => {
+                let repo = repo.clone();
+                let request_id = *request_id;
+                self.spawn_git(move || vec![worktree_list_event(&repo, request_id)]);
+                Some(Control::Continue)
+            }
+            Action::WorktreeCreate {
+                repo,
+                name,
+                root,
+                branch,
+                existing_branch,
+                base,
+                move_from,
+                request_id,
+            } => {
+                let repo = repo.clone();
+                let name = name.clone();
+                let root = root.clone();
+                let branch = branch.clone();
+                let existing_branch = *existing_branch;
+                let base = base.clone();
+                let move_from = move_from.clone();
+                let request_id = *request_id;
+                let event_repo = repo.clone();
+                self.spawn_git(move || {
+                    let result = worktree_create(
+                        &repo,
+                        &name,
+                        root.as_deref(),
+                        &branch,
+                        existing_branch,
+                        base.as_deref(),
+                        move_from.as_deref(),
+                    );
+                    vec![BackendEvent::WorktreeCreated {
+                        request_id,
+                        repo: event_repo,
+                        result,
+                    }]
+                });
+                Some(Control::Continue)
+            }
+            Action::WorktreeArchive {
+                repo,
+                path,
+                force,
+                request_id,
+            } => {
+                let repo = repo.clone();
+                let path = path.clone();
+                let force = *force;
+                let request_id = *request_id;
+                let event_path = path.clone();
+                let event_repo = repo.clone();
+                self.spawn_git(move || {
+                    let result = worktree_archive(&repo, &path, force);
+                    vec![BackendEvent::WorktreeArchived {
+                        request_id,
+                        repo: event_repo,
+                        path: event_path,
+                        result,
+                    }]
+                });
+                Some(Control::Continue)
+            }
+            Action::WorktreeRestore {
+                repo,
+                path,
+                branch,
+                head_sha,
+                request_id,
+            } => {
+                let repo = repo.clone();
+                let path = path.clone();
+                let branch = branch.clone();
+                let head_sha = head_sha.clone();
+                let request_id = *request_id;
+                let event_path = path.clone();
+                let event_repo = repo.clone();
+                self.spawn_git(move || {
+                    let result = rchamber_git::restore(
+                        Path::new(&repo),
+                        Path::new(&path),
+                        &branch,
+                        head_sha.as_deref(),
+                    )
+                    .map(|checkout| crate::worktree::WorktreeCreatedInfo {
+                        path: checkout.path,
+                        branch: checkout.branch.unwrap_or(branch.clone()),
+                        head: checkout.head,
+                    });
+                    vec![BackendEvent::WorktreeRestored {
+                        request_id,
+                        repo: event_repo,
+                        path: event_path,
+                        result,
+                    }]
+                });
+                Some(Control::Continue)
+            }
+            Action::WorktreeCheck { path, request_id } => {
+                let path = path.clone();
+                let request_id = *request_id;
+                let event_path = path.clone();
+                self.spawn_git(move || {
+                    let result = worktree_check(&path);
+                    vec![BackendEvent::WorktreeChecked {
+                        request_id,
+                        path: event_path,
+                        result,
+                    }]
+                });
+                Some(Control::Continue)
+            }
             _ => None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_multi_run(
+        &mut self,
+        client: Client,
+        group_id: String,
+        group_title: String,
+        shared_directory: String,
+        worktree_mode: bool,
+        repo: String,
+        worktree_root: Option<String>,
+        base: Option<String>,
+        runs: Vec<crate::action::MultiRunTarget>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.multi_cancels.insert(group_id.clone(), cancel.clone());
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        tokio::spawn(async move {
+            let total = runs.len();
+            let mut launched: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut stopped_early = false;
+            let mut registered: Vec<String> = Vec::new();
+            for (index, run) in runs.into_iter().enumerate() {
+                if cancel.load(Ordering::SeqCst) {
+                    stopped_early = true;
+                    break;
+                }
+                let worktree_path = if worktree_mode {
+                    let name = run
+                        .worktree_name
+                        .clone()
+                        .unwrap_or_else(|| crate::multirun::worktree_slug(&group_id, index, total));
+                    let branch = run.worktree_branch.clone().unwrap_or_else(|| name.clone());
+                    let repo_clone = repo.clone();
+                    let root_clone = worktree_root.clone();
+                    let base_clone = base.clone();
+                    let registered_clone = registered.clone();
+                    let name_for_task = name.clone();
+                    let created = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                        let root_path = root_clone.as_deref().map(PathBuf::from);
+                        let plan = rchamber_git::plan_add(
+                            Path::new(&repo_clone),
+                            &name_for_task,
+                            &branch,
+                            false,
+                            base_clone.as_deref(),
+                            root_path.as_deref(),
+                            &registered_clone,
+                        )?;
+                        let path = plan.path.to_string_lossy().to_string();
+                        rchamber_git::add(Path::new(&repo_clone), &plan)
+                            .map_err(|error| error.to_string())?;
+                        Ok(path)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("worktree task failed: {error}")));
+                    match created {
+                        Ok(path) => {
+                            registered.push(name);
+                            Some(path)
+                        }
+                        Err(error) => {
+                            errors.push(format!("Run {}: {error}", index + 1));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let directory = worktree_path
+                    .clone()
+                    .unwrap_or_else(|| shared_directory.clone());
+                let title = format!("{} · {}", group_title.trim(), run.model_key);
+                let title = title.trim_start_matches(" · ").to_string();
+                let mut session = match client
+                    .create_session(
+                        &directory,
+                        Some(&title),
+                        run.agent.as_deref(),
+                        Some(&run.model),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(error) => {
+                        errors.push(format!(
+                            "Run {}: could not start the session: {error}",
+                            index + 1
+                        ));
+                        continue;
+                    }
+                };
+                let meta = crate::multirun::MultiRunMeta {
+                    group: group_id.clone(),
+                    role: "run".into(),
+                    index,
+                    total,
+                    model: run.model_key.clone(),
+                    variant: run.variant,
+                    worktree: worktree_path.clone(),
+                    base: if worktree_mode { base.clone() } else { None },
+                    title: Some(group_title.clone()),
+                    ..crate::multirun::MultiRunMeta::default()
+                };
+                let metadata = crate::multirun::with_meta(session.metadata.as_ref(), &meta);
+                session.metadata = Some(metadata.clone());
+                let session_id = session.id.clone();
+                if let Err(error) = client.update_session_metadata(&session_id, metadata).await {
+                    errors.push(format!(
+                        "Run {}: started, but the run-group tag could not be saved: {error}",
+                        index + 1
+                    ));
+                }
+                let _ = tx.send(BackendEvent::SessionUpsert(Box::new(session)));
+                wake();
+                if let Err(error) = client
+                    .prompt_full(&session_id, &run.prompt, &[], None)
+                    .await
+                {
+                    errors.push(format!(
+                        "Run {}: the prompt could not be sent: {error}",
+                        index + 1
+                    ));
+                }
+                launched.push(session_id);
+                wake();
+            }
+            let _ = tx.send(BackendEvent::MultiRunLaunchDone {
+                group_id,
+                cancelled: stopped_early,
+                launched: launched.len(),
+                total,
+                sessions: launched,
+                errors,
+            });
+            wake();
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_fuse(
+        &mut self,
+        client: Client,
+        request_id: u64,
+        group_id: String,
+        group_title: String,
+        judge: rchamber_api::models::ModelRef,
+        directory: String,
+        answers: Vec<crate::multirun::FusedAnswer>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.fuse_cancels.insert(request_id, cancel.clone());
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let judge_key = judge.key();
+        let note = crate::multirun::cost_note(&judge_key);
+        let _ = tx.send(BackendEvent::RunsFuseStarted {
+            request_id,
+            group_id: group_id.clone(),
+            judge: judge_key.clone(),
+        });
+        wake();
+        tokio::spawn(async move {
+            let prompt = crate::multirun::fuse_prompt(&answers);
+            let request = crate::oneshot::OneshotRequest::new(directory.clone(), prompt)
+                .with_model(Some(judge.clone()));
+            let result = crate::oneshot::complete_once(&client, &request).await;
+            if cancel.load(Ordering::SeqCst) {
+                let _ = tx.send(BackendEvent::RunsFused {
+                    request_id,
+                    group_id,
+                    cancelled: true,
+                    session: None,
+                    error: None,
+                    judge: judge_key,
+                    cost_note: note,
+                });
+                wake();
+                return;
+            }
+            let mut error: Option<String> = None;
+            let mut session: Option<Box<Session>> = None;
+            match result {
+                Ok(merged) => {
+                    let title = crate::multirun::fused_title(&group_title);
+                    match client
+                        .create_session(&directory, Some(&title), None, Some(&judge), None)
+                        .await
+                    {
+                        Ok(mut created) => {
+                            let meta = crate::multirun::MultiRunMeta {
+                                group: group_id.clone(),
+                                role: "fused".into(),
+                                index: 0,
+                                total: answers.len(),
+                                model: judge_key.clone(),
+                                title: Some(group_title.clone()),
+                                sources: answers
+                                    .iter()
+                                    .map(|answer| answer.session_id.clone())
+                                    .collect(),
+                                judge: Some(judge_key.clone()),
+                                cost_note: Some(note.clone()),
+                                merged: Some(merged),
+                                ..crate::multirun::MultiRunMeta::default()
+                            };
+                            let metadata =
+                                crate::multirun::with_meta(created.metadata.as_ref(), &meta);
+                            created.metadata = Some(metadata.clone());
+                            if let Err(failure) =
+                                client.update_session_metadata(&created.id, metadata).await
+                            {
+                                error = Some(format!(
+                                    "The fused session started, but its metadata could not be saved: {failure}"
+                                ));
+                            }
+                            let boxed = Box::new(created);
+                            let _ = tx.send(BackendEvent::SessionUpsert(boxed.clone()));
+                            session = Some(boxed);
+                        }
+                        Err(failure) => {
+                            error = Some(format!(
+                                "The merged answer was produced, but the fused session could not be created: {failure}"
+                            ));
+                        }
+                    }
+                }
+                Err(failure) => error = Some(failure),
+            }
+            let _ = tx.send(BackendEvent::RunsFused {
+                request_id,
+                group_id,
+                cancelled: false,
+                session,
+                error,
+                judge: judge_key,
+                cost_note: note,
+            });
+            wake();
+        });
     }
 
     /// Runs a blocking git task off the actor loop so refreshes never delay chat
@@ -4465,6 +4942,110 @@ impl Inner {
     }
 }
 
+fn worktree_list_event(repo: &str, request_id: u64) -> BackendEvent {
+    let result = (|| -> Result<crate::worktree::WorktreeListing, String> {
+        let root = rchamber_git::discover(Path::new(repo)).ok_or_else(|| {
+            "Worktrees are only available in local Git repositories on this machine.".to_string()
+        })?;
+        let checkouts = rchamber_git::list(&root).map_err(|error| error.to_string())?;
+        let branches = rchamber_git::local_branches(&root).map_err(|error| error.to_string())?;
+        let status = rchamber_git::status(&root).map_err(|error| error.to_string())?;
+        let head_sha = rchamber_git::head_sha(&root).ok();
+        Ok(crate::worktree::WorktreeListing {
+            root: root.to_string_lossy().to_string(),
+            checkouts,
+            branches,
+            current_branch: status.branch,
+            head_sha,
+        })
+    })();
+    BackendEvent::WorktreesLoaded {
+        repo: repo.to_string(),
+        request_id,
+        result,
+    }
+}
+
+fn worktree_create(
+    repo: &str,
+    name: &str,
+    root: Option<&str>,
+    branch: &str,
+    existing_branch: bool,
+    base: Option<&str>,
+    move_from: Option<&str>,
+) -> Result<crate::worktree::WorktreeCreatedInfo, String> {
+    if let Some(source) = move_from.map(str::trim).filter(|source| !source.is_empty()) {
+        let summary =
+            rchamber_git::dirty_summary(Path::new(source)).map_err(|error| error.to_string())?;
+        if summary.is_dirty() {
+            return Err(format!(
+                "This repository has {} uncommitted change{}. Commit or stash them before moving a session into a worktree.",
+                summary.count,
+                if summary.count == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    let root_path = root.map(PathBuf::from);
+    let plan = rchamber_git::plan_add(
+        Path::new(repo),
+        name,
+        branch,
+        existing_branch,
+        base,
+        root_path.as_deref(),
+        &[],
+    )?;
+    let path = plan.path.clone();
+    rchamber_git::add(Path::new(repo), &plan).map_err(|error| error.to_string())?;
+    let head = rchamber_git::head_sha(&path).ok();
+    Ok(crate::worktree::WorktreeCreatedInfo {
+        path: path.to_string_lossy().to_string(),
+        branch: plan.branch,
+        head,
+    })
+}
+
+fn worktree_archive(
+    repo: &str,
+    path: &str,
+    force: bool,
+) -> Result<crate::worktree::WorktreeArchiveInfo, String> {
+    let target = Path::new(path);
+    let summary = if target.exists() {
+        rchamber_git::dirty_summary(target).ok()
+    } else {
+        None
+    };
+    let head_sha = if target.exists() {
+        rchamber_git::head_sha(target).ok()
+    } else {
+        None
+    };
+    let dirty_count = summary.as_ref().map(|summary| summary.count).unwrap_or(0);
+    rchamber_git::remove(Path::new(repo), target, force)?;
+    Ok(crate::worktree::WorktreeArchiveInfo {
+        path: path.to_string(),
+        head_sha,
+        dirty_count,
+        removed: true,
+    })
+}
+
+fn worktree_check(path: &str) -> Result<crate::worktree::WorktreeCheckInfo, String> {
+    let target = Path::new(path);
+    if !target.exists() {
+        return Err("The worktree folder no longer exists on disk.".into());
+    }
+    let summary = rchamber_git::dirty_summary(target).map_err(|error| error.to_string())?;
+    Ok(crate::worktree::WorktreeCheckInfo {
+        dirty: summary.is_dirty(),
+        count: summary.count,
+        branch: summary.branch,
+        head: rchamber_git::head_sha(target).ok(),
+    })
+}
+
 fn git_load_events(workspace: &str, request_id: u64) -> Vec<BackendEvent> {
     match rchamber_git::discover(Path::new(workspace)) {
         None => vec![BackendEvent::GitLoaded {
@@ -5719,6 +6300,15 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::FileContentSearch { .. } => "file-content-search",
         BackendEvent::FileTreeApplied { .. } => "file-tree-applied",
         BackendEvent::GitBranchLoaded { .. } => "git-branch-loaded",
+        BackendEvent::WorktreesLoaded { .. } => "worktrees-loaded",
+        BackendEvent::WorktreeCreated { .. } => "worktree-created",
+        BackendEvent::WorktreeArchived { .. } => "worktree-archived",
+        BackendEvent::WorktreeRestored { .. } => "worktree-restored",
+        BackendEvent::WorktreeChecked { .. } => "worktree-checked",
+        BackendEvent::MultiRunLaunchDone { .. } => "multirun-launch-done",
+        BackendEvent::RunsFuseStarted { .. } => "runs-fuse-started",
+        BackendEvent::RunsFused { .. } => "runs-fused",
+        BackendEvent::SessionAnswerLoaded { .. } => "session-answer-loaded",
     }
 }
 
@@ -6435,5 +7025,126 @@ mod tests {
         snapshot.set(Some(table));
         snapshot.clear();
         assert_eq!(snapshot.get(), Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod worktree_backend_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "init"]);
+        git(&root, &["branch", "-M", "main"]);
+        (dir, root)
+    }
+
+    #[test]
+    fn worktree_events_create_list_check_archive_and_restore() {
+        let (_dir, root) = repo();
+        let root_text = root.to_string_lossy().to_string();
+        let listing = match worktree_list_event(&root_text, 1) {
+            BackendEvent::WorktreesLoaded {
+                request_id,
+                result: Ok(listing),
+                ..
+            } => {
+                assert_eq!(request_id, 1);
+                listing
+            }
+            other => panic!("expected WorktreesLoaded, got {other:?}"),
+        };
+        assert_eq!(listing.checkouts.len(), 1);
+        assert!(listing.branches.contains(&"main".to_string()));
+
+        let created = worktree_create(
+            &root_text,
+            "feature",
+            None,
+            "wt/feature",
+            false,
+            Some("main"),
+            None,
+        )
+        .expect("create worktree");
+        assert!(Path::new(&created.path).is_dir());
+        assert_eq!(created.branch, "wt/feature");
+
+        // Moving a session from a dirty repository explains why it is refused.
+        std::fs::write(root.join("dirty.txt"), "x\n").unwrap();
+        let error = worktree_create(
+            &root_text,
+            "moved",
+            None,
+            "wt/moved",
+            false,
+            None,
+            Some(&root_text),
+        )
+        .unwrap_err();
+        assert!(error.contains("uncommitted change"), "{error}");
+        assert!(!rchamber_git::default_root(&root).join("moved").exists());
+        std::fs::remove_file(root.join("dirty.txt")).unwrap();
+
+        let checked = worktree_check(&created.path).expect("check");
+        assert!(!checked.dirty);
+        assert_eq!(checked.branch.as_deref(), Some("wt/feature"));
+        let head = checked.head.clone().expect("head");
+
+        // Dirty worktrees refuse a non-forced archive with an inline reason.
+        std::fs::write(Path::new(&created.path).join("wip.txt"), "wip\n").unwrap();
+        let error = worktree_archive(&root_text, &created.path, false).unwrap_err();
+        assert!(error.contains("uncommitted change"), "{error}");
+        let archived = worktree_archive(&root_text, &created.path, true).expect("force archive");
+        assert_eq!(archived.dirty_count, 1);
+        assert_eq!(archived.head_sha.as_deref(), Some(head.as_str()));
+        assert!(!Path::new(&created.path).exists());
+
+        // Restore recreates the checkout from the archived branch/commit.
+        let restored = rchamber_git::restore(
+            Path::new(&root_text),
+            Path::new(&created.path),
+            "wt/feature",
+            Some(&head),
+        )
+        .expect("restore");
+        assert!(Path::new(&restored.path).is_dir());
+    }
+
+    #[test]
+    fn worktree_listing_explains_non_repository_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().to_string_lossy().to_string();
+        match worktree_list_event(&plain, 2) {
+            BackendEvent::WorktreesLoaded {
+                request_id: 2,
+                result: Err(error),
+                ..
+            } => assert!(error.contains("local Git repositories"), "{error}"),
+            other => panic!("expected error event, got {other:?}"),
+        }
     }
 }

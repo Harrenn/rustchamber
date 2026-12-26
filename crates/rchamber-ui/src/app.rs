@@ -442,6 +442,13 @@ pub struct UiState {
     pub pinned_list_menu: Option<String>,
     /// Revert confirmation in the timeline dialog.
     pub revert_confirm: Option<crate::chat::RevertConfirm>,
+    /// Worktree dialog, archive confirmation and command editor state.
+    pub worktrees: crate::worktrees::WorktreeUi,
+    /// Parallel run launch/overview/fusion state.
+    pub runs: crate::runs::RunsUi,
+    /// Temporarily show the terminal panel in a worktree directory (setup or
+    /// teardown commands). Cleared when the panel closes or the session changes.
+    pub terminal_cwd_override: Option<String>,
 }
 
 impl UiState {
@@ -795,6 +802,8 @@ impl RustChamber {
                 &event,
                 BackendEvent::Connection(rchamber_app::Connection::Failed(_))
             );
+            crate::worktrees::on_event(ctx, self, &event);
+            crate::runs::on_event(self, &event);
             self.model.apply(event);
             if connection_failed {
                 self.ui.show_changes = false;
@@ -888,6 +897,7 @@ impl RustChamber {
         }
         self.save_home_draft();
         self.ui.home_session = false;
+        self.ui.terminal_cwd_override = None;
         let idle = self
             .model
             .sessions
@@ -950,6 +960,7 @@ impl RustChamber {
             })
             .unwrap_or_else(|| CHATS_TARGET.to_string());
         self.model.clear_active();
+        self.ui.terminal_cwd_override = None;
         self.ui.home_session = true;
         self.ui.home_project = Some(target);
         self.ui.home_draft = self
@@ -1055,6 +1066,7 @@ impl RustChamber {
     }
 
     pub fn set_workspace(&mut self, directory: String) {
+        self.ui.terminal_cwd_override = None;
         let id = self.model.add_project(&directory, None);
         self.sync_tracked_projects();
         self.select_project(&id);
@@ -1470,6 +1482,11 @@ impl RustChamber {
             || self.ui.export_dialog.is_some()
             || self.ui.new_pinned_list.is_some()
             || self.ui.pinned_list_rename.is_some()
+            || self.ui.worktrees.dialog.is_some()
+            || self.ui.worktrees.dirty_confirm.is_some()
+            || self.ui.runs.overview_open
+            || self.ui.runs.launch.is_some()
+            || self.ui.runs.fuse.is_some()
     }
 
     fn open_palette(&mut self, prefix: Option<&str>) {
@@ -2600,6 +2617,8 @@ impl eframe::App for RustChamber {
         crate::first_run::show(&ctx, self);
         crate::tour::show(&ctx, self);
         crate::overview::show(&ctx, self);
+        crate::worktrees::show(&ctx, self);
+        crate::runs::show(&ctx, self);
         crate::export::dialog(&ctx, self);
         if self.ui.show_settings {
             settings::show(&ctx, self);

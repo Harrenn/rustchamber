@@ -188,6 +188,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             }
             changes(ui, &p, &mut state, &mut actions);
             commit_box(ui, &p, &mut state, &mut actions);
+            if let Some(root) = state.root.as_ref() {
+                let root = root.to_string_lossy().to_string();
+                crate::worktrees::panel_section(ui, app, &root);
+            }
             history(ui, &p, &mut state, &mut actions);
             ui.add_space(16.0);
         });

@@ -373,6 +373,100 @@ pub enum Action {
         request_id: u64,
         base: Option<String>,
     },
+    /// List a local repository's worktree checkouts and local branches.
+    WorktreeList {
+        repo: String,
+        request_id: u64,
+    },
+    /// Validate and create a worktree from a branch. `move_from` names the
+    /// source directory whose tree must be clean before moving a session.
+    WorktreeCreate {
+        repo: String,
+        name: String,
+        root: Option<String>,
+        branch: String,
+        existing_branch: bool,
+        base: Option<String>,
+        move_from: Option<String>,
+        request_id: u64,
+    },
+    /// Remove a worktree checkout; dirty checkouts require `force`.
+    WorktreeArchive {
+        repo: String,
+        path: String,
+        force: bool,
+        request_id: u64,
+    },
+    /// Recreate an archived worktree from its branch or saved commit.
+    WorktreeRestore {
+        repo: String,
+        path: String,
+        branch: String,
+        head_sha: Option<String>,
+        request_id: u64,
+    },
+    /// Check cleanliness and branch of a checkout before moving a session.
+    WorktreeCheck {
+        path: String,
+        request_id: u64,
+    },
+    /// Append an audit record for a setup/teardown command (flags redacted).
+    WorktreeCommandAudit {
+        project: String,
+        worktree: String,
+        phase: String,
+        command: String,
+        outcome: String,
+    },
+    /// Create one session per target model and send one prompt to each.
+    LaunchMultiRun {
+        group_id: String,
+        group_title: String,
+        shared_directory: String,
+        worktree_mode: bool,
+        repo: String,
+        worktree_root: Option<String>,
+        base: Option<String>,
+        runs: Vec<MultiRunTarget>,
+    },
+    /// Stop launching the remaining runs of a group.
+    CancelMultiRun {
+        group_id: String,
+    },
+    /// Merge the selected final answers with one explicit judge request.
+    FuseRuns {
+        request_id: u64,
+        group_id: String,
+        group_title: String,
+        judge: ModelRef,
+        directory: String,
+        answers: Vec<crate::multirun::FusedAnswer>,
+    },
+    /// Abandon a fusion request; no fused session is created afterwards.
+    CancelFuse {
+        request_id: u64,
+    },
+    /// Read the last assistant answer of a session (final text only) so run
+    /// cards can show it and explicit fusion can use it.
+    LoadSessionAnswer {
+        session_id: String,
+    },
+}
+
+/// One model selected in the parallel launch dialog.
+#[derive(Clone, Debug)]
+pub struct MultiRunTarget {
+    pub model: ModelRef,
+    /// Model key (`provider/id`) recorded in session metadata.
+    pub model_key: String,
+    /// Prompt sent to this run (shared prompt or this run's variant).
+    pub prompt: String,
+    /// Prompt variant index (0 = shared prompt).
+    pub variant: usize,
+    pub agent: Option<String>,
+    /// Worktree folder/branch names used when each run gets its own worktree.
+    pub worktree_name: Option<String>,
+    pub worktree_branch: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,6 +702,64 @@ pub enum BackendEvent {
         label: Option<String>,
         files: Vec<rchamber_git::NativeFileDiff>,
         truncated: bool,
+        error: Option<String>,
+    },
+    WorktreesLoaded {
+        repo: String,
+        request_id: u64,
+        result: Result<crate::worktree::WorktreeListing, String>,
+    },
+    WorktreeCreated {
+        request_id: u64,
+        repo: String,
+        result: Result<crate::worktree::WorktreeCreatedInfo, String>,
+    },
+    WorktreeArchived {
+        request_id: u64,
+        repo: String,
+        path: String,
+        result: Result<crate::worktree::WorktreeArchiveInfo, String>,
+    },
+    WorktreeRestored {
+        request_id: u64,
+        repo: String,
+        path: String,
+        result: Result<crate::worktree::WorktreeCreatedInfo, String>,
+    },
+    WorktreeChecked {
+        request_id: u64,
+        path: String,
+        result: Result<crate::worktree::WorktreeCheckInfo, String>,
+    },
+    /// A parallel run group finished launching (or was cancelled).
+    MultiRunLaunchDone {
+        group_id: String,
+        cancelled: bool,
+        launched: usize,
+        total: usize,
+        sessions: Vec<String>,
+        errors: Vec<String>,
+    },
+    RunsFuseStarted {
+        request_id: u64,
+        group_id: String,
+        judge: String,
+    },
+    /// Result of an explicit fusion request. `cancelled` with no session and
+    /// no error means the user cancelled before the result arrived.
+    RunsFused {
+        request_id: u64,
+        group_id: String,
+        cancelled: bool,
+        session: Option<Box<Session>>,
+        error: Option<String>,
+        judge: String,
+        cost_note: String,
+    },
+    /// Final assistant text of a session requested via `LoadSessionAnswer`.
+    SessionAnswerLoaded {
+        session_id: String,
+        text: Option<String>,
         error: Option<String>,
     },
 }

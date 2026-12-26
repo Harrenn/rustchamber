@@ -624,7 +624,7 @@ pub(crate) fn run_capture(
     Err(GitError::Failed(message))
 }
 
-fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
+pub(crate) fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
     let captured = run_capture(repo, args, None, DEFAULT_CAPTURE_BYTES)?;
     Ok(String::from_utf8_lossy(&captured.stdout).to_string())
 }

@@ -1717,6 +1717,12 @@ fn composer_footer(
                 let compact = ui.available_width() < 560.0;
                 composer_attachment_controls(ui, app, p, key);
                 if !compact {
+                    if footer_chip(ui, p, "Run on several models", Some(Icon::Layers))
+                        .on_hover_text("Send one prompt to several models in parallel")
+                        .clicked()
+                    {
+                        crate::runs::open_launch(app);
+                    }
                     if footer_chip(ui, p, "@ Files", None).clicked() {
                         insert_text_at_caret(ui.ctx(), text_id, draft, "@");
                         ui.memory_mut(|memory| memory.request_focus(text_id));

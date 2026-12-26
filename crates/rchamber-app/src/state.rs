@@ -1178,6 +1178,15 @@ impl AppModel {
                 workspace, request_id, upstream, merge_base, branches, base, label, files,
                 truncated, error,
             ),
+            BackendEvent::WorktreesLoaded { .. }
+            | BackendEvent::WorktreeCreated { .. }
+            | BackendEvent::WorktreeArchived { .. }
+            | BackendEvent::WorktreeRestored { .. }
+            | BackendEvent::WorktreeChecked { .. }
+            | BackendEvent::MultiRunLaunchDone { .. }
+            | BackendEvent::RunsFuseStarted { .. }
+            | BackendEvent::RunsFused { .. }
+            | BackendEvent::SessionAnswerLoaded { .. } => {}
         }
     }
 
@@ -1923,13 +1932,17 @@ impl AppModel {
     }
 
     pub fn sessions_for_project(&self, project: &ProjectEntry) -> Vec<&Session> {
+        let worktrees = self.workspace_store.worktrees_for_project(&project.id);
         self.sessions
             .iter()
             .filter(|session| {
                 session.project_id == project.id
-                    || session
-                        .directory()
-                        .is_some_and(|directory| paths_match(directory, &project.canonical))
+                    || session.directory().is_some_and(|directory| {
+                        paths_match(directory, &project.canonical)
+                            || worktrees
+                                .iter()
+                                .any(|worktree| paths_match(directory, &worktree.path))
+                    })
             })
             .collect()
     }
