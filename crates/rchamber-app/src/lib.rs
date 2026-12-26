@@ -6,6 +6,7 @@ pub mod extensions;
 pub mod files;
 pub mod format;
 pub mod live;
+pub mod oneshot;
 pub mod search;
 pub mod snippets;
 pub mod state;
