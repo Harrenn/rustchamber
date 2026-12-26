@@ -630,7 +630,17 @@ fn assistant_texts(messages: &[Message]) -> Vec<String> {
 }
 
 fn last_assistant_finished(messages: &[Message]) -> Option<Result<String, String>> {
+    let mut idle = false;
     for m in messages.iter().rev() {
+        if matches!(m, Message::User(_)) { return None; }
+        if let Message::Idle(end) = m {
+            use rchamber_api::models::Outcome;
+            if let Some(err) = &end.error { return Some(Err(format!("worker error: {}", err.message))); }
+            if matches!(end.outcome, Some(Outcome::Interrupted | Outcome::Failed)) {
+                return Some(Err(format!("worker ended: {:?}", end.outcome)));
+            }
+            idle = true;
+        }
         if let Message::Assistant(a) = m {
             if let Some(err) = &a.error {
                 return Some(Err(format!(
@@ -643,6 +653,16 @@ fn last_assistant_finished(messages: &[Message]) -> Option<Result<String, String
                 )));
             }
             if a.time.completed.is_some() {
+                // OpenCode completes each model step, including intermediate tool calls.
+                // A preamble before a tool is not the worker's answer either.
+                if matches!(a.finish.as_deref(), Some("tool-calls" | "tool_calls" | "tool_use"))
+                    || (a.finish.is_none() && a.content.iter().any(|p| matches!(p, Part::Tool(_))))
+                {
+                    return idle.then(|| Err("Worker stopped after a tool call without a final response".into()));
+                }
+                if matches!(a.finish.as_deref(), Some("error" | "length" | "content-filter")) {
+                    return Some(Err(format!("Worker response incomplete: {:?}", a.finish)));
+                }
                 let texts = assistant_texts(std::slice::from_ref(m));
                 return Some(Ok(texts.into_iter().next().unwrap_or_default()));
             }
@@ -3157,9 +3177,15 @@ mod tests {
                         } else {
                             st.session_metadata.clone()
                         };
-                        let session = stub_session_json("s1", meta);
+                        let session = stub_session_json("s1", meta.clone());
                         if first.contains("POST /api/session ") || first == "POST /api/session" {
                             (200, json!({"data": session}).to_string())
+                        } else if first.contains("/message") && meta.get("simulate_steps").is_some()
+                            && st.requests.iter().filter(|r|r.contains("/message")).count() <= 2 {
+                            let content = if st.requests.iter().filter(|r|r.contains("/message")).count() == 1 {
+                                json!([])
+                            } else {json!([{"type":"text","text":"Reading files…"}])};
+                            (200,json!({"data":[{"type":"assistant","id":"step","time":{"created":1.0,"completed":2.0},"finish":"tool-calls","content":content}],"cursor":null}).to_string())
                         } else if first.contains("/message") {
                             (
                                 200,
@@ -3192,7 +3218,7 @@ mod tests {
     async fn backend_worker_session_answers_and_archives() {
         let state = Arc::new(StdMutex::new(StubState {
             requests: Vec::new(),
-            session_metadata: json!({}),
+            session_metadata: json!({"simulate_steps":true}),
             session_sequence: Default::default(),
         }));
         let port = start_stub(state.clone()).await;
@@ -3212,6 +3238,9 @@ mod tests {
         req.role.kind = RoleKind::Implementer;
         let out = worker.run(req).await.unwrap();
         assert_eq!(out, "worker answer");
+        let recorded = state.lock().unwrap().requests.clone();
+        assert_eq!(recorded.iter().filter(|r|r.contains("/message")).count(),3);
+        assert!(!recorded.iter().any(|r|r.contains("/interrupt")));
         let reqs = state.lock().unwrap().requests.join("\n");
         assert!(
             reqs.contains("PATCH /api/session/s1"),
