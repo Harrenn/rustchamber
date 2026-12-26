@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rchamber_api::ProbeStatus;
 use rchamber_api::PromptFile;
 use rchamber_api::models::{Message, Model, Part, Provider, Session};
 use rchamber_api::process::LaunchOptions;
@@ -12,8 +13,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
 use crate::action::{
-    Action, BackendEvent, Connection, ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig,
-    LiveEvent, ToastKind, TrackedProject,
+    Action, BackendEvent, BootConnection, BootOutcome, BootTarget, CliStatus, Connection,
+    ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig, LiveEvent, ToastKind, TrackedProject,
 };
 use crate::connections::{
     ConnectionDraft, ConnectionKind, ConnectionSecrets, ConnectionsStore, SavedConnection,
@@ -191,6 +192,65 @@ struct Inner {
     audit_enabled: bool,
     next_capability_request: u64,
     pending_capability: HashMap<(String, String, String), u64>,
+    last_boot_target: Option<BootTarget>,
+}
+
+fn local_cli_status(configured: Option<&Path>) -> CliStatus {
+    let path = configured
+        .map(Path::to_path_buf)
+        .or_else(rchamber_api::process::find_opencode_binary);
+    let Some(path) = path else {
+        return CliStatus::Missing;
+    };
+    let display = path.to_string_lossy().to_string();
+    if !path.exists() {
+        return CliStatus::NotRunnable {
+            path: display,
+            reason: "the file does not exist".into(),
+        };
+    }
+    match rchamber_api::process::opencode_version(&path) {
+        Some(version) => match rchamber_api::process::version_major(&version) {
+            Some(major) if major >= 2 => CliStatus::Found {
+                path: display,
+                version,
+            },
+            Some(major) => CliStatus::Unsupported {
+                path: display,
+                version,
+                major,
+            },
+            None => CliStatus::NotRunnable {
+                path: display,
+                reason: "the version could not be read".into(),
+            },
+        },
+        None => CliStatus::NotRunnable {
+            path: display,
+            reason: "`--version` did not run successfully".into(),
+        },
+    }
+}
+
+fn local_error_status(error: &ApiError) -> ProbeStatus {
+    match error {
+        ApiError::Status {
+            status: 401 | 403, ..
+        } => ProbeStatus::Auth,
+        other => ProbeStatus::Unreachable {
+            reason: other.to_string(),
+        },
+    }
+}
+
+async fn next_queued_action(
+    actions: &mut UnboundedReceiver<Action>,
+    queued: &mut VecDeque<Action>,
+) -> Option<Action> {
+    match queued.pop_front() {
+        Some(action) => Some(action),
+        None => actions.recv().await,
+    }
 }
 
 enum Control {
@@ -270,6 +330,7 @@ impl Inner {
             audit_enabled,
             next_capability_request: 1,
             pending_capability: HashMap::new(),
+            last_boot_target: None,
         };
         inner
             .extensions
@@ -317,8 +378,20 @@ impl Inner {
     async fn run(&mut self, mut actions: UnboundedReceiver<Action>) {
         self.emit_connections();
         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+        let mut queued_actions: VecDeque<Action> = VecDeque::new();
         loop {
             self.connect().await;
+            // Requests that arrived while the boot was in flight are already
+            // stale for the target that just finished; coalesce identical
+            // ResolveBoot requests into the fresh outcome just emitted.
+            while let Ok(action) = actions.try_recv() {
+                if let Action::ResolveBoot { target } = &action
+                    && self.last_boot_target.as_ref() == Some(target)
+                {
+                    continue;
+                }
+                queued_actions.push_back(action);
+            }
             let mut sub = self.subscription.take();
             loop {
                 if self.next_extension_watch.is_none() && self.extensions.has_watchable() {
@@ -327,7 +400,7 @@ impl Inner {
                 let due = self.next_flush;
                 let has_sub = sub.is_some();
                 tokio::select! {
-                    action = actions.recv() => {
+                    action = next_queued_action(&mut actions, &mut queued_actions) => {
                         match action {
                             Some(Action::Shutdown) | None => return,
                             Some(action) => match self.handle(action).await {
@@ -381,55 +454,221 @@ impl Inner {
         }
     }
 
+    fn boot_identity(&self) -> (BootTarget, Option<BootConnection>) {
+        if let Some(id) = self.connections.active_id()
+            && let Some(connection) = self.connections.find(id)
+        {
+            return (
+                BootTarget::Connection(connection.id.clone()),
+                Some(BootConnection {
+                    id: connection.id.clone(),
+                    name: connection.display_name(),
+                    kind: connection.kind,
+                    endpoint: (connection.kind == ConnectionKind::Endpoint)
+                        .then(|| connection.endpoint.clone()),
+                    ssh: (connection.kind == ConnectionKind::Ssh).then(|| connection.ssh.clone()),
+                }),
+            );
+        }
+        if self.config.ssh.is_some() || self.config.endpoint.is_some() {
+            let kind = if self.config.ssh.is_some() {
+                ConnectionKind::Ssh
+            } else {
+                ConnectionKind::Endpoint
+            };
+            return (
+                BootTarget::Connection(String::new()),
+                Some(BootConnection {
+                    id: String::new(),
+                    name: "Saved server".into(),
+                    kind,
+                    endpoint: self.config.endpoint.clone(),
+                    ssh: self.config.ssh.clone(),
+                }),
+            );
+        }
+        (BootTarget::Local, None)
+    }
+
+    async fn accept_connection(&mut self, handle: ServerHandle) {
+        self.client = Some(handle.client.clone());
+        self.server = Some(handle);
+        self.next_tunnel_check = self
+            .config
+            .ssh
+            .is_some()
+            .then(|| Instant::now() + Duration::from_secs(1));
+        self.emit(BackendEvent::Connection(Connection::Ready));
+        self.sync_extension_context();
+        self.extensions.ensure_workers();
+        self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+        self.refresh_extension_status();
+        if let Some(server) = &self.server {
+            self.emit(BackendEvent::Server(Box::new(server.info.clone())));
+        }
+        if let Some(client) = &self.client {
+            self.subscription = Some(client.subscribe(None));
+        }
+        self.bootstrap().await;
+    }
+
     async fn connect(&mut self) {
         self.emit(BackendEvent::Connection(Connection::Connecting));
-        let result = if let Some(target) = self.config.ssh.clone() {
-            rchamber_api::ssh::launch(rchamber_api::SshLaunchOptions {
-                target,
+        let started = Instant::now();
+        let (target, connection) = self.boot_identity();
+        self.last_boot_target = Some(target.clone());
+        let cli = if connection.is_none() {
+            local_cli_status(self.config.opencode_binary.as_deref().map(Path::new))
+        } else {
+            CliStatus::Missing
+        };
+        let outcome = if connection
+            .as_ref()
+            .is_some_and(|connection| connection.kind == ConnectionKind::Ssh)
+        {
+            match rchamber_api::ssh::launch(rchamber_api::SshLaunchOptions {
+                target: self.config.ssh.clone().unwrap_or_default(),
                 directory: self.ssh_directory.clone(),
             })
             .await
-        } else {
-            let options = LaunchOptions {
-                directory: self.config.workspace.as_ref().map(std::path::PathBuf::from),
-                binary: None,
-                port: None,
-                password: self.config.password.clone(),
-                external_url: self.config.endpoint.clone(),
-            };
-            rchamber_api::launch(options).await
-        };
-        match result {
-            Ok(handle) => {
-                self.client = Some(handle.client.clone());
-                self.server = Some(handle);
-                self.next_tunnel_check = self
-                    .config
-                    .ssh
-                    .is_some()
-                    .then(|| Instant::now() + Duration::from_secs(1));
-                self.emit(BackendEvent::Connection(Connection::Ready));
-                self.sync_extension_context();
-                self.extensions.ensure_workers();
-                self.emit(BackendEvent::Extensions(self.extensions.catalog()));
-                self.refresh_extension_status();
-                if let Some(server) = &self.server {
-                    self.emit(BackendEvent::Server(Box::new(server.info.clone())));
+            {
+                Ok(handle) => {
+                    let version = handle.info.version.clone();
+                    let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    self.accept_connection(handle).await;
+                    BootOutcome {
+                        target,
+                        connection,
+                        missing: false,
+                        status: ProbeStatus::for_version(&version, latency_ms),
+                        cli,
+                        server_version: Some(version),
+                    }
                 }
-                if let Some(client) = &self.client {
-                    self.subscription = Some(client.subscribe(None));
+                Err(err) => {
+                    self.client = None;
+                    self.server = None;
+                    self.next_tunnel_check = None;
+                    let reason = err.to_string();
+                    self.emit(BackendEvent::Connection(Connection::Failed(reason.clone())));
+                    BootOutcome {
+                        target,
+                        connection,
+                        missing: false,
+                        status: ProbeStatus::Unreachable { reason },
+                        cli,
+                        server_version: None,
+                    }
                 }
-                self.bootstrap().await;
             }
-            Err(err) => {
+        } else if let Some(url) = self.config.endpoint.clone() {
+            let status = rchamber_api::probe(
+                &url,
+                self.config.password.as_deref(),
+                Duration::from_secs(8),
+            )
+            .await;
+            if status.is_connectable() {
+                let options = LaunchOptions {
+                    directory: self.config.workspace.as_ref().map(std::path::PathBuf::from),
+                    binary: None,
+                    port: None,
+                    password: self.config.password.clone(),
+                    external_url: Some(url),
+                };
+                match rchamber_api::launch(options).await {
+                    Ok(handle) => {
+                        let version = handle.info.version.clone();
+                        self.accept_connection(handle).await;
+                        BootOutcome {
+                            target,
+                            connection,
+                            missing: false,
+                            status,
+                            cli,
+                            server_version: Some(version),
+                        }
+                    }
+                    Err(err) => {
+                        self.client = None;
+                        self.server = None;
+                        self.next_tunnel_check = None;
+                        let reason = err.to_string();
+                        self.emit(BackendEvent::Connection(Connection::Failed(reason.clone())));
+                        BootOutcome {
+                            target,
+                            connection,
+                            missing: false,
+                            status: ProbeStatus::Unreachable { reason },
+                            cli,
+                            server_version: None,
+                        }
+                    }
+                }
+            } else {
                 self.client = None;
                 self.server = None;
                 self.next_tunnel_check = None;
                 self.emit(BackendEvent::Connection(Connection::Failed(
-                    err.to_string(),
+                    status.summary(),
                 )));
+                BootOutcome {
+                    target,
+                    connection,
+                    missing: false,
+                    status,
+                    cli,
+                    server_version: None,
+                }
             }
-        }
+        } else {
+            let binary = self
+                .config
+                .opencode_binary
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from);
+            let options = LaunchOptions {
+                directory: self.config.workspace.as_ref().map(std::path::PathBuf::from),
+                binary,
+                port: None,
+                password: self.config.password.clone(),
+                external_url: None,
+            };
+            match rchamber_api::launch(options).await {
+                Ok(handle) => {
+                    let version = handle.info.version.clone();
+                    let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    self.accept_connection(handle).await;
+                    BootOutcome {
+                        target,
+                        connection,
+                        missing: false,
+                        status: ProbeStatus::Ok { latency_ms },
+                        cli,
+                        server_version: Some(version),
+                    }
+                }
+                Err(err) => {
+                    self.client = None;
+                    self.server = None;
+                    self.next_tunnel_check = None;
+                    self.emit(BackendEvent::Connection(Connection::Failed(
+                        err.to_string(),
+                    )));
+                    BootOutcome {
+                        target,
+                        connection,
+                        missing: false,
+                        status: local_error_status(&err),
+                        cli,
+                        server_version: None,
+                    }
+                }
+            }
+        };
+        self.emit(BackendEvent::BootOutcome(Box::new(outcome)));
     }
 
     fn drop_connection(&mut self) {
@@ -608,114 +847,94 @@ impl Inner {
             return Control::Reconnect;
         }
         if let Action::SaveConnection { draft } = &action {
-            if let Err(message) = validate_connection_draft(draft) {
-                self.emit(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message,
-                });
-                return Control::Continue;
+            return self.handle_save_connection(draft.clone(), false);
+        }
+        if let Action::ConnectDraft { draft } = &action {
+            return self.handle_save_connection(draft.clone(), true);
+        }
+        if let Action::ResolveBoot { target } = &action {
+            match target.clone() {
+                BootTarget::Local => {
+                    self.config.ssh = None;
+                    self.config.endpoint = None;
+                    self.config.password = None;
+                    self.ssh_directory = None;
+                    self.connections.set_active(None, crate::state::now_ms());
+                    self.save_connections();
+                    self.emit_connections();
+                    return Control::Reconnect;
+                }
+                BootTarget::Connection(id) => {
+                    self.connections = ConnectionsStore::load();
+                    self.connection_secrets = ConnectionSecrets::load();
+                    let keychain = crate::vault::keychain_store();
+                    let report = sync_secrets(
+                        &mut self.connections,
+                        &mut self.connection_secrets,
+                        keychain,
+                    );
+                    if report.changed() {
+                        let _ = self.save_connections();
+                        let _ = self.save_connection_secrets();
+                    }
+                    if id.is_empty()
+                        && (self.config.endpoint.is_some() || self.config.ssh.is_some())
+                    {
+                        return Control::Reconnect;
+                    }
+                    let Some(connection) = self.connections.find(&id).cloned() else {
+                        let reason = "That server connection no longer exists.".to_string();
+                        self.emit(BackendEvent::Connection(Connection::Failed(reason.clone())));
+                        self.emit(BackendEvent::BootOutcome(Box::new(BootOutcome {
+                            target: BootTarget::Connection(id),
+                            connection: None,
+                            missing: true,
+                            status: ProbeStatus::Unreachable { reason },
+                            cli: CliStatus::Missing,
+                            server_version: None,
+                        })));
+                        return Control::Continue;
+                    };
+                    self.use_connection(&connection);
+                    self.connections
+                        .set_active(Some(id), crate::state::now_ms());
+                    self.save_connections();
+                    self.emit_connections();
+                    return Control::Reconnect;
+                }
             }
-            self.connections = ConnectionsStore::load();
-            self.connection_secrets = ConnectionSecrets::load();
-            if let Some(id) = draft.id.as_deref()
-                && self.connections.find(id).is_none()
-            {
-                self.emit(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: "That server connection no longer exists.".into(),
-                });
-                return Control::Continue;
-            }
-            let active = self.connections.active_id().map(str::to_string);
-            let previous = draft
-                .id
-                .as_deref()
-                .and_then(|id| self.connections.find(id).cloned());
-            let id = self
-                .connections
-                .upsert(draft.clone(), crate::state::now_ms());
-            let keychain = crate::vault::keychain_store();
-            let outcome = apply_connection_save(
-                &mut self.connections,
-                &mut self.connection_secrets,
-                keychain,
-                previous.as_ref(),
-                &id,
-            );
-            let report = &outcome.report;
-            if !self.save_connections() {
-                self.connections = ConnectionsStore::load();
-                self.connection_secrets = ConnectionSecrets::load();
-                self.emit_connections();
-                return Control::Continue;
-            }
-            if !self.save_connection_secrets() {
-                tracing::warn!(connection = %id, "connection saved but secret references were not");
-            }
-            self.emit_connections();
-            let (saved_name, saved_kind) = self
-                .connections
-                .find(&id)
-                .map(|connection| {
-                    (
-                        connection.display_name(),
-                        if connection.is_ssh() {
-                            "ssh"
-                        } else {
-                            "endpoint"
-                        },
-                    )
-                })
-                .unwrap_or_else(|| (draft.name.clone(), "endpoint"));
-            let password_cleared = outcome.target_changed
-                && self.connections.find(&id).is_some_and(|connection| {
-                    !connection.is_ssh()
-                        && connection.password.is_none()
-                        && self.connection_secrets.find(&id).is_none()
-                });
-            self.audit(
-                "user",
-                "connection",
-                format!("Saved server connection \"{saved_name}\""),
-                "saved",
-                json!({
-                    "connection": id,
-                    "kind": saved_kind,
-                    "target_changed": outcome.target_changed,
-                    "invalidated_account": outcome.invalidated_account,
-                    "passwords_moved_to_keychain": report.migrated,
-                    "passwords_kept_inline": report.kept_inline,
-                }),
-            );
-            if report.kept_inline > 0 {
-                let reason = report
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "the OS keychain is unavailable".into());
-                self.emit(BackendEvent::Toast {
-                    kind: ToastKind::Warning,
-                    message: format!(
-                        "Server connection saved. The password stays in plaintext because {reason}."
-                    ),
-                });
-            } else if password_cleared {
-                self.emit(BackendEvent::Toast {
-                    kind: ToastKind::Warning,
-                    message: "Server connection saved. The endpoint changed, so the saved password was cleared; enter it again.".into(),
-                });
-            } else {
-                self.emit(BackendEvent::Toast {
-                    kind: ToastKind::Success,
-                    message: "Server connection saved.".into(),
-                });
-            }
-            let editing_active = active.as_deref() == Some(id.as_str());
-            if editing_active && let Some(connection) = self.connections.find(&id).cloned() {
-                self.use_connection(&connection);
-                self.connections
-                    .set_active(Some(id), crate::state::now_ms());
-                self.save_connections();
-                self.emit_connections();
+        }
+        if let Action::ProbeConnection { draft, request_id } = &action {
+            let request_id = *request_id;
+            let draft = draft.clone();
+            let status = self.probe_draft(&draft).await;
+            self.emit(BackendEvent::ProbeResult { request_id, status });
+            return Control::Continue;
+        }
+        if let Action::ValidateBinary { path, request_id } = &action {
+            let path = path.clone();
+            let validation_path = path.clone();
+            let request_id = *request_id;
+            let result = tokio::task::spawn_blocking(move || {
+                let candidate = std::path::PathBuf::from(&validation_path);
+                rchamber_api::process::validate_opencode_binary(&candidate)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("validation could not run: {error}")));
+            self.emit(BackendEvent::BinaryValidated {
+                request_id,
+                path,
+                result,
+            });
+            return Control::Continue;
+        }
+        if let Action::SetOpencodeBinary { path } = &action {
+            self.config.opencode_binary = path
+                .as_ref()
+                .map(|path| path.trim().to_string())
+                .filter(|path| !path.is_empty());
+            if self.config.endpoint.is_none() && self.config.ssh.is_none() {
                 return Control::Reconnect;
             }
             return Control::Continue;
@@ -1151,7 +1370,12 @@ impl Inner {
             },
             Action::ConnectServer { .. }
             | Action::SaveConnection { .. }
+            | Action::ConnectDraft { .. }
             | Action::DeleteConnection { .. }
+            | Action::ResolveBoot { .. }
+            | Action::ProbeConnection { .. }
+            | Action::ValidateBinary { .. }
+            | Action::SetOpencodeBinary { .. }
             | Action::InstallExtension { .. }
             | Action::InstallExtensionUrl { .. }
             | Action::ApproveExtension { .. }
@@ -3051,6 +3275,185 @@ impl Inner {
         }
     }
 
+    fn handle_save_connection(&mut self, draft: ConnectionDraft, activate: bool) -> Control {
+        if let Err(message) = validate_connection_draft(&draft) {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message,
+            });
+            return Control::Continue;
+        }
+        self.connections = ConnectionsStore::load();
+        self.connection_secrets = ConnectionSecrets::load();
+        if let Some(id) = draft.id.as_deref()
+            && self.connections.find(id).is_none()
+        {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message: "That server connection no longer exists.".into(),
+            });
+            return Control::Continue;
+        }
+        let active = self.connections.active_id().map(str::to_string);
+        let previous = draft
+            .id
+            .as_deref()
+            .and_then(|id| self.connections.find(id).cloned());
+        let id = self
+            .connections
+            .upsert(draft.clone(), crate::state::now_ms());
+        let keychain = crate::vault::keychain_store();
+        let outcome = apply_connection_save(
+            &mut self.connections,
+            &mut self.connection_secrets,
+            keychain,
+            previous.as_ref(),
+            &id,
+        );
+        let report = &outcome.report;
+        if !self.save_connections() {
+            self.connections = ConnectionsStore::load();
+            self.connection_secrets = ConnectionSecrets::load();
+            self.emit_connections();
+            return Control::Continue;
+        }
+        if !self.save_connection_secrets() {
+            tracing::warn!(connection = %id, "connection saved but secret references were not");
+        }
+        if activate {
+            self.connections
+                .set_active(Some(id.clone()), crate::state::now_ms());
+            self.save_connections();
+        }
+        self.emit_connections();
+        let (saved_name, saved_kind) = self
+            .connections
+            .find(&id)
+            .map(|connection| {
+                (
+                    connection.display_name(),
+                    if connection.is_ssh() {
+                        "ssh"
+                    } else {
+                        "endpoint"
+                    },
+                )
+            })
+            .unwrap_or_else(|| (draft.name.clone(), "endpoint"));
+        let password_cleared = outcome.target_changed
+            && self.connections.find(&id).is_some_and(|connection| {
+                !connection.is_ssh()
+                    && connection.password.is_none()
+                    && self.connection_secrets.find(&id).is_none()
+            });
+        self.audit(
+            "user",
+            "connection",
+            format!("Saved server connection \"{saved_name}\""),
+            "saved",
+            json!({
+                "connection": id,
+                "kind": saved_kind,
+                "target_changed": outcome.target_changed,
+                "invalidated_account": outcome.invalidated_account,
+                "passwords_moved_to_keychain": report.migrated,
+                "passwords_kept_inline": report.kept_inline,
+            }),
+        );
+        if report.kept_inline > 0 {
+            let reason = report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "the OS keychain is unavailable".into());
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Warning,
+                message: format!(
+                    "Server connection saved. The password stays in plaintext because {reason}."
+                ),
+            });
+        } else if password_cleared {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Warning,
+                message: "Server connection saved. The endpoint changed, so the saved password was cleared; enter it again.".into(),
+            });
+        } else {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Success,
+                message: "Server connection saved.".into(),
+            });
+        }
+        let editing_active = active.as_deref() == Some(id.as_str()) || activate;
+        if editing_active && let Some(connection) = self.connections.find(&id).cloned() {
+            self.use_connection(&connection);
+            self.connections
+                .set_active(Some(id), crate::state::now_ms());
+            self.save_connections();
+            self.emit_connections();
+            return Control::Reconnect;
+        }
+        Control::Continue
+    }
+
+    async fn probe_draft(&self, draft: &ConnectionDraft) -> ProbeStatus {
+        let value = draft.value.trim();
+        if value.is_empty() {
+            return ProbeStatus::Unreachable {
+                reason: "Enter a server address.".into(),
+            };
+        }
+        match draft.kind {
+            ConnectionKind::Endpoint => {
+                let password = draft
+                    .password
+                    .clone()
+                    .filter(|password| !password.trim().is_empty())
+                    .or_else(|| {
+                        draft.id.as_deref().and_then(|id| {
+                            self.connections.find(id).and_then(|connection| {
+                                resolve_connection_password(
+                                    connection,
+                                    &self.connection_secrets,
+                                    crate::vault::keychain_store(),
+                                )
+                            })
+                        })
+                    })
+                    .filter(|password| !password.trim().is_empty());
+                rchamber_api::probe(value, password.as_deref(), Duration::from_secs(6)).await
+            }
+            ConnectionKind::Ssh => {
+                if let Err(error) = rchamber_api::parse_target(value) {
+                    return ProbeStatus::Unreachable {
+                        reason: error.to_string(),
+                    };
+                }
+                let directory = if draft.remote_directory.trim().is_empty() {
+                    ".".to_string()
+                } else {
+                    draft.remote_directory.trim().to_string()
+                };
+                let started = Instant::now();
+                match rchamber_api::ssh::launch(rchamber_api::SshLaunchOptions {
+                    target: value.to_string(),
+                    directory: Some(directory),
+                })
+                .await
+                {
+                    Ok(handle) => {
+                        let version = handle.info.version.clone();
+                        let latency_ms =
+                            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                        drop(handle);
+                        ProbeStatus::for_version(&version, latency_ms)
+                    }
+                    Err(error) => ProbeStatus::Unreachable {
+                        reason: error.to_string(),
+                    },
+                }
+            }
+        }
+    }
+
     fn use_connection(&mut self, connection: &SavedConnection) {
         match connection.kind {
             ConnectionKind::Ssh => {
@@ -4410,6 +4813,9 @@ fn host_call_gate(
 fn event_kind(event: &BackendEvent) -> &'static str {
     match event {
         BackendEvent::Connection(_) => "connection",
+        BackendEvent::BootOutcome(_) => "boot-outcome",
+        BackendEvent::ProbeResult { .. } => "probe-result",
+        BackendEvent::BinaryValidated { .. } => "binary-validated",
         BackendEvent::Server(_) => "server",
         BackendEvent::Sessions(_) => "sessions",
         BackendEvent::SessionUpsert(_) => "session-upsert",

@@ -1,3 +1,4 @@
+use rchamber_api::ProbeStatus;
 use rchamber_api::PromptFile;
 use rchamber_api::models::{
     FileDiff, FileEntry, McpServer, Model, ModelRef, PermissionRequest, Project, ServerInfo,
@@ -5,7 +6,59 @@ use rchamber_api::models::{
 };
 use serde_json::Value;
 
-use crate::connections::{ConnectionDraft, SavedConnection};
+use crate::connections::{ConnectionDraft, ConnectionKind, SavedConnection};
+
+/// What a boot resolution is trying to connect to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootTarget {
+    /// The managed local OpenCode server started by RustChamber.
+    Local,
+    /// A saved connection id in `connections.json`.
+    Connection(String),
+}
+
+/// Result of checking for the local OpenCode CLI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CliStatus {
+    #[default]
+    Missing,
+    Found {
+        path: String,
+        version: String,
+    },
+    Unsupported {
+        path: String,
+        version: String,
+        major: u64,
+    },
+    NotRunnable {
+        path: String,
+        reason: String,
+    },
+}
+
+/// Identity of a saved connection used by the boot outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootConnection {
+    pub id: String,
+    pub name: String,
+    pub kind: ConnectionKind,
+    pub endpoint: Option<String>,
+    pub ssh: Option<String>,
+}
+
+/// Typed result of one boot attempt. Computed in the backend actor; the UI
+/// never performs network or process I/O to derive it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootOutcome {
+    pub target: BootTarget,
+    pub connection: Option<BootConnection>,
+    /// The requested saved connection no longer exists in the store.
+    pub missing: bool,
+    pub status: ProbeStatus,
+    pub cli: CliStatus,
+    pub server_version: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct TrackedProject {
@@ -130,8 +183,31 @@ pub enum Action {
     SaveConnection {
         draft: ConnectionDraft,
     },
+    /// Save or update a connection draft, make it active, and resolve boot.
+    ConnectDraft {
+        draft: ConnectionDraft,
+    },
     DeleteConnection {
         id: String,
+    },
+    /// Re-probe, re-launch, or reconnect the given target and emit a fresh
+    /// [`BackendEvent::BootOutcome`].
+    ResolveBoot {
+        target: BootTarget,
+    },
+    /// Probe a connection draft without saving it.
+    ProbeConnection {
+        draft: ConnectionDraft,
+        request_id: u64,
+    },
+    /// Validate a user-picked OpenCode binary (`--version` major 2).
+    ValidateBinary {
+        path: String,
+        request_id: u64,
+    },
+    /// Use (or clear) a custom local OpenCode binary and reconnect.
+    SetOpencodeBinary {
+        path: Option<String>,
     },
     InstallExtension {
         path: String,
@@ -263,6 +339,16 @@ pub enum GitAppliedOp {
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
     Connection(Connection),
+    BootOutcome(Box<BootOutcome>),
+    ProbeResult {
+        request_id: u64,
+        status: ProbeStatus,
+    },
+    BinaryValidated {
+        request_id: u64,
+        path: String,
+        result: Result<String, String>,
+    },
     Server(Box<ServerInfo>),
     Sessions(Vec<Session>),
     SessionUpsert(Box<Session>),
@@ -599,5 +685,6 @@ pub struct LaunchConfig {
     pub password: Option<String>,
     pub ssh: Option<String>,
     pub ssh_directory: Option<String>,
+    pub opencode_binary: Option<String>,
     pub audit_enabled: bool,
 }

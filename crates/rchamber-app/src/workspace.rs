@@ -122,14 +122,21 @@ impl Default for WorkspaceStore {
 }
 
 impl WorkspaceStore {
-    pub fn path() -> Option<PathBuf> {
+    fn config_dir() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("RCHAMBER_CONFIG_DIR").filter(|value| !value.is_empty())
+        {
+            return Some(PathBuf::from(dir));
+        }
         let base = directories::BaseDirs::new()?;
-        Some(base.config_dir().join("rustchamber").join("workspace.json"))
+        Some(base.config_dir().join("rustchamber"))
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        Some(Self::config_dir()?.join("workspace.json"))
     }
 
     pub fn chats_directory() -> Option<PathBuf> {
-        let base = directories::BaseDirs::new()?;
-        let path = base.config_dir().join("rustchamber").join("chats");
+        let path = Self::config_dir()?.join("chats");
         std::fs::create_dir_all(&path).ok()?;
         Some(path)
     }

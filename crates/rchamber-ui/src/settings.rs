@@ -432,6 +432,10 @@ pub fn open_extensions(ctx: &egui::Context) {
     set(ctx, Id::unique("settings.section"), Section::Extensions);
 }
 
+pub fn open_providers(ctx: &egui::Context) {
+    set(ctx, Id::unique("settings.section"), Section::Providers);
+}
+
 fn current_section(ctx: &egui::Context) -> Section {
     let section: Section = get(ctx, Id::unique("settings.section"));
     if PAGES.iter().any(|page| page.section == section) {
@@ -906,7 +910,6 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     } else {
         reset(ctx);
     }
-    connection_dialogs(ctx, app);
 }
 
 fn paint_card(ui: &Ui, rect: Rect, p: &Palette, shadow: &egui::epaint::Shadow) {
@@ -3677,7 +3680,7 @@ fn dialogs_connection_field(
     }
 }
 
-fn connection_dialogs(ctx: &egui::Context, app: &mut RustChamber) {
+pub fn connection_dialogs(ctx: &egui::Context, app: &mut RustChamber) {
     remove_connection_dialog(ctx, app);
     connection_dialog(ctx, app);
 }
@@ -4854,6 +4857,20 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                         Icon::ArrowUpRight,
                     );
                 });
+                ui.add_space(6.0);
+                if widgets::button(
+                    ui,
+                    "Take the tour",
+                    Some(Icon::Spark),
+                    widgets::ButtonVariant::Outline,
+                    widgets::ButtonSize::Sm,
+                    p,
+                )
+                .clicked()
+                {
+                    app.ui.show_settings = false;
+                    crate::tour::open(app, true);
+                }
             });
         });
     });

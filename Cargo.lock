@@ -4511,6 +4511,7 @@ dependencies = [
  "tree-sitter-json",
  "tree-sitter-python",
  "tree-sitter-rust",
+ "url",
  "zip 2.6.1",
 ]
 

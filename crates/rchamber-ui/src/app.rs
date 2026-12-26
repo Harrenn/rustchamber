@@ -419,6 +419,8 @@ pub struct UiState {
     pub extension_logs: HashSet<String>,
     pub extension_store_query: String,
     pub extension_store_requested: bool,
+    pub first_run: crate::first_run::State,
+    pub tour: crate::tour::State,
 }
 
 impl UiState {
@@ -718,6 +720,7 @@ impl RustChamber {
             password,
             ssh,
             ssh_directory,
+            opencode_binary: settings.opencode_binary.clone(),
             audit_enabled: settings.audit_enabled,
         };
         let backend = Backend::spawn(config, Arc::clone(&wake));
@@ -1049,6 +1052,11 @@ impl RustChamber {
                     .map(|p| p.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| ".".into())
+    }
+
+    /// Seconds since startup; used by UI timers such as the onboarding ticker.
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
     }
 
     pub fn open_settings(&mut self) {
@@ -1432,6 +1440,8 @@ impl RustChamber {
             || self.ui.extension_approval.is_some()
             || self.ui.extension_remove.is_some()
             || !self.model.capability_prompts.is_empty()
+            || self.ui.first_run.open
+            || self.ui.tour.open
     }
 
     fn open_palette(&mut self, prefix: Option<&str>) {
@@ -1505,6 +1515,10 @@ impl RustChamber {
                         decision: decision.to_string(),
                     });
                 }
+            }
+            Command::ReplayTour => {
+                self.ui.show_settings = false;
+                crate::tour::open(self, true);
             }
         }
     }
@@ -1595,6 +1609,8 @@ impl RustChamber {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && !self.ui.palette_open
             && !self.ui.show_settings
+            && !self.ui.first_run.open
+            && !self.ui.tour.open
             && !focus.terminal
         {
             let dismissed = self.ui.show_changes
@@ -2103,6 +2119,8 @@ impl eframe::App for RustChamber {
                 locale: self.extension_locale.clone(),
             });
         }
+        crate::first_run::frame(self, &ctx);
+        crate::tour::frame(self, &ctx);
         self.keyboard(&ctx);
         if !self.ui.context_open {
             self.ui.expanded = false;
@@ -2513,6 +2531,8 @@ impl eframe::App for RustChamber {
 
         self.extension_install_dialog(&ctx);
         self.capability_dialog(&ctx);
+        crate::first_run::show(&ctx, self);
+        crate::tour::show(&ctx, self);
         if self.ui.show_settings {
             settings::show(&ctx, self);
         } else {
@@ -2526,6 +2546,7 @@ impl eframe::App for RustChamber {
         crate::update::show(&ctx, self);
         self.rename_dialog(&ctx);
         crate::add_project::show(&ctx, self);
+        settings::connection_dialogs(&ctx, self);
         self.toasts(&ctx, layout.rail);
         self.sync_viewer_selection(&ctx);
 

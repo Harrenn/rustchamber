@@ -40,7 +40,24 @@ Dependencies point downward: `rchamber` depends on `rchamber-ui`; the UI depends
 
 The active connection is one of three shapes: the implicit managed local server, a saved
 HTTP endpoint, or a saved SSH target. `Action::ConnectServer` selects one and persists it as
-the last active connection; the next launch uses the same entry.
+the last active connection; the next launch uses the same entry. `Action::ConnectDraft`
+saves or updates a connection, activates it, and reconnects in one step, while
+`Action::ResolveBoot { target }` re-probes or re-launches the local, saved-endpoint, or SSH
+target and emits a fresh typed `BootOutcome` (`local` or connection id, probe status, CLI
+detection, server version, or a missing-connection marker). Repeated `ResolveBoot` requests
+for the target that just finished are coalesced, and the model ignores a duplicate request
+while the same target is already pending. Saved endpoints are probed with the same
+`/api/info` → `/global/health` fallback and Basic auth as the client before launch; SSH
+targets use the real tunnel launch result instead of a synthetic latency probe.
+
+The onboarding sheet and product tour are driven by `first_run` and `tour` state plus the
+boot outcome, never by UI-side I/O. A fresh profile opens the sheet with stage persistence
+(`onboarding_last_step`), existing profiles without first-run keys are migrated to
+onboarded when workspace projects, saved connections, or legacy endpoint/workspace values
+exist, and failed boots render the Home Recovery card with redacted host display
+(scheme + host + port only). Both overlays use `overlay::Modal` for the scrim, AccessKit
+dialog name, initial focus, trapped tab order, Escape/backdrop results, motion-gated entry,
+and focus restoration.
 
 For the managed server, the backend looks for the `opencode` binary in `PATH` and in common
 install locations, then starts:

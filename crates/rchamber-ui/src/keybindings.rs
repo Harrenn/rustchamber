@@ -119,10 +119,11 @@ pub enum Command {
     SurfaceChanges,
     PermissionApprove,
     PermissionDeny,
+    ReplayTour,
 }
 
 impl Command {
-    pub const ALL: [Command; 20] = [
+    pub const ALL: [Command; 21] = [
         Command::NewSession,
         Command::Palette,
         Command::Settings,
@@ -143,6 +144,7 @@ impl Command {
         Command::SurfaceChanges,
         Command::PermissionApprove,
         Command::PermissionDeny,
+        Command::ReplayTour,
     ];
 
     pub fn id(self) -> &'static str {
@@ -167,6 +169,7 @@ impl Command {
             Command::SurfaceChanges => "surface-changes",
             Command::PermissionApprove => "permission-approve",
             Command::PermissionDeny => "permission-deny",
+            Command::ReplayTour => "replay-tour",
         }
     }
 
@@ -196,6 +199,7 @@ impl Command {
             Command::SurfaceChanges => "Go to changes",
             Command::PermissionApprove => "Approve pending permission",
             Command::PermissionDeny => "Deny pending permission",
+            Command::ReplayTour => "Replay tour",
         }
     }
 
@@ -251,6 +255,9 @@ impl Command {
             Command::SurfaceChanges => chord(Key::Num5, true, false, true, false),
             Command::PermissionApprove => chord(Key::Enter, true, false, true, false),
             Command::PermissionDeny => chord(Key::Backspace, true, false, true, false),
+            // Replay is available from the palette and Settings; the command
+            // exists so users can bind an optional chord themselves.
+            Command::ReplayTour => Binding { chords: Vec::new() },
         }
     }
 }
@@ -1366,7 +1373,15 @@ mod tests {
             Key::ArrowLeft
         );
         for command in Command::ALL {
-            assert!(Binding::parse(&command.default_binding().text()).is_some());
+            let binding = command.default_binding();
+            if matches!(command, Command::ReplayTour) {
+                assert!(
+                    binding.chords.is_empty(),
+                    "replay tour is unbound by default"
+                );
+                continue;
+            }
+            assert!(Binding::parse(&binding.text()).is_some());
         }
     }
 

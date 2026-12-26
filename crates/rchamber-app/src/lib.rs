@@ -11,8 +11,9 @@ pub mod vault;
 pub mod workspace;
 
 pub use action::{
-    Action, BackendEvent, CapabilityPrompt, Connection, ExecutionState, GitAppliedOp, GitFileOp,
-    LaunchConfig, LiveEvent, ToastKind, TrackedProject,
+    Action, BackendEvent, BootConnection, BootOutcome, BootTarget, CapabilityPrompt, CliStatus,
+    Connection, ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig, LiveEvent, ToastKind,
+    TrackedProject,
 };
 pub use backend::{ActionSink, Backend, Wake};
 pub use connections::{
@@ -23,7 +24,10 @@ pub use connections::{
     delete_connection_secret, resolve_connection_password, secret_storage_status, server_key,
     sync_secrets,
 };
-pub use state::{AppModel, Chat, GitBlob, GitView, PendingPermission, Startup, Toast, now_ms};
+pub use state::{
+    AppModel, BinaryCheckState, BootState, Chat, GitBlob, GitView, PendingPermission, ProbeState,
+    Startup, Toast, now_ms,
+};
 pub use workspace::{
     DisplayPrefs, ProjectEntry, ProjectSort, SessionGrouping, WORKSPACE_VERSION, WorkspaceStore,
 };

@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use crate::theme::ThemeMode;
 use crate::theme_store::ThemeSettings;
 
+/// Version written when the first-run flow is completed.
+pub const ONBOARDING_VERSION: u32 = 1;
+/// Version of the built-in product tour.
+pub const TOUR_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_theme")]
@@ -60,6 +65,18 @@ pub struct Settings {
     pub vault_enabled: bool,
     #[serde(default = "default_true")]
     pub audit_enabled: bool,
+    #[serde(default)]
+    pub onboarding_done: bool,
+    #[serde(default)]
+    pub onboarding_skipped: bool,
+    #[serde(default)]
+    pub onboarding_version: Option<u32>,
+    #[serde(default)]
+    pub onboarding_last_step: Option<String>,
+    #[serde(default)]
+    pub tour_seen_version: Option<u32>,
+    #[serde(default)]
+    pub opencode_binary: Option<String>,
     #[serde(skip)]
     pub theme_migrated: bool,
 }
@@ -117,23 +134,129 @@ impl Default for Settings {
             desktop_notifications: true,
             vault_enabled: false,
             audit_enabled: true,
+            onboarding_done: false,
+            onboarding_skipped: false,
+            onboarding_version: None,
+            onboarding_last_step: None,
+            tour_seen_version: None,
+            opencode_binary: None,
             theme_migrated: false,
         }
     }
 }
 
+/// Signals used to decide whether a profile without first-run keys belongs to
+/// an existing user. Upgraded profiles must not be shown onboarding or the
+/// automatic tour again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FirstRunSignals {
+    /// A `settings.json` file existed on disk.
+    pub had_file: bool,
+    /// The parsed settings file already contained an `onboarding_done` key.
+    pub had_onboarding_key: bool,
+    /// `workspace.json` lists at least one project.
+    pub has_projects: bool,
+    /// `connections.json` has saved entries or an active connection.
+    pub has_connections: bool,
+    /// The settings file was an empty JSON object `{}`.
+    pub empty_object: bool,
+}
+
+/// Applies the one-time upgrade inference for a settings profile.
+///
+/// A profile that already has `onboarding_done` is left untouched. A missing
+/// settings file or an empty `{}` stays fresh. Any existing profile with
+/// projects or saved connections (or legacy `endpoint` / `workspace` values in
+/// the settings itself) is treated as already onboarded and as having seen the
+/// current tour.
+pub fn migrate_first_run(settings: &mut Settings, signals: FirstRunSignals) -> bool {
+    if !signals.had_file || signals.had_onboarding_key || signals.empty_object {
+        return false;
+    }
+    let legacy_target = settings.endpoint.is_some() || settings.workspace.is_some();
+    if !(signals.has_projects || signals.has_connections || legacy_target) {
+        return false;
+    }
+    settings.onboarding_done = true;
+    settings.onboarding_skipped = false;
+    settings.tour_seen_version = Some(TOUR_VERSION);
+    true
+}
+
+/// Detects a legacy profile from raw `workspace.json` / `connections.json`
+/// bytes without loading either store (and without touching the keychain).
+pub fn profile_file_signals(
+    workspace_json: Option<&[u8]>,
+    connections_json: Option<&[u8]>,
+) -> (bool, bool) {
+    let has_projects = workspace_json.is_some_and(|bytes| {
+        if rchamber_app::vault::looks_like_envelope(bytes) {
+            return true;
+        }
+        serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("projects")
+                    .and_then(|v| v.as_array())
+                    .map(|projects| !projects.is_empty())
+            })
+            .unwrap_or(false)
+    });
+    let has_connections = connections_json.is_some_and(|bytes| {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return false;
+        };
+        let entries = value
+            .get("connections")
+            .and_then(|v| v.as_array())
+            .is_some_and(|connections| !connections.is_empty());
+        let active = value
+            .get("active")
+            .and_then(|v| v.as_str())
+            .is_some_and(|active| !active.trim().is_empty());
+        entries || active
+    });
+    (has_projects, has_connections)
+}
+
 impl Settings {
     pub fn load() -> Self {
         let (mut settings, legacy) = match path() {
-            Some(path) => match std::fs::read_to_string(path) {
+            Some(path) => match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    let has_appearance = serde_json::from_str::<serde_json::Value>(&text)
-                        .ok()
+                    let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
+                    let has_appearance = parsed
+                        .as_ref()
                         .is_some_and(|value| value.get("appearance").is_some());
-                    (
-                        serde_json::from_str::<Self>(&text).unwrap_or_default(),
-                        !has_appearance,
-                    )
+                    let has_onboarding_key = parsed
+                        .as_ref()
+                        .is_some_and(|value| value.get("onboarding_done").is_some());
+                    let is_empty_object = parsed
+                        .as_ref()
+                        .is_some_and(|value| value.as_object().is_some_and(|map| map.is_empty()));
+                    let mut settings = serde_json::from_str::<Self>(&text).unwrap_or_default();
+                    if !has_onboarding_key && !is_empty_object {
+                        let workspace_bytes = rchamber_app::WorkspaceStore::path()
+                            .and_then(|path| std::fs::read(path).ok());
+                        let connections_bytes = rchamber_app::ConnectionsStore::path()
+                            .and_then(|path| std::fs::read(path).ok());
+                        let (has_projects, has_connections) = profile_file_signals(
+                            workspace_bytes.as_deref(),
+                            connections_bytes.as_deref(),
+                        );
+                        migrate_first_run(
+                            &mut settings,
+                            FirstRunSignals {
+                                had_file: true,
+                                had_onboarding_key: has_onboarding_key,
+                                has_projects,
+                                has_connections,
+                                empty_object: is_empty_object,
+                            },
+                        );
+                    }
+                    (settings, !has_appearance)
                 }
                 Err(_) => (Self::default(), true),
             },
@@ -222,8 +345,7 @@ fn write_private(path: &std::path::Path, text: &str) {
 }
 
 pub fn path() -> Option<PathBuf> {
-    let base = directories::BaseDirs::new()?;
-    Some(base.config_dir().join("rustchamber").join("settings.json"))
+    Some(crate::os_integration::config_dir()?.join("settings.json"))
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -413,8 +535,7 @@ pub fn save_drafts_at(
 }
 
 fn drafts_path() -> Option<PathBuf> {
-    let base = directories::BaseDirs::new()?;
-    Some(base.config_dir().join("rustchamber").join("drafts.json"))
+    Some(crate::os_integration::config_dir()?.join("drafts.json"))
 }
 
 #[cfg(test)]
@@ -567,6 +688,147 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert_eq!(std::fs::read(&moved[0]).unwrap(), sealed);
         let _ = rchamber_app::vault::take_notices();
+    }
+
+    #[test]
+    fn first_run_fields_default_off_and_round_trip() {
+        let fresh = Settings::default();
+        assert!(!fresh.onboarding_done);
+        assert!(!fresh.onboarding_skipped);
+        assert_eq!(fresh.onboarding_version, None);
+        assert_eq!(fresh.onboarding_last_step, None);
+        assert_eq!(fresh.tour_seen_version, None);
+        assert_eq!(fresh.opencode_binary, None);
+
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!empty.onboarding_done);
+        assert!(!empty.onboarding_skipped);
+
+        let settings = Settings {
+            onboarding_done: true,
+            onboarding_skipped: true,
+            onboarding_version: Some(ONBOARDING_VERSION),
+            onboarding_last_step: Some("remote".into()),
+            tour_seen_version: Some(TOUR_VERSION),
+            opencode_binary: Some("/opt/opencode/bin/opencode".into()),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert!(back.onboarding_done);
+        assert!(back.onboarding_skipped);
+        assert_eq!(back.onboarding_version, Some(ONBOARDING_VERSION));
+        assert_eq!(back.onboarding_last_step.as_deref(), Some("remote"));
+        assert_eq!(back.tour_seen_version, Some(TOUR_VERSION));
+        assert_eq!(
+            back.opencode_binary.as_deref(),
+            Some("/opt/opencode/bin/opencode")
+        );
+    }
+
+    #[test]
+    fn upgrade_migration_marks_existing_profiles_but_keeps_fresh_profiles_fresh() {
+        let mut upgraded =
+            serde_json::from_str::<Settings>(include_str!("../tests/fixtures/settings-0.4.0.json"))
+                .unwrap();
+        assert!(!upgraded.onboarding_done);
+        assert!(migrate_first_run(
+            &mut upgraded,
+            FirstRunSignals {
+                had_file: true,
+                had_onboarding_key: false,
+                has_projects: true,
+                has_connections: false,
+                ..Default::default()
+            }
+        ));
+        assert!(upgraded.onboarding_done);
+        assert!(!upgraded.onboarding_skipped);
+        assert_eq!(upgraded.tour_seen_version, Some(TOUR_VERSION));
+
+        // Explicit onboarding keys are never overwritten.
+        let mut explicit = Settings::default();
+        assert!(!migrate_first_run(
+            &mut explicit,
+            FirstRunSignals {
+                had_file: true,
+                had_onboarding_key: true,
+                has_projects: true,
+                has_connections: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!explicit.onboarding_done);
+
+        // Absent file or `{}` stay fresh even if files exist beside it.
+        let mut absent = Settings::default();
+        assert!(!migrate_first_run(
+            &mut absent,
+            FirstRunSignals {
+                had_file: false,
+                has_projects: true,
+                has_connections: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!absent.onboarding_done);
+        let mut empty = serde_json::from_str::<Settings>("{}").unwrap();
+        assert!(!migrate_first_run(
+            &mut empty,
+            FirstRunSignals {
+                had_file: true,
+                has_projects: true,
+                has_connections: true,
+                empty_object: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!empty.onboarding_done);
+
+        // Legacy endpoint or workspace values also mark the profile as upgraded.
+        for legacy in [
+            Settings {
+                endpoint: Some("http://127.0.0.1:4096".into()),
+                ..Settings::default()
+            },
+            Settings {
+                workspace: Some("/tmp/project".into()),
+                ..Settings::default()
+            },
+        ] {
+            let mut settings = legacy;
+            assert!(migrate_first_run(
+                &mut settings,
+                FirstRunSignals {
+                    had_file: true,
+                    had_onboarding_key: false,
+                    has_projects: false,
+                    has_connections: false,
+                    ..Default::default()
+                }
+            ));
+            assert!(settings.onboarding_done);
+            assert_eq!(settings.tour_seen_version, Some(TOUR_VERSION));
+        }
+    }
+
+    #[test]
+    fn profile_file_signals_read_projects_and_connections_without_loading_stores() {
+        let workspace = br#"{"projects":[{"id":"p1"}]}"#;
+        let connections = br#"{"active":"conn:1","connections":[{"id":"conn:1"}]}"#;
+        assert_eq!(
+            profile_file_signals(Some(workspace), Some(connections)),
+            (true, true)
+        );
+        assert_eq!(
+            profile_file_signals(Some(br#"{"projects":[]}"#), Some(br#"{}"#)),
+            (false, false)
+        );
+        assert_eq!(
+            profile_file_signals(None, Some(br#"{"active":"conn:2"}"#)),
+            (false, true)
+        );
+        assert_eq!(profile_file_signals(None, None), (false, false));
     }
 
     #[test]

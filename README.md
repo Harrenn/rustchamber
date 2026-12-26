@@ -217,6 +217,12 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
 
 ## What it does
 
+- **First run** — a fresh install opens a skippable onboarding sheet: Welcome, a local setup
+  step with live OpenCode 2.x detection, or connect/test a saved or remote server, then
+  Ready. A binary picker validates the local `opencode` path, saved connections that fail
+  get a Recovery card with a real Retry, and **Get started** reopens the sheet after a skip.
+  The six-slide product tour ends in Add project and replays from **Settings → About** or the
+  command palette. See [`docs/features/first-run.md`](docs/features/first-run.md).
 - **Chat** — streaming Markdown, reasoning, tool and shell cards, plans, permission prompts,
   errors, retries, and completion times.
 - **Projects** — a local project registry with an add-project modal, folder browsing,
@@ -390,10 +396,34 @@ Saved connections live next to the settings file:
 | Linux | `~/.config/rustchamber/connections.json` |
 | Windows | `%APPDATA%\rustchamber\connections.json` |
 
-Endpoint passwords are stored in that file as plain text. SSH entries store no secret.
-The legacy endpoint and password in `settings.json` become the first saved connection and
-stop being authoritative after `connections.json` exists. The open project path is sent to
-the remote server and must also exist on that host; RustChamber does not translate paths.
+Endpoint passwords live in the OS keychain through `connection-secrets.json` (Windows
+Credential Manager, macOS Keychain, Linux Secret Service). When the keychain is unavailable,
+RustChamber keeps the password inline in `connections.json` and says so in Settings and a
+warning. SSH entries store no secret. The legacy endpoint and password in `settings.json`
+become the first saved connection and stop being authoritative after `connections.json`
+exists. The open project path is sent to the remote server and must also exist on that
+host; RustChamber does not translate paths.
+
+### First run
+
+A fresh profile opens a centered sheet over Home with two choices: **Run on this computer**
+walks through detection of the local OpenCode 2.x CLI and server, with an install command,
+an installation guide link, and a validated **Set a custom binary path** picker; **Connect to
+a server** lists saved HTTP and SSH connections, tests an address before enabling Connect,
+and saves an optional password or token in the OS keychain, never in `settings.json`.
+Completing either path reaches **Ready**, where **Open a project** opens the Add-project
+dialog. **Skip for now** leaves a persistent **Get started** chip above Home's tiles until a
+project exists.
+
+After the first run, a six-slide product tour explains choosing models, sessions and the
+queue, reviewing changes, working across machines, and adding a first project. Replay it
+from **Settings → About → Take the tour** or the command palette (`> Replay tour`). Profiles
+upgraded from 0.4.0 that already have projects or saved connections are treated as
+onboarded and never see the sheet or automatic tour. If a saved connection or the local
+server fails, Home shows a Recovery card with the failure category, a redacted address and
+a real **Retry**; **Use this computer instead** or **Connect to a server…** switches target,
+and **Copy details** copies a redacted reason line. Configuration paths honor
+`RCHAMBER_CONFIG_DIR` for isolated profiles and tests.
 
 ### Workspace data
 

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use rchamber_api::ProbeStatus;
 use rchamber_api::models::ServerInfo;
 use rchamber_api::models::{
     Agent, AssistantMessage, Command, FileDiff, McpServer, Message, MessageTime, Model, ModelRef,
@@ -9,8 +10,8 @@ use rchamber_api::models::{
 use rchamber_ext::Widget;
 
 use crate::action::{
-    BackendEvent, CapabilityPrompt, Connection, ExecutionState, LiveEvent, ToastKind,
-    TrackedProject,
+    BackendEvent, BootOutcome, BootTarget, CapabilityPrompt, Connection, ExecutionState, LiveEvent,
+    ToastKind, TrackedProject,
 };
 use crate::attachments::AttachmentItem;
 use crate::connections::{ConnectionKind, ConnectionsStore};
@@ -398,6 +399,55 @@ pub enum GitBlob {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeState {
+    pub request_id: u64,
+    pub result: Option<ProbeStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryCheckState {
+    pub request_id: u64,
+    pub path: String,
+    pub result: Result<String, String>,
+}
+
+/// Boot/probe state owned by the model and filled only by backend events.
+#[derive(Clone, Debug, Default)]
+pub struct BootState {
+    pub outcome: Option<BootOutcome>,
+    /// A boot request is in flight; buttons stay disabled and repeated
+    /// identical requests are coalesced.
+    pub pending: bool,
+    pub pending_target: Option<BootTarget>,
+    pub probe: Option<ProbeState>,
+    pub binary_check: Option<BinaryCheckState>,
+}
+
+impl BootState {
+    /// Marks a boot request in flight. Returns `false` when the same target is
+    /// already pending so repeated clicks coalesce into one request.
+    pub fn begin_request(&mut self, target: Option<BootTarget>) -> bool {
+        if self.pending
+            && match (&self.pending_target, &target) {
+                (None, _) => true,
+                (Some(_), None) => true,
+                (Some(pending), Some(requested)) => pending == requested,
+            }
+        {
+            return false;
+        }
+        self.pending = true;
+        self.pending_target = target;
+        true
+    }
+
+    pub fn finish_request(&mut self) {
+        self.pending = false;
+        self.pending_target = None;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GitView {
     pub workspace: String,
@@ -423,6 +473,7 @@ pub struct GitView {
 pub struct AppModel {
     pub connection: Connection,
     pub connection_detail: Option<String>,
+    pub boot: BootState,
     pub server: Option<ServerInfo>,
     pub sessions: Vec<Session>,
     pub session_previews: HashMap<String, String>,
@@ -475,6 +526,7 @@ impl Default for AppModel {
         Self {
             connection: Connection::Disconnected,
             connection_detail: None,
+            boot: BootState::default(),
             server: None,
             sessions: Vec::new(),
             session_previews: HashMap::new(),
@@ -531,6 +583,18 @@ impl AppModel {
                     Connection::Failed(_) | Connection::Disconnected => Startup::Failed,
                     Connection::Reconnecting(_) => self.startup,
                 };
+                // A dropped connection after a successful boot has no typed
+                // reason; clear the stale successful outcome so the generic
+                // failure card is used until the next boot outcome arrives.
+                if matches!(connection, Connection::Failed(_))
+                    && self
+                        .boot
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|outcome| outcome.status.is_connectable())
+                {
+                    self.boot.outcome = None;
+                }
                 // Requests belong to the server that asked them. A new
                 // connection attempt or a lost connection invalidates them;
                 // a transient SSE reconnect keeps the same server and map.
@@ -540,6 +604,27 @@ impl AppModel {
                 ) {
                     self.clear_pending_permissions();
                 }
+            }
+            BackendEvent::BootOutcome(outcome) => {
+                self.boot.finish_request();
+                self.boot.outcome = Some(*outcome);
+            }
+            BackendEvent::ProbeResult { request_id, status } => {
+                self.boot.probe = Some(ProbeState {
+                    request_id,
+                    result: Some(status),
+                });
+            }
+            BackendEvent::BinaryValidated {
+                request_id,
+                path,
+                result,
+            } => {
+                self.boot.binary_check = Some(BinaryCheckState {
+                    request_id,
+                    path,
+                    result,
+                });
             }
             BackendEvent::Server(info) => {
                 self.connection_detail =
@@ -3347,5 +3432,67 @@ mod tests {
         let active = model.active.as_ref().expect("active chat");
         assert!(active.awaiting_permission);
         assert_eq!(active.pending.len(), 1);
+    }
+
+    #[test]
+    fn boot_outcome_probe_and_binary_events_update_model_state() {
+        let mut model = AppModel::default();
+        let target = BootTarget::Connection("conn:1".into());
+        assert!(model.boot.begin_request(Some(target.clone())));
+        assert!(!model.boot.begin_request(Some(target.clone())));
+        assert!(model.boot.begin_request(Some(BootTarget::Local)));
+        assert!(model.boot.pending);
+
+        let outcome = BootOutcome {
+            target: target.clone(),
+            connection: Some(crate::action::BootConnection {
+                id: "conn:1".into(),
+                name: "Build box".into(),
+                kind: ConnectionKind::Endpoint,
+                endpoint: Some("https://build.example.com".into()),
+                ssh: None,
+            }),
+            missing: false,
+            status: ProbeStatus::Unreachable {
+                reason: "connection refused".into(),
+            },
+            cli: crate::action::CliStatus::Missing,
+            server_version: None,
+        };
+        model.apply(BackendEvent::BootOutcome(Box::new(outcome.clone())));
+        assert_eq!(model.boot.outcome.as_ref(), Some(&outcome));
+        assert!(!model.boot.pending);
+        assert_eq!(model.boot.pending_target, None);
+
+        model.apply(BackendEvent::ProbeResult {
+            request_id: 7,
+            status: ProbeStatus::Auth,
+        });
+        let probe = model.boot.probe.as_ref().unwrap();
+        assert_eq!(probe.request_id, 7);
+        assert_eq!(probe.result, Some(ProbeStatus::Auth));
+
+        model.apply(BackendEvent::BinaryValidated {
+            request_id: 9,
+            path: "/opt/opencode".into(),
+            result: Ok("2.0.1".into()),
+        });
+        let check = model.boot.binary_check.as_ref().unwrap();
+        assert_eq!(check.request_id, 9);
+        assert_eq!(check.path, "/opt/opencode");
+        assert_eq!(check.result, Ok("2.0.1".into()));
+
+        // A successful outcome is dropped when the connection later fails
+        // without a typed boot failure, so the generic failure path wins.
+        let ok = BootOutcome {
+            status: ProbeStatus::Ok { latency_ms: 12 },
+            ..outcome
+        };
+        model.apply(BackendEvent::BootOutcome(Box::new(ok)));
+        assert!(model.boot.outcome.is_some());
+        model.apply(BackendEvent::Connection(Connection::Failed(
+            "unexpected disconnect".into(),
+        )));
+        assert!(model.boot.outcome.is_none());
     }
 }

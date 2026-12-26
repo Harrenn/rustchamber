@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- **First run:** a fresh profile opens a skippable onboarding sheet over Home. Welcome offers
+  a local setup checklist (live OpenCode 2.x detection driven by backend events, a 2 s
+  ticker only while visible, OS-aware install command with copy feedback, installation guide
+  link, and a validated custom binary picker) or a server step with saved connections, URL
+  validation, optional keychain-backed password, six-state connection test banners, SSH
+  machine setup, and Connect gating. Ready opens the Add-project dialog or starts the tour;
+  Skip leaves a persistent **Get started** chip until a project exists. Settings store the
+  first-run progress fields with defaults, and upgraded profiles with projects or saved
+  connections are inferred as onboarded without showing the sheet or automatic tour.
+- **Boot outcome and recovery:** the backend now resolves a typed boot outcome (local,
+  saved HTTP endpoint, or SSH with a probe status and CLI detection) and emits it as an
+  event; `ResolveBoot` re-probes, reconnects, coalesces repeated requests, and updates the
+  outcome. New `rchamber-api` probe classification covers ok/latency, auth, update
+  recommended, incompatible, wrong service, and unreachable against local mock servers.
+  Failed boots show a Recovery card with the variant-specific copy, redacted scheme/host/port
+  display, Retry, target-switch, settings, guide, and redacted Copy details actions; the
+  generic failure message remains for unexpected disconnects.
+- **Product tour and modal primitive:** a reusable modal/focus-trap primitive backs the
+  onboarding sheet and a six-slide painted product tour (models hidden when the catalog is
+  empty, saved-server empty state, bold/placeholder parser, arrow/dot/Continue/Esc keyboard
+  paths, focus restore, reduced-motion-gated entry, single-column narrow layout). The tour
+  runs once after onboarding when no project exists and the connection is Ready, closes when
+  the first project appears, and replays from **Settings → About → Take the tour** or the
+  palette's **Replay tour** command. `RCHAMBER_CONFIG_DIR` now relocates settings, drafts,
+  workspace, connections, and secret-reference files consistently.
+
 ## 0.4.0 - 2026-12-26
 
 - **Native diff workbench:** the Changes surface now loads worktree and index diffs

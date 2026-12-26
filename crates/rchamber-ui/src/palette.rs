@@ -859,6 +859,7 @@ fn key_command_icon(command: keybindings::Command) -> Icon {
         Command::SurfaceChanges => Icon::Diff,
         Command::PermissionApprove => Icon::Check,
         Command::PermissionDeny => Icon::Close,
+        Command::ReplayTour => Icon::Spark,
         Command::Palette | Command::QuickOpen | Command::QuickActions => Icon::Command,
     }
 }
@@ -886,6 +887,7 @@ fn key_command_detail(command: keybindings::Command) -> &'static str {
         Command::SurfaceChanges => "show the changes panel",
         Command::PermissionApprove => "allow the pending permission once",
         Command::PermissionDeny => "reject the pending permission",
+        Command::ReplayTour => "walk through the tour again",
     }
 }
 
@@ -1468,6 +1470,38 @@ mod tests {
             shortcut: None,
             command: PaletteCommand::Home,
         }
+    }
+
+    #[test]
+    fn replay_tour_is_searchable_in_the_palette() {
+        let keymap = Keymap::default();
+        let entries = key_command_catalog(&keymap);
+        assert!(
+            entries.iter().any(|entry| entry.label == "Replay tour"),
+            "palette actions should include replay tour"
+        );
+        assert_eq!(
+            keybindings::Command::from_id("replay-tour"),
+            Some(keybindings::Command::ReplayTour)
+        );
+        assert!(
+            keymap
+                .binding(keybindings::Command::ReplayTour)
+                .chords
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn palette_exposes_replay_command_details() {
+        assert_eq!(
+            key_command_icon(keybindings::Command::ReplayTour),
+            Icon::Spark
+        );
+        assert_eq!(
+            key_command_detail(keybindings::Command::ReplayTour),
+            "walk through the tour again"
+        );
     }
 
     #[test]
