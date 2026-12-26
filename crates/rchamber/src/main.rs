@@ -12,6 +12,47 @@ mod args;
 mod instance;
 mod platform;
 
+/// Tees formatted log lines to stderr and to the bounded in-process buffer
+/// that feeds "Copy diagnostics" in Settings → About.
+struct DiagnosticsLogWriter;
+
+struct DiagnosticsLineWriter {
+    pending: Vec<u8>,
+}
+
+impl std::io::Write for DiagnosticsLineWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), buf);
+        self.pending.extend_from_slice(buf);
+        while let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=position).collect();
+            let text = String::from_utf8_lossy(&line);
+            rchamber_ui::diagnostics::push_log_line(&text);
+        }
+        // Bound a pathological write without a newline.
+        if self.pending.len() > 16 * 1024 {
+            let text = String::from_utf8_lossy(&self.pending).to_string();
+            rchamber_ui::diagnostics::push_log_line(&text);
+            self.pending.clear();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut std::io::stderr())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagnosticsLogWriter {
+    type Writer = DiagnosticsLineWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DiagnosticsLineWriter {
+            pending: Vec::new(),
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     rchamber_ui::perf::mark_process_start();
     let raw_args: Vec<String> = std::env::args().collect();
@@ -84,6 +125,7 @@ fn main() -> eframe::Result<()> {
         }))
         .with_target(false)
         .compact()
+        .with_writer(DiagnosticsLogWriter)
         .init();
 
     let screenshot = std::env::var_os("RCHAMBER_SCREENSHOT").is_some();

@@ -15,7 +15,7 @@ pub const SECRETS_VERSION: u32 = 1;
 
 /// RustChamber config folder, honoring `RCHAMBER_CONFIG_DIR` for portable
 /// runs and tests.
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("RCHAMBER_CONFIG_DIR").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(dir));
     }

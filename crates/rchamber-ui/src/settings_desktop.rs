@@ -238,11 +238,129 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 app.settings.save();
                 ui.ctx().request_repaint();
             }
+            let events_enabled = app.settings.desktop_notifications;
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            let mut changed = false;
+            let mut settings = app.settings.notifications.clone();
+            if toggle_row(
+                ui,
+                p,
+                "Agent finished",
+                "A running turn ends while RustChamber is in the background.",
+                &mut settings.turns,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            if toggle_row(
+                ui,
+                p,
+                "Permission needed",
+                "Any session asks for approval. These alerts fire even while the window is focused.",
+                &mut settings.permissions,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            if toggle_row(
+                ui,
+                p,
+                "Agent error",
+                "A turn ends with an error while RustChamber is in the background.",
+                &mut settings.errors,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            if toggle_row(
+                ui,
+                p,
+                "Connection lost",
+                "The connection to the OpenCode server fails while RustChamber is in the background.",
+                &mut settings.connection,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            muted(
+                ui,
+                p,
+                "Title and body templates are optional. Leave them empty for the built-in text. Only {session}, {project}, and {app} are replaced; message content is never available to notifications.",
+            );
+            ui.add_space(theme::SPACE_2);
+            let field_width = (ui.available_width() - 120.0).clamp(160.0, 420.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(field_width, 0.0),
+                    Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(field_width);
+                        muted_label(ui, p, "Title template");
+                    },
+                );
+                let response = widgets::text_field_ex(
+                    ui,
+                    &mut settings.templates.title,
+                    "e.g. {app}: {session}",
+                    false,
+                    events_enabled,
+                    p,
+                    Id::unique("rchamber.settings.desktop.notify-title"),
+                );
+                if response.changed() {
+                    changed = true;
+                }
+            });
+            ui.add_space(theme::SPACE_2);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(field_width, 0.0),
+                    Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(field_width);
+                        muted_label(ui, p, "Body template");
+                    },
+                );
+                let response = widgets::text_field_ex(
+                    ui,
+                    &mut settings.templates.body,
+                    "{session} in {project} needs attention",
+                    false,
+                    events_enabled,
+                    p,
+                    Id::unique("rchamber.settings.desktop.notify-body"),
+                );
+                if response.changed() {
+                    changed = true;
+                }
+            });
+            if changed {
+                app.settings.notifications = settings;
+                app.settings.save();
+                ui.ctx().request_repaint();
+            }
             ui.add_space(theme::SPACE_3);
             if widgets::secondary_button(ui, "Send test notification", Some(Icon::MessageSquare), p)
                 .clicked()
             {
-                app.os.send_test_notification();
+                let templates = app.settings.notifications.templates.clone();
+                app.os.send_test_notification(&templates);
                 // Give the worker a moment, then refresh the error line.
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(400));
@@ -418,6 +536,14 @@ fn divider(ui: &mut Ui, p: &Palette) {
         rect.left()..=rect.right(),
         rect.center().y,
         Stroke::new(theme::HAIRLINE, p.border_soft),
+    );
+}
+
+fn muted_label(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(theme::font(theme::TEXT_META))
+            .color(p.fg),
     );
 }
 

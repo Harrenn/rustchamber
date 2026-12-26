@@ -18,9 +18,11 @@ use eframe::egui::{self, ViewportCommand, ViewportId};
 use rchamber_app::{Action, Connection};
 
 use crate::app::RustChamber;
-use crate::persist::Settings;
+use crate::persist::{NotificationSettings, NotificationTemplates, Settings};
 
 const NOTIFY_TITLE_MAX: usize = 80;
+const NOTIFY_BODY_MAX: usize = 240;
+const NOTIFY_APP_NAME: &str = "RustChamber";
 const NOTIFY_THROTTLE_MS: f64 = 3_000.0;
 const NOTIFY_TIMEOUT_MS: u32 = 8_000;
 const TRAY_TITLE_MAX: usize = 48;
@@ -411,6 +413,8 @@ pub struct PolicyInput<'a> {
     pub minimized: bool,
     pub connection: ConnectionStatus,
     pub active: Option<ActiveSessionState<'a>>,
+    /// The active session reported an error that has not cleared yet.
+    pub active_error: bool,
     /// Pending permissions across every session in the model.
     pub pending: &'a [PendingPermission],
 }
@@ -426,7 +430,25 @@ pub enum NotificationEvent {
         title: String,
         request_id: String,
     },
+    /// The active turn ended with an error.
+    SessionError {
+        session_id: String,
+        title: String,
+    },
     ConnectionFailed,
+}
+
+/// Whether the user's per-event toggles allow this event to notify.
+pub fn notification_event_enabled(
+    event: &NotificationEvent,
+    settings: &NotificationSettings,
+) -> bool {
+    match event {
+        NotificationEvent::TurnFinished { .. } => settings.turns,
+        NotificationEvent::PermissionRequested { .. } => settings.permissions,
+        NotificationEvent::SessionError { .. } => settings.errors,
+        NotificationEvent::ConnectionFailed => settings.connection,
+    }
 }
 
 /// Stateful policy over model snapshots. The first snapshot is a baseline and
@@ -441,6 +463,7 @@ pub enum NotificationEvent {
 pub struct NotificationPolicy {
     initialized: bool,
     prev_busy: bool,
+    prev_error: bool,
     prev_session: Option<String>,
     prev_connection: ConnectionStatus,
     known_permissions: HashSet<(String, String)>,
@@ -464,6 +487,7 @@ impl NotificationPolicy {
         if !self.initialized {
             self.initialized = true;
             self.prev_busy = busy;
+            self.prev_error = input.active_error;
             self.prev_session = session_id;
             self.prev_connection = input.connection;
             self.known_permissions = current_ids;
@@ -490,13 +514,28 @@ impl NotificationPolicy {
             |last: Option<f64>, now: f64| last.is_none_or(|last| now - last >= NOTIFY_THROTTLE_MS);
         if input.enabled && !window_attentive && throttle_ok(self.last_sent_ms, input.now_ms) {
             let same_session = self.prev_session == session_id;
+            let error_transition = input.active_error
+                && !self.prev_error
+                && same_session
+                && input.connection == ConnectionStatus::Connected;
             if self.prev_busy
                 && !busy
                 && same_session
                 && input.connection == ConnectionStatus::Connected
+                && !error_transition
                 && let Some(active) = input.active
             {
                 events.push(NotificationEvent::TurnFinished {
+                    session_id: active.id.to_string(),
+                    title: active.title.to_string(),
+                });
+                self.last_sent_ms = Some(input.now_ms);
+            }
+            if error_transition
+                && let Some(active) = input.active
+                && throttle_ok(self.last_sent_ms, input.now_ms)
+            {
+                events.push(NotificationEvent::SessionError {
                     session_id: active.id.to_string(),
                     title: active.title.to_string(),
                 });
@@ -512,6 +551,7 @@ impl NotificationPolicy {
         }
 
         self.prev_busy = busy;
+        self.prev_error = input.active_error;
         self.prev_session = session_id;
         self.prev_connection = input.connection;
         events
@@ -592,6 +632,18 @@ pub fn notification_spec(event: &NotificationEvent) -> NotificationSpec {
                 permission: true,
             }
         }
+        NotificationEvent::SessionError { session_id, title } => {
+            let title = sanitize_title(title, NOTIFY_TITLE_MAX);
+            NotificationSpec {
+                key: format!("error:{session_id}"),
+                summary: "Agent error".to_string(),
+                body: format!("{title} reported an error. Open RustChamber to see what happened."),
+                target: NotificationTarget::Session {
+                    session_id: session_id.clone(),
+                },
+                permission: false,
+            }
+        }
         NotificationEvent::ConnectionFailed => NotificationSpec {
             key: "connection-failed".to_string(),
             summary: "Connection lost".to_string(),
@@ -603,15 +655,128 @@ pub fn notification_spec(event: &NotificationEvent) -> NotificationSpec {
     }
 }
 
-fn test_notification() -> NotificationSpec {
-    NotificationSpec {
+/// Collapses control characters and whitespace to single spaces and caps the
+/// result. Empty input stays empty (unlike [`sanitize_title`]).
+fn sanitize_free_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::new();
+    for character in raw.chars() {
+        if character.is_control() || character.is_whitespace() {
+            push_space(&mut cleaned);
+        } else {
+            cleaned.push(character);
+        }
+    }
+    truncate_chars(cleaned.trim(), max_chars)
+}
+
+/// Replaces only `{session}`, `{project}`, and `{app}` in a notification
+/// template. Every other `{...}` placeholder is left untouched; message text
+/// is never available to templates. The substituted values are provided by
+/// the caller already sanitized.
+pub fn render_notification_template(template: &str, session: &str, project: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let name = &after[..close];
+            let replacement = match name {
+                "session" => Some(session),
+                "project" => Some(project),
+                "app" => Some(NOTIFY_APP_NAME),
+                _ => None,
+            };
+            if let Some(value) = replacement {
+                out.push_str(value);
+            } else {
+                out.push('{');
+                out.push_str(name);
+                out.push('}');
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Builds a notification spec honoring the user's custom title/body templates.
+/// Defaults match [`notification_spec`] exactly when templates are empty.
+pub fn notification_spec_with(
+    event: &NotificationEvent,
+    templates: &NotificationTemplates,
+    project: &str,
+) -> NotificationSpec {
+    let mut spec = notification_spec(event);
+    let title_value = match event {
+        NotificationEvent::TurnFinished { title, .. }
+        | NotificationEvent::PermissionRequested { title, .. }
+        | NotificationEvent::SessionError { title, .. } => sanitize_title(title, NOTIFY_TITLE_MAX),
+        NotificationEvent::ConnectionFailed => String::new(),
+    };
+    let session_value = title_value;
+    let project_value = sanitize_free_text(project, 60);
+    if !templates.title.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(templates.title.trim(), &session_value, &project_value),
+            NOTIFY_TITLE_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.summary = rendered;
+        }
+    }
+    if !templates.body.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(templates.body.trim(), &session_value, &project_value),
+            NOTIFY_BODY_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.body = rendered;
+        }
+    }
+    spec
+}
+
+pub fn test_notification(templates: &NotificationTemplates) -> NotificationSpec {
+    let mut spec = NotificationSpec {
         key: "test".to_string(),
         summary: "RustChamber notifications are on".to_string(),
         body: "RustChamber can alert you when an agent finishes, needs permission, or loses its server connection."
             .to_string(),
         target: NotificationTarget::Test,
         permission: false,
+    };
+    if !templates.title.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(
+                templates.title.trim(),
+                "Example session",
+                "Example project",
+            ),
+            NOTIFY_TITLE_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.summary = rendered;
+        }
     }
+    if !templates.body.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(
+                templates.body.trim(),
+                "Example session",
+                "Example project",
+            ),
+            NOTIFY_BODY_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.body = rendered;
+        }
+    }
+    spec
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,10 +1285,11 @@ impl State {
         self.hotkey.clone()
     }
 
-    /// Send the "Test notification" from the Desktop Integration page.
-    pub fn send_test_notification(&self) {
+    /// Send the "Test notification" from the Desktop Integration page, using
+    /// the user's custom templates when set.
+    pub fn send_test_notification(&self, templates: &NotificationTemplates) {
         if notify_sender()
-            .send(NotifyCommand::Show(test_notification()))
+            .send(NotifyCommand::Show(test_notification(templates)))
             .is_err()
         {
             set_notify_error(Some(
@@ -1309,6 +1475,8 @@ struct Snapshot {
     connection: ConnectionStatus,
     active_id: Option<String>,
     active_title: String,
+    active_project: String,
+    active_error: bool,
     pending: Vec<PendingPermission>,
 }
 
@@ -1319,6 +1487,23 @@ fn collect_snapshot(model: &rchamber_app::AppModel) -> Snapshot {
     let active_title = active
         .map(|chat| chat.title().to_string())
         .unwrap_or_default();
+    let active_project: String = active
+        .map(|chat| {
+            model
+                .project_for_session(&chat.session)
+                .map(|project| project.display_name().to_string())
+                .or_else(|| {
+                    chat.session.directory().map(|directory| {
+                        std::path::Path::new(directory)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| directory.to_string())
+                    })
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let active_error = active.is_some_and(|chat| chat.error.is_some());
     let busy = active.is_some_and(|chat| chat.busy);
     // Pending permissions come from the model-wide map so requests on sessions
     // other than the open one still notify and mark the tray.
@@ -1369,6 +1554,8 @@ fn collect_snapshot(model: &rchamber_app::AppModel) -> Snapshot {
         connection,
         active_id,
         active_title,
+        active_project,
+        active_error,
         pending,
     }
 }
@@ -1447,10 +1634,19 @@ fn tick(ctx: &egui::Context, app: &mut RustChamber) {
             minimized,
             connection: snapshot.connection,
             active: active_state,
+            active_error: snapshot.active_error,
             pending: &snapshot.pending,
         };
+        let notification_settings = app.settings.notifications.clone();
         for event in state.policy.evaluate(&input) {
-            let spec = notification_spec(&event);
+            if !notification_event_enabled(&event, &notification_settings) {
+                continue;
+            }
+            let spec = notification_spec_with(
+                &event,
+                &notification_settings.templates,
+                &snapshot.active_project,
+            );
             if notify_sender().send(NotifyCommand::Show(spec)).is_err() {
                 set_notify_error(Some(
                     "Desktop notifications could not be queued.".to_string(),
@@ -1696,6 +1892,7 @@ mod tests {
             minimized: false,
             connection,
             active,
+            active_error: false,
             pending,
         }
     }
@@ -2356,7 +2553,151 @@ mod tests {
         let connection = notification_spec(&NotificationEvent::ConnectionFailed);
         assert!(!connection.body.contains('\n'));
         assert_eq!(connection.target, NotificationTarget::App);
-        assert!(test_notification().target.actions().is_empty());
+        assert!(
+            test_notification(&NotificationTemplates::default())
+                .target
+                .actions()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn notification_toggles_gate_each_event_kind() {
+        let mut settings = NotificationSettings::default();
+        assert!(settings.turns && settings.permissions && settings.errors && settings.connection);
+        let finished = NotificationEvent::TurnFinished {
+            session_id: "ses_a".into(),
+            title: "Fix".into(),
+        };
+        let permission = NotificationEvent::PermissionRequested {
+            session_id: "ses_a".into(),
+            title: "Fix".into(),
+            request_id: "req_1".into(),
+        };
+        let error = NotificationEvent::SessionError {
+            session_id: "ses_a".into(),
+            title: "Fix".into(),
+        };
+        let connection = NotificationEvent::ConnectionFailed;
+        for event in [&finished, &permission, &error, &connection] {
+            assert!(notification_event_enabled(event, &settings));
+        }
+        settings.turns = false;
+        assert!(!notification_event_enabled(&finished, &settings));
+        assert!(notification_event_enabled(&permission, &settings));
+        settings.permissions = false;
+        assert!(!notification_event_enabled(&permission, &settings));
+        settings.errors = false;
+        assert!(!notification_event_enabled(&error, &settings));
+        settings.connection = false;
+        assert!(!notification_event_enabled(&connection, &settings));
+    }
+
+    #[test]
+    fn notification_templates_interpolate_only_allowed_placeholders() {
+        assert_eq!(
+            render_notification_template(
+                "{app}: {session} in {project}",
+                "Fix build",
+                "rustchamber"
+            ),
+            "RustChamber: Fix build in rustchamber"
+        );
+        // Unknown placeholders and message-content names stay literal.
+        assert_eq!(
+            render_notification_template("{message} {prompt} {session}", "Fix", "app"),
+            "{message} {prompt} Fix"
+        );
+        let templates = NotificationTemplates {
+            title: "{app} · {project}".into(),
+            body: "{session} finished. \n{unknown}".into(),
+        };
+        let spec = notification_spec_with(
+            &NotificationEvent::TurnFinished {
+                session_id: "ses_a".into(),
+                title: "Refactor\nsecret".into(),
+            },
+            &templates,
+            "rustchamber",
+        );
+        assert_eq!(spec.summary, "RustChamber · rustchamber");
+        assert!(spec.body.starts_with("Refactor secret finished."));
+        assert!(spec.body.contains("{unknown}"));
+        assert!(!spec.body.contains('\n'));
+
+        // Empty templates reproduce the built-in copy exactly.
+        let default_spec = notification_spec_with(
+            &NotificationEvent::TurnFinished {
+                session_id: "ses_a".into(),
+                title: "Fix".into(),
+            },
+            &NotificationTemplates::default(),
+            "",
+        );
+        assert_eq!(
+            default_spec,
+            notification_spec(&NotificationEvent::TurnFinished {
+                session_id: "ses_a".into(),
+                title: "Fix".into(),
+            })
+        );
+
+        // Test notifications honor custom templates too.
+        let custom = test_notification(&templates);
+        assert_eq!(custom.summary, "RustChamber · Example project");
+    }
+
+    #[test]
+    fn notification_policy_notifies_once_when_a_turn_errors_in_background() {
+        let mut policy = NotificationPolicy::default();
+        let baseline = base_input(
+            0.0,
+            Some(active("ses_a", "Fix build", true)),
+            ready(),
+            NO_PENDING,
+        );
+        assert!(policy.evaluate(&baseline).is_empty());
+
+        let mut errored = base_input(
+            1_000.0,
+            Some(active("ses_a", "Fix build", false)),
+            ready(),
+            NO_PENDING,
+        );
+        errored.active_error = true;
+        let events = policy.evaluate(&errored);
+        assert_eq!(
+            events,
+            vec![NotificationEvent::SessionError {
+                session_id: "ses_a".into(),
+                title: "Fix build".into(),
+            }]
+        );
+        assert!(policy.evaluate(&errored).is_empty());
+
+        // Clearing the error rearms the transition.
+        let mut cleared = base_input(
+            5_000.0,
+            Some(active("ses_a", "Fix build", true)),
+            ready(),
+            NO_PENDING,
+        );
+        cleared.active_error = false;
+        assert!(policy.evaluate(&cleared).is_empty());
+        let mut again = base_input(
+            9_000.0,
+            Some(active("ses_a", "Fix build", false)),
+            ready(),
+            NO_PENDING,
+        );
+        again.active_error = true;
+        assert_eq!(
+            policy.evaluate(&again),
+            vec![NotificationEvent::SessionError {
+                session_id: "ses_a".into(),
+                title: "Fix build".into(),
+            }]
+        );
     }
 
     #[test]

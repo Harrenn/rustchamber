@@ -4397,6 +4397,7 @@ dependencies = [
  "rchamber-git",
  "rchamber-trust",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

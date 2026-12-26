@@ -12,7 +12,7 @@ use rchamber_api::models::{
     ToolState, UserMessage,
 };
 use rchamber_app::format::{time_label, tool_detail, tool_label};
-use rchamber_app::{Action, now_ms};
+use rchamber_app::{Action, ToastKind, now_ms};
 use rchamber_ext::ToolRenderer;
 
 use crate::app::RustChamber;
@@ -297,6 +297,55 @@ fn dock_metrics(ctx: &egui::Context, session_id: &str, area: Rect) -> Dock {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ScrollTarget {
+    session_id: String,
+    message_id: String,
+}
+
+fn scroll_target_id() -> Id {
+    Id::unique("chat-scroll-to-message")
+}
+
+/// Opens `session_id` and scrolls its timeline to `message_id` on the next
+/// frame that renders the message.
+pub fn request_scroll_to_message(ctx: &egui::Context, session_id: &str, message_id: &str) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            scroll_target_id(),
+            ScrollTarget {
+                session_id: session_id.to_string(),
+                message_id: message_id.to_string(),
+            },
+        );
+    });
+    ctx.request_repaint();
+}
+
+fn scroll_target_for(ctx: &egui::Context, session_id: &str) -> Option<String> {
+    let target = ctx.data(|data| data.get_temp::<ScrollTarget>(scroll_target_id()))?;
+    (target.session_id == session_id).then_some(target.message_id)
+}
+
+fn clear_scroll_target(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove::<ScrollTarget>(scroll_target_id());
+    });
+}
+
+fn turn_contains_message(turn: &Turn<'_>, message_id: &str) -> bool {
+    turn.key == message_id
+        || turn.user.is_some_and(|user| user.id == message_id)
+        || turn
+            .steps
+            .iter()
+            .any(|assistant| assistant.id == message_id)
+        || turn
+            .notices
+            .iter()
+            .any(|notice| notice.id() == Some(message_id))
+}
+
 fn composer_top(area_bottom: f32, reserved: f32) -> f32 {
     area_bottom - COMPOSER_BOTTOM_PAD - reserved
 }
@@ -342,14 +391,16 @@ fn transcript(
     let follow_id = Id::unique(("chat-follow", session_id));
     let offset_id = Id::unique(("chat-offset", session_id));
 
+    let target = scroll_target_for(ui.ctx(), session_id);
+    let jumping = target.is_some();
     let (has_more, requested, busy) = match &app.model.active {
         Some(chat) => (chat.has_more, chat.scroll_to_bottom, chat.busy),
         None => return Outcome::default(),
     };
-    let pinned =
-        requested || ui.memory(|memory| memory.data.get_temp::<bool>(pin_id).unwrap_or(false));
-    let mut following =
-        pinned || ui.memory(|memory| memory.data.get_temp::<bool>(follow_id).unwrap_or(true));
+    let pinned = !jumping
+        && (requested || ui.memory(|memory| memory.data.get_temp::<bool>(pin_id).unwrap_or(false)));
+    let mut following = !jumping
+        && (pinned || ui.memory(|memory| memory.data.get_temp::<bool>(follow_id).unwrap_or(true)));
     let previous_offset = ui
         .memory(|memory| memory.data.get_temp::<f32>(offset_id))
         .unwrap_or(-1.0);
@@ -384,6 +435,7 @@ fn transcript(
         ui.ctx().request_repaint();
     }
 
+    let mut target_matched = false;
     let output = {
         let model = &app.model;
         let scroll = ScrollArea::vertical()
@@ -400,13 +452,29 @@ fn transcript(
                     return;
                 };
                 let messages = visible_messages(&chat.messages);
+                let mut jump_rect: Option<Rect> = None;
                 if messages.is_empty() {
                     empty_state(ui, p);
                 } else {
                     let turns = build_turns(&messages);
                     let retired = retired_turns(&turns);
                     for (index, turn) in turns.iter().enumerate() {
+                        let is_target = target
+                            .as_deref()
+                            .is_some_and(|id| turn_contains_message(turn, id));
+                        let start = ui.cursor().min;
                         turn_view(ui, p, &mut md, turn, retired[index], &mut open_file);
+                        let end = ui.cursor().min;
+                        if is_target {
+                            target_matched = true;
+                            jump_rect = Some(Rect::from_min_max(
+                                Pos2::new(start.x, (start.y - 16.0).max(start.y)),
+                                Pos2::new(
+                                    start.x + ui.available_width(),
+                                    end.y.max(start.y + 32.0),
+                                ),
+                            ));
+                        }
                     }
                 }
                 if let Some(error) = &chat.error {
@@ -419,6 +487,9 @@ fn transcript(
                     approval_card(ui, p, request, index, pending.len(), &mut approvals);
                 }
                 tail_space(ui, session_id, area_rect, busy);
+                if let Some(rect) = jump_rect {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
                 if pinned {
                     ui.scroll_to_cursor_animation(
                         Some(Align::BOTTOM),
@@ -430,6 +501,28 @@ fn transcript(
     };
 
     app.md = md;
+    if jumping {
+        if let Some(chat) = &mut app.model.active
+            && chat.session.id == session_id
+        {
+            chat.scroll_to_bottom = false;
+        }
+        if target_matched {
+            clear_scroll_target(ui.ctx());
+        } else if !loading
+            && app
+                .model
+                .active
+                .as_ref()
+                .is_some_and(|chat| !chat.loading && !chat.messages.is_empty())
+        {
+            clear_scroll_target(ui.ctx());
+            app.model.toast(
+                ToastKind::Info,
+                "That message is not in the loaded part of this session.",
+            );
+        }
+    }
 
     for action in approvals {
         app.backend.send(action);

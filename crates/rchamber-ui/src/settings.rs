@@ -6,9 +6,12 @@ use eframe::egui::{
 };
 use rchamber_api::models::{Agent, Command, Model, Provider, Skill};
 use rchamber_app::format::compact_number;
-use rchamber_app::{Action, Connection, ConnectionDraft, ConnectionKind, SavedConnection};
+use rchamber_app::{
+    Action, Connection, ConnectionDraft, ConnectionKind, SavedConnection, ToastKind,
+};
 
 use crate::app::ConnectionDialogState;
+use crate::diagnostics;
 
 use crate::app::RustChamber;
 use crate::icons::{self, Icon};
@@ -210,9 +213,21 @@ pub static PAGES: [Page; 16] = [
     Page {
         section: Section::About,
         label: "About",
-        description: "Version, links, and build details.",
+        description: "Version, links, build details, and diagnostics.",
         group: Group::General,
-        keywords: &["about", "version", "release", "changelog", "build"],
+        keywords: &[
+            "about",
+            "version",
+            "release",
+            "changelog",
+            "build",
+            "diagnostics",
+            "copy diagnostics",
+            "logs",
+            "log",
+            "troubleshooting",
+            "support",
+        ],
     },
     Page {
         section: Section::Projects,
@@ -364,6 +379,11 @@ pub static PAGES: [Page; 16] = [
             "status",
             "notification",
             "notifications",
+            "notify",
+            "templates",
+            "template",
+            "events",
+            "test notification",
             "hotkey",
             "shortcut",
             "global",
@@ -399,7 +419,7 @@ pub static PAGES: [Page; 16] = [
     Page {
         section: Section::Editor,
         label: "Editor",
-        description: "Tree-sitter highlighting, diagnostics, go-to-definition and format on save.",
+        description: "Tree-sitter highlighting, diagnostics, go-to-definition, format on save, file tree actions, and the local search index.",
         group: Group::Workspace,
         keywords: &[
             "editor",
@@ -414,6 +434,16 @@ pub static PAGES: [Page; 16] = [
             "formatter",
             "rustfmt",
             "prettier",
+            "search",
+            "find in files",
+            "content search",
+            "file tree",
+            "markdown",
+            "outline",
+            "search index",
+            "index",
+            "reindex",
+            "rebuild",
         ],
     },
 ];
@@ -480,7 +510,7 @@ fn nav_chip(section: Section, extensions: usize) -> Option<String> {
     }
 }
 
-fn matches(page: &Page, needle: &str) -> bool {
+pub(crate) fn matches(page: &Page, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -3354,6 +3384,129 @@ fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     });
 }
 
+const QUICK_LINKS: [(Section, &str, &str, Icon); 4] = [
+    (
+        Section::Providers,
+        "Models & providers",
+        "Browse providers and the models the connected server exposes.",
+        Icon::Spark,
+    ),
+    (
+        Section::Editor,
+        "Editor & search",
+        "Formatting, file tree actions, and the local message index.",
+        Icon::Pencil,
+    ),
+    (
+        Section::Appearance,
+        "Appearance",
+        "Theme, type, spacing, and motion.",
+        Icon::Sun,
+    ),
+    (
+        Section::Desktop,
+        "Desktop & notifications",
+        "Tray, summon shortcut, notification events and templates.",
+        Icon::MessageSquare,
+    ),
+];
+
+fn quick_link_card(
+    ui: &mut Ui,
+    p: &Palette,
+    width: f32,
+    title: &str,
+    detail: &str,
+    icon: Icon,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click());
+    crate::widgets::pointer(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let hovered = response.hovered() || response.has_focus();
+    let fill = if hovered { p.hover } else { p.card };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::radius::XL), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(theme::radius::XL),
+        Stroke::new(
+            theme::HAIRLINE,
+            if hovered { p.border_hover } else { p.border },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 28.0, rect.top() + 28.0),
+        Vec2::splat(30.0),
+    );
+    ui.painter()
+        .rect_filled(icon_rect, CornerRadius::same(theme::radius::MD), p.bg_soft);
+    icons::paint(
+        ui,
+        icon,
+        icon_rect.shrink(8.0),
+        if hovered { p.fg } else { p.fg_muted },
+    );
+    let text_left = rect.left() + 52.0;
+    let text_width = (rect.right() - 12.0 - text_left).max(40.0);
+    let title_galley = ui.painter().layout(
+        title.to_string(),
+        theme::font_semibold(theme::TEXT_UI_LABEL),
+        p.fg,
+        text_width,
+    );
+    let title_height = title_galley.size().y;
+    ui.painter()
+        .galley(Pos2::new(text_left, rect.top() + 12.0), title_galley, p.fg);
+    let detail_galley = ui.painter().layout(
+        detail.to_string(),
+        theme::font(theme::TEXT_META),
+        p.fg_muted,
+        text_width,
+    );
+    let detail_painter = ui.painter().with_clip_rect(Rect::from_min_max(
+        Pos2::new(text_left, rect.top() + 12.0 + title_height + 3.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 6.0),
+    ));
+    detail_painter.galley(
+        Pos2::new(text_left, rect.top() + 12.0 + title_height + 3.0),
+        detail_galley,
+        p.fg_muted,
+    );
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::XL, p);
+    }
+    response.clicked()
+        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+}
+
+fn quick_links(ui: &mut Ui, p: &Palette) {
+    let width = ui.available_width();
+    let columns = if width >= 520.0 { 2 } else { 1 };
+    ui.label(
+        RichText::new("Quick links")
+            .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+            .color(p.fg),
+    );
+    ui.add_space(8.0);
+    for row in QUICK_LINKS.chunks(columns) {
+        let card_width = ((width - CARD_GAP * (row.len().saturating_sub(1)) as f32)
+            / row.len() as f32)
+            .max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            for (section, title, detail, icon) in row {
+                if quick_link_card(ui, p, card_width, title, detail, *icon) {
+                    set(ui.ctx(), Id::unique("settings.section"), *section);
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        ui.add_space(CARD_GAP);
+    }
+    ui.add_space(12.0);
+}
+
 fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     let mut dialog: Option<ConnectionKind> = None;
     ui.horizontal_top(|ui| {
@@ -3378,6 +3531,8 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         });
     });
     ui.add_space(PAGE_HEADER_GAP);
+
+    quick_links(ui, p);
 
     let active = app.model.connections.active_id().map(str::to_string);
     let mut action: Option<ServerAction> = None;
@@ -4971,6 +5126,101 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             );
         }
     });
+    section(ui, p, "Diagnostics", "", None, true, |ui| {
+        muted(
+            ui,
+            p,
+            "Copies app, OS, and server versions, the connection kind with a redacted URL, the config folder, the search index summary, and the last 40 log lines. Passwords, tokens, and URL credentials are redacted. Works offline and while disconnected.",
+        );
+        ui.add_space(10.0);
+        if widgets::button(
+            ui,
+            "Copy diagnostics",
+            Some(Icon::Copy),
+            widgets::ButtonVariant::Outline,
+            widgets::ButtonSize::Sm,
+            p,
+        )
+        .clicked()
+        {
+            let input = diagnostics_input(app);
+            let text = diagnostics::build_diagnostics(&input);
+            ui.ctx().copy_text(text);
+            app.model
+                .toast(ToastKind::Success, "Diagnostics copied to the clipboard.");
+        }
+    });
+}
+
+fn diagnostics_input(app: &RustChamber) -> diagnostics::DiagnosticsInput {
+    let (connection_kind, connection_target) =
+        if let Some(connection) = app.model.connections.active_connection() {
+            let kind = match connection.kind {
+                ConnectionKind::Endpoint => "Saved HTTP endpoint",
+                ConnectionKind::Ssh => "Saved SSH host",
+            };
+            let target = match connection.kind {
+                ConnectionKind::Endpoint => Some(connection.endpoint.clone()),
+                ConnectionKind::Ssh => Some(connection.ssh.clone()),
+            };
+            (format!("{kind} ({})", connection.display_name()), target)
+        } else if let Some(connection) = app
+            .model
+            .boot
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.connection.as_ref())
+        {
+            let kind = match connection.kind {
+                ConnectionKind::Endpoint => "Saved HTTP endpoint",
+                ConnectionKind::Ssh => "Saved SSH host",
+            };
+            let target = connection
+                .endpoint
+                .clone()
+                .or_else(|| connection.ssh.clone());
+            (format!("{kind} ({})", connection.name), target)
+        } else {
+            ("Managed local server".to_string(), None)
+        };
+    let connection_state = match &app.model.connection {
+        Connection::Ready => "Ready".to_string(),
+        Connection::Connecting => "Connecting".to_string(),
+        Connection::Reconnecting(reason) => format!("Reconnecting: {reason}"),
+        Connection::Failed(reason) => format!("Failed: {reason}"),
+        Connection::Disconnected => "Disconnected".to_string(),
+    };
+    let status = &app.model.search_status;
+    let size_label = if status.size_bytes < 1024 {
+        format!("{} B", status.size_bytes)
+    } else if status.size_bytes < 1024 * 1024 {
+        format!("{:.1} KB", status.size_bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", status.size_bytes as f64 / (1024.0 * 1024.0))
+    };
+    let mut index_summary = format!(
+        "{} sessions, {} messages, {}",
+        status.sessions, status.messages, size_label
+    );
+    if status.indexing {
+        index_summary.push_str(&format!(" (indexing {}/{})", status.done, status.total));
+    }
+    diagnostics::DiagnosticsInput {
+        app_version: crate::update::app_version().to_string(),
+        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        server_version: app
+            .model
+            .server
+            .as_ref()
+            .map(|server| server.version.clone()),
+        connection_kind,
+        connection_target,
+        connection_state,
+        config_dir: crate::os_integration::config_dir()
+            .map(|dir| dir.to_string_lossy().to_string()),
+        index_summary: Some(index_summary),
+        log_lines: diagnostics::recent_log_lines(),
+    }
 }
 
 #[cfg(test)]

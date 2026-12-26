@@ -11,6 +11,7 @@ pub mod chrome;
 pub mod composer;
 pub mod context_dialog;
 pub mod context_panel;
+pub mod diagnostics;
 pub mod diff_comments;
 pub mod diff_media;
 pub mod diff_syntax;
