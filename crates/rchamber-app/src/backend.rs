@@ -2405,6 +2405,7 @@ impl Inner {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_multi_run(
         &mut self,
         client: Client,
