@@ -420,7 +420,24 @@ pub struct GitView {
     blob_seq: u64,
 }
 
+#[derive(Default)]
+pub struct SquadActivity {
+    pub started: Option<std::time::Instant>,
+    pub pending: Option<String>,
+    pub history: Vec<String>,
+    pub auditing: bool,
+}
+
+impl SquadActivity {
+    fn record(&mut self, message: String) {
+        if self.history.len() >= 80 { self.history.remove(0); }
+        self.history.push(message.chars().take(1000).collect());
+    }
+}
+
 pub struct AppModel {
+    pub squad_activity: HashMap<String, SquadActivity>,
+    pub squad_session: Option<String>,
     pub connection: Connection,
     pub connection_detail: Option<String>,
     pub server: Option<ServerInfo>,
@@ -529,6 +546,8 @@ impl Default for AppModel {
             goal_mode: false,
             persist_mode: false,
             swarm_approval: None,
+            squad_activity: HashMap::new(),
+            squad_session: None,
             swarm_run: None,
             swarm_status: None,
         }
@@ -942,11 +961,34 @@ impl AppModel {
             BackendEvent::SwarmApprovalRequested { run_id, plan } => {
                 self.swarm_approval = Some((run_id, plan));
             }
-            BackendEvent::SwarmStarted { run_id } => {
+            BackendEvent::Activity { session_id, message, auditing } => {
+                let activity = self.squad_activity.entry(session_id).or_default();
+                if let Some(active) = auditing {
+                    activity.auditing = active;
+                    activity.started = active.then(std::time::Instant::now);
+                }
+                activity.record(message);
+            }
+            BackendEvent::SwarmStarted { run_id, session_id, objective } => {
+                self.squad_session = Some(session_id.clone());
+                if let Some(chat) = &mut self.active && chat.session.id == session_id {
+                    chat.scroll_to_bottom = true;
+                }
+                self.squad_activity.insert(session_id, SquadActivity {
+                    started: Some(std::time::Instant::now()), pending: Some(objective),
+                    history: vec!["Starting squad…".into()], auditing: false,
+                });
                 self.swarm_run = Some(run_id);
             }
-            BackendEvent::SwarmFinished { run_id } => {
+            BackendEvent::SwarmFinished { run_id, delivered } => {
                 if self.swarm_run.as_deref() == Some(run_id.as_str()) {
+                    if let Some(sid) = self.squad_session.take()
+                        && let Some(activity) = self.squad_activity.get_mut(&sid) {
+                        if !activity.auditing { activity.started = None; }
+                        if delivered {
+                            activity.pending = None;
+                        }
+                    }
                     self.swarm_run = None;
                 }
                 if matches!(&self.swarm_approval, Some((id, _)) if *id == run_id) {
@@ -2376,6 +2418,22 @@ mod tests {
             busy: false,
         });
         assert!(!model.extensions.store.busy.contains("deploys"));
+    }
+
+    #[test]
+    fn squad_progress_is_scoped_and_stale_finish_cannot_clear_a_new_run() {
+        let mut app = AppModel::default();
+        app.apply(BackendEvent::SwarmStarted { run_id: "new".into(), session_id: "chat".into(), objective: "original".into() });
+        app.apply(BackendEvent::Activity { session_id: "chat".into(), message: "Planning".into(), auditing: None });
+        app.apply(BackendEvent::SwarmFinished { run_id: "old".into(), delivered: false });
+        assert_eq!(app.swarm_run.as_deref(), Some("new"));
+        assert_eq!(app.squad_activity["chat"].pending.as_deref(), Some("original"));
+        assert_eq!(app.squad_activity["chat"].history.last().unwrap(), "Planning");
+        assert!(!app.squad_activity.contains_key("other"));
+        app.apply(BackendEvent::SwarmFinished { run_id: "new".into(), delivered: true });
+        assert!(app.swarm_run.is_none());
+        assert!(app.squad_activity["chat"].started.is_none());
+        assert!(app.squad_activity["chat"].pending.is_none());
     }
 
     #[test]

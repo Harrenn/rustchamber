@@ -821,6 +821,9 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
     let box_response = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if let Some(sid) = session_id.as_deref() {
+            activity_strip(ui, app, &p, sid, &mut actions);
+        }
         if !home && !inbox.is_empty() {
             queued_messages_strip(
                 ui,
@@ -1068,6 +1071,12 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         app.model.remove_attachment(&key, index);
     }
 
+    if send && (app.model.squad_session.as_deref() == Some(key.as_str())
+        || (app.model.lead_mode && app.model.swarm_run.is_some())
+        || app.model.squad_activity.get(&key).is_some_and(|a| a.auditing)) {
+        app.model.toast(rchamber_app::ToastKind::Warning, "Already running. Stop or wait before sending. Your draft is saved.");
+        send = false;
+    }
     if send && (!draft.trim().is_empty() || app.model.has_attachments(&key)) {
         let raw = draft.clone();
         let mut handled = false;
@@ -1768,6 +1777,80 @@ fn mode_row(ui: &mut Ui, p: &Palette, name: &str, hint: &str, value: &mut bool) 
     }
 }
 
+fn activity_strip(ui: &mut Ui, app: &mut RustChamber, p: &Palette, sid: &str, actions: &mut Vec<Action>) {
+    let model = &app.model;
+    let run = model.swarm_run.as_ref().filter(|_| model.squad_session.as_deref() == Some(sid));
+    let activity = model.squad_activity.get(sid);
+    let goal = model.active.as_ref().filter(|c| c.session.id == sid)
+        .and_then(|c| rchamber_app::swarm::parse_goal(&c.session));
+    if activity.is_none() && !goal.as_ref().is_some_and(|g| g.status == rchamber_app::swarm::GoalStatus::Active) { return; }
+    let approval = model.swarm_approval.as_ref().filter(|(id,_)| Some(id) == run);
+    let mut dismiss = false;
+    let mut answered = false;
+    egui::Frame::new().inner_margin(8).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(id) = run {
+                ui.strong("Squad");
+                if footer_chip(ui, p, "Stop", None).clicked() {
+                    actions.push(Action::SwarmCancel { run_id: id.clone() });
+                }
+            }
+            if let Some(start) = activity.and_then(|a| a.started) {
+                let seconds = start.elapsed().as_secs();
+                ui.monospace(format!("{:02}:{:02}", seconds / 60, seconds % 60));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            if let Some(g) = &goal {
+                let title = if g.persistent { format!("Persist · {:?} · retries {}/{}", g.status, g.attempts, g.max_attempts) }
+                    else { format!("Goal · {:?}", g.status) };
+                ui.label(title).on_hover_text(format!("{} · {} of {} total recoveries", g.audit_model, g.recoveries, g.lifetime));
+                if run.is_none() && g.status == rchamber_app::swarm::GoalStatus::Active && footer_chip(ui,p,"Pause",None).clicked() {
+                    actions.push(Action::GoalSetStatus { session_id: sid.to_owned(), goal_id: g.id.clone(), status: Some(rchamber_app::swarm::GoalStatus::Paused) });
+                }
+            }
+            if run.is_none() && activity.is_some_and(|a| !a.auditing) {
+                dismiss = footer_chip(ui,p,"Dismiss",None).clicked();
+            }
+        });
+        if let Some(a) = activity {
+            if run.is_some() {
+                let mut active = Vec::new();
+                for line in &a.history {
+                    let Some((stage, task)) = line.split_once(" · ") else { continue };
+                    match stage {
+                        "Running" => active.push(task),
+                        "Finished" | "Failed" => active.retain(|item| !item.strip_prefix(task).is_some_and(|suffix| suffix.starts_with(" · "))),
+                        _ => {}
+                    }
+                }
+                for task in active.into_iter().take(2) {
+                    ui.add(egui::Label::new(format!("Running · {task}")).truncate());
+                }
+            }
+            if let Some(last) = a.history.last().filter(|line| !line.starts_with("Running · ")) { ui.add(egui::Label::new(last.as_str()).truncate()).on_hover_text(last); }
+            if let Some((id, plan)) = approval {
+                ScrollArea::vertical().id_salt(("plan",sid)).max_height(110.0).show(ui, |ui| { ui.label(plan); });
+                ui.horizontal(|ui| {
+                    for (label,approved) in [("Approve plan",true),("Reject",false)] {
+                        if footer_chip(ui,p,label,None).clicked() { answered = true; actions.push(Action::SwarmApprove { run_id: id.clone(), approved }); }
+                    }
+                });
+            } else {
+                ui.push_id(("activity",sid), |ui| {
+                    ui.collapsing("View details", |ui| {
+                        ScrollArea::vertical().max_height(130.0).stick_to_bottom(true).show(ui, |ui| {
+                            for step in &a.history { ui.label(step); }
+                        });
+                    });
+                });
+            }
+        }
+    });
+    if answered { app.model.swarm_approval = None; }
+    if dismiss { app.model.squad_activity.remove(sid); }
+}
+
 fn mode_label(lead: bool, goal: bool, persist: bool) -> &'static str {
     match (lead, goal, persist) {
         (false, false, _) => "Modes ▴",
@@ -1848,6 +1931,12 @@ fn mode_picker(ui: &mut Ui, app: &mut RustChamber, p: &Palette, actions: &mut Ve
                             rchamber_app::swarm::GoalStatus::Complete => "Goal: complete",
                         };
                         ui.label(status_label);
+                        ui.collapsing("Saved objective", |ui| {
+                            ui.label(&goal.objective);
+                            if footer_chip(ui, p, "Copy objective", None).clicked() {
+                                ui.ctx().copy_text(goal.objective.clone());
+                            }
+                        });
                         goal_actions(ui, p, actions, &goal, goal_id, goal_session);
                     }
                 }

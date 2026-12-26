@@ -400,7 +400,8 @@ fn transcript(
                     return;
                 };
                 let messages = visible_messages(&chat.messages);
-                if messages.is_empty() {
+                let pending_objective = model.squad_activity.get(session_id).and_then(|a| a.pending.as_deref());
+                if messages.is_empty() && pending_objective.is_none() {
                     empty_state(ui, p);
                 } else {
                     let turns = build_turns(&messages);
@@ -408,6 +409,11 @@ fn transcript(
                     for (index, turn) in turns.iter().enumerate() {
                         turn_view(ui, p, &mut md, turn, retired[index], &mut open_file);
                     }
+                }
+                if let Some(text) = pending_objective {
+                    let user = UserMessage { id: format!("squad-{session_id}"), text: text.to_owned(),
+                        time: Default::default(), files: vec![], agents: vec![], skills: vec![], metadata: None };
+                    user_row(ui, p, &mut md, &user);
                 }
                 if let Some(error) = &chat.error {
                     ui.add_space(12.0);
@@ -864,7 +870,14 @@ fn turn_view(
     if let Some(user) = turn.user
         && (!user.text.trim().is_empty() || !user.files.is_empty())
     {
-        user_row(ui, p, md, user);
+        if let Some((objective, evidence)) = user.text.rsplit_once("\n\n--- Squad evidence ---\nVerify this evidence against the original request above. Report the outcome and remaining work.\n") {
+            let mut original = user.clone();
+            original.text = objective.to_owned();
+            user_row(ui, p, md, &original);
+            ui.push_id(&user.id, |ui| { ui.collapsing("Squad evidence", |ui| { ui.label(evidence); }); });
+        } else {
+            user_row(ui, p, md, user);
+        }
     }
     for notice in &turn.notices {
         notice_row(ui, p, md, notice);

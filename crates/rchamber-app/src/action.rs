@@ -238,6 +238,7 @@ pub enum Action {
         run_id: String,
     },
     /// Internal: a goal audit task finished; clear its in-flight guard.
+    SwarmCleanup { run_id: String },
     SwarmGoalAudited {
         session_id: String,
     },
@@ -480,10 +481,14 @@ pub enum BackendEvent {
         run_id: String,
         plan: String,
     },
+    Activity { session_id: String, message: String, auditing: Option<bool> },
     SwarmStarted {
+        session_id: String,
+        objective: String,
         run_id: String,
     },
     SwarmFinished {
+        delivered: bool,
         run_id: String,
     },
 }

@@ -554,6 +554,10 @@ impl Inner {
     }
 
     async fn handle(&mut self, action: Action) -> Control {
+        if !self.swarm_cancels.is_empty() && matches!(&action, Action::CreateSession { squad: Some(_), .. } | Action::SwarmRun { .. } | Action::SwarmGoalRecover) {
+            self.emit(BackendEvent::Toast { kind: ToastKind::Warning, message: "Squad already running. Wait or stop it first.".into() });
+            return Control::Continue;
+        }
         if let Action::SetTrackedProjects(projects) = &action {
             let directories: HashSet<&str> = projects
                 .iter()
@@ -959,6 +963,10 @@ impl Inner {
                     .or_insert_with(crate::swarm::CancelToken::new)
                     .clone();
                 self.spawn_goal_recovery(client.clone(), token);
+            }
+            Action::SwarmCleanup { run_id } => {
+                self.swarm_cancels.remove(&run_id);
+                self.swarm_approvals.remove(&run_id);
             }
             Action::SwarmCancel { run_id } => {
                 if let Some(token) = self.swarm_cancels.get(&run_id) {
@@ -2677,6 +2685,7 @@ impl Inner {
         let wake = self.wake.clone();
         let actions = self.actions.clone();
         let sid = session_id.to_string();
+        self.emit(BackendEvent::Activity { session_id: sid.clone(), message: "Checking goal progress…".into(), auditing: Some(true) });
         let verdict_complete = state == ExecutionState::Succeeded;
         tokio::spawn(async move {
             let result =
@@ -2694,7 +2703,10 @@ impl Inner {
                 }
                 Err(e) => format!("Goal audit for {sid} failed: {e}"),
             };
-            let _ = tx.send(BackendEvent::SwarmStatus(message));
+            if let Ok(session) = client.get_session(&sid).await {
+                let _ = tx.send(BackendEvent::SessionUpsert(Box::new(session)));
+            }
+            let _ = tx.send(BackendEvent::Activity { session_id: sid.clone(), message: message.replace(&format!(" for {sid}"), ""), auditing: Some(false) });
             let _ = actions.send(Action::SwarmGoalAudited {
                 session_id: sid,
             });
@@ -2761,23 +2773,28 @@ impl Inner {
         goal_persistence: crate::swarm::GoalPersistence,
     ) {
         use crate::swarm::ApprovalGate;
+        if !self.swarm_cancels.is_empty() || self.goal_auditing.contains(&session_id) {
+            self.emit(BackendEvent::Toast { kind: ToastKind::Warning,
+                message: "A squad or goal review is already running. Stop it before sending again.".into() });
+            return;
+        }
 
-        if goal
-            && let Err(e) = crate::swarm::arm_goal(
+        let armed = if goal {
+            match crate::swarm::arm_goal(
                 client,
                 &session_id,
                 text.clone(),
                 None,
                 &goal_persistence,
             )
-            .await
-        {
-            self.emit(BackendEvent::Toast {
-                kind: ToastKind::Error,
-                message: format!("Could not arm persistent Goal: {e}"),
-            });
-            return;
-        }
+            .await {
+                Ok(record) => Some(record),
+                Err(e) => {
+                    self.emit(BackendEvent::Toast { kind: ToastKind::Error, message: format!("Could not arm Goal: {e}") });
+                    return;
+                }
+            }
+        } else { None };
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let (approve_tx, approve_rx) = tokio::sync::oneshot::channel::<bool>();
@@ -2786,14 +2803,15 @@ impl Inner {
         self.swarm_cancels
             .insert(run_id.clone(), cancel_token.clone());
         self.emit(BackendEvent::SwarmStarted {
+            session_id: session_id.clone(), objective: text.clone(),
             run_id: run_id.clone(),
         });
 
-        let lead_model = client
-            .get_session(&session_id)
-            .await
-            .ok()
-            .and_then(|s| s.model);
+        let current = client.get_session(&session_id).await.ok();
+        if let Some(session) = &current {
+            self.emit(BackendEvent::SessionUpsert(Box::new(session.clone())));
+        }
+        let lead_model = current.and_then(|s| s.model);
         let router = self.build_swarm_router(client, lead_model);
         if goal {
             self.goal_sessions.insert(session_id.clone());
@@ -2848,10 +2866,12 @@ impl Inner {
             receiver: std::sync::Arc::new(tokio::sync::Mutex::new(Some(approve_rx))),
         };
 
+        let cleanup = self.actions.clone();
+        let status_sid = session_id.clone();
         let status_tx = tx.clone();
         let status_wake = wake.clone();
         let status: crate::swarm::StatusSink = std::sync::Arc::new(move |message: String| {
-            let _ = status_tx.send(BackendEvent::SwarmStatus(message));
+            let _ = status_tx.send(BackendEvent::Activity { session_id: status_sid.clone(), message, auditing: None });
             status_wake();
         });
         let client_run = client.clone();
@@ -2859,7 +2879,9 @@ impl Inner {
         let text_run = text.clone();
         let run_id_run = run_id.clone();
         tokio::spawn(async move {
-            let outcome = crate::swarm::run_squad(
+            let outcome = tokio::select! {
+                _ = cancel_token.cancelled() => Err("Cancelled".to_string()),
+                result = crate::swarm::run_squad(
                 &router,
                 &preset,
                 &directory,
@@ -2868,30 +2890,42 @@ impl Inner {
                 &gate,
                 &status,
                 &cancel_token,
-            )
-            .await;
-            let prompt = match &outcome {
-                Ok(report) => format!(
-                    "Your squad finished. Verify the evidence below against the original request, then answer the user with what was done, the evidence, and anything remaining. Do not claim success beyond the evidence.\n\n{}",
-                    report.render()
-                ),
-                Err(e) => format!(
-                    "Your squad run failed and was stopped; no silent fallback or model substitution was applied. Explain this failure to the user and what is needed to proceed.\n\nError: {e}"
-                ),
+            ) => result,
             };
-            let _ = client_run
-                .prompt_full(&session_run, &prompt, &[], Some("steer"))
-                .await;
-            // The normal turn-end hook checks the Lead's answer once it exists.
-            let _ = tx.send(BackendEvent::SwarmStatus(match &outcome {
-                Ok(_) => "Lead: squad run posted to the lead session.".into(),
-                Err(e) => format!("Lead: squad run failed: {e}"),
-            }));
-            let _ = tx.send(BackendEvent::SwarmFinished { run_id: run_id_run });
+            let result = if cancel_token.is_cancelled() {
+                Err("Stopped by user".to_owned())
+            } else {
+                match outcome {
+                    Err(error) => Err(format!("Squad failed: {error}")),
+                    Ok(report) => {
+                        let prompt = format!("{text_run}\n\n--- Squad evidence ---\nVerify this evidence against the original request above. Report the outcome and remaining work.\n{}", report.render());
+                        client_run.prompt_full(&session_run, &prompt, &[], Some("steer")).await
+                            .map(|_| ()).map_err(|e| format!("Lead delivery failed: {e}"))
+                    }
+                }
+            };
+            let delivered = result.is_ok();
+            let message = match result {
+                Ok(()) => "Squad finished · sent to Lead".to_owned(),
+                Err(mut reason) => {
+                    if let Some(record) = armed {
+                        let paused = crate::swarm::set_goal_status(&client_run, &session_run, &record.id,
+                            Some(crate::swarm::GoalStatus::Paused), None).await;
+                        if let Ok(session) = client_run.get_session(&session_run).await {
+                            let _ = tx.send(BackendEvent::SessionUpsert(Box::new(session)));
+                        }
+                        reason.push_str(if matches!(paused, Ok(Some(_))) { " · goal paused" } else { " · check goal status" });
+                    }
+                    reason
+                }
+            };
+            let _ = tx.send(BackendEvent::Activity { session_id: session_run, message, auditing: None });
+            let _ = cleanup.send(Action::SwarmCleanup { run_id: run_id_run.clone() });
+            let _ = tx.send(BackendEvent::SwarmFinished { run_id: run_id_run, delivered });
             wake();
         });
         self.emit(BackendEvent::SwarmStatus(
-            "Lead: AGY Swarm run started. The planner will propose a plan for your approval.".into(),
+            "Lead: squad started. Progress is shown above the composer.".into(),
         ));
     }
 
@@ -4927,6 +4961,7 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::GitBlobLoaded { .. } => "git-blob-loaded",
         BackendEvent::SwarmStatus(_) => "swarm-status",
         BackendEvent::SwarmApprovalRequested { .. } => "swarm-approval-requested",
+        BackendEvent::Activity { .. } => "squad-activity",
         BackendEvent::SwarmStarted { .. } => "swarm-started",
         BackendEvent::SwarmFinished { .. } => "swarm-finished",
     }

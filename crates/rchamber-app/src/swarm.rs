@@ -45,6 +45,18 @@ use tokio::sync::{Mutex, Semaphore, Notify};
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<(AtomicBool, Notify)>);
 
+#[cfg(unix)]
+struct BridgeGroup(Option<u32>);
+#[cfg(unix)]
+impl Drop for BridgeGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.filter(|id| *id > 1) {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &format!("-{pid}")]).output();
+        }
+    }
+}
+
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
@@ -1024,6 +1036,8 @@ impl AgyWorker {
             }
         };
         let mut cmd = Command::new(&self.bun);
+        #[cfg(unix)]
+        cmd.process_group(0);
         cmd.arg("bridge.mjs")
             .current_dir(&self.bridge_dir)
             .stdin(std::process::Stdio::piped())
@@ -1034,6 +1048,9 @@ impl AgyWorker {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn AGY bridge: {e}"))?;
+        // The bridge spawns the CLI. Dropping only the bridge orphans the worker.
+        #[cfg(unix)]
+        let mut group = BridgeGroup(child.id());
         let mut stdin = child
             .stdin
             .take()
@@ -1092,6 +1109,8 @@ impl AgyWorker {
                 }
             }
         };
+        #[cfg(unix)]
+        { group.0 = None; }
         if out.len() > 256 * 1024 {
             return Err("AGY output too large".into());
         }
@@ -1475,7 +1494,7 @@ async fn run_one_task<W: Worker + ?Sized>(
         .expect("validated role")
         .clone();
     let prompt = task_prompt(preset, task, objective, &context);
-    status(format!("Squad: {} started {}…", task.role, task.key));
+    status(format!("Running · {} · {} · {}", task.role, task.key, role.model));
     let out = worker
         .run(WorkerRequest {
             role,
@@ -1487,7 +1506,7 @@ async fn run_one_task<W: Worker + ?Sized>(
             cancel: cancel.clone(),
         })
         .await;
-    status(format!("Squad: {} finished {}", task.role, task.key));
+    status(format!("{} · {} · {}", if out.is_ok() { "Finished" } else { "Failed" }, task.role, task.key));
     out.map(|output| TaskResult {
         key: task.key.clone(),
         role: task.role.clone(),
@@ -1527,7 +1546,7 @@ pub async fn run_squad<W: Worker + ?Sized>(
             let planner = preset
                 .role_by_kind(RoleKind::Planner)
                 .ok_or("preset has no enabled Planner role")?;
-            status("Lead: asking the planner for a task plan…".into());
+            status(format!("Planning · {} · {}", planner.name, planner.model));
             let prompt = format!(
                 "You are the planning member of a squad. Objective:\n{objective}\n\n\
                  Roles available: {}.\n\
@@ -1556,6 +1575,7 @@ pub async fn run_squad<W: Worker + ?Sized>(
         }
     };
     validate_tasks(&tasks, preset)?;
+    for task in &tasks { status(format!("Queued · {} · {} · {}", task.role, task.key, task.title)); }
     let summary = plan_summary(&tasks);
 
     // 2. Approval gate.
@@ -1616,7 +1636,7 @@ pub async fn run_squad<W: Worker + ?Sized>(
         }
         let mut round = 0usize;
         loop {
-            status("Squad: independent reviewer is verifying…".into());
+            status(format!("Verifying · {} · {}", reviewer.name, reviewer.model));
             let evidence = report
                 .results
                 .iter()
@@ -2824,7 +2844,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_exe(
             &dir.path().join("bun"),
-            "#!/bin/sh\ncat > bridge-stdin.json\nenv > bridge-env.txt\nmode=$(cat bridge-mode 2>/dev/null || echo ok)\ncase \"$mode\" in\nsleep) sleep 5; printf '{\"text\":\"late\"}' ;;\ntimed) touch \"iv-$$.start\"; sleep 0.4; touch \"iv-$$.end\"; printf '{\"text\":\"timed\"}' ;;\nbaderror) printf '{\"error\":\"not_upper\"}' ;;\nemptytext) printf '{\"text\":\"   \"}' ;;\ngarbage) printf 'not json' ;;\n*) printf '{\"text\":\"ok answer\"}' ;;\nesac\n",
+            "#!/bin/sh\ncat > bridge-stdin.json\nenv > bridge-env.txt\nmode=$(cat bridge-mode 2>/dev/null || echo ok)\ncase \"$mode\" in\nsleep) sleep 5 & echo $! > child.pid; wait; printf '{\"text\":\"late\"}' ;;\ntimed) touch \"iv-$$.start\"; sleep 0.4; touch \"iv-$$.end\"; printf '{\"text\":\"timed\"}' ;;\nbaderror) printf '{\"error\":\"not_upper\"}' ;;\nemptytext) printf '{\"text\":\"   \"}' ;;\ngarbage) printf 'not json' ;;\n*) printf '{\"text\":\"ok answer\"}' ;;\nesac\n",
         );
         std::fs::write(dir.path().join("bridge-mode"), "ok").unwrap();
         std::fs::write(dir.path().join("bridge.mjs"), "").unwrap();
@@ -2964,15 +2984,31 @@ mod tests {
         req.cancel = token.clone();
         let started = tokio::time::Instant::now();
         let run = worker.run(req);
+        let marker = dir.path().join("child.pid");
         tokio::spawn({
             let token = token.clone();
             async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                for _ in 0..150 {
+                    if std::fs::metadata(&marker).is_ok_and(|m| m.len() > 0) { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 token.cancel();
             }
         });
         let err = run.await.unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
+        #[cfg(unix)]
+        {
+            let pid = std::fs::read_to_string(dir.path().join("child.pid")).unwrap();
+            let mut exited = false;
+            for _ in 0..20 {
+                let result = std::process::Command::new("ps").args(["-p", pid.trim(), "-o", "stat="]).output().unwrap();
+                let state = String::from_utf8_lossy(&result.stdout);
+                if state.trim().is_empty() || state.trim().starts_with('Z') { exited = true; break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(exited, "AGY child survived cancellation");
+        }
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "cancellation took too long: {:?}",
