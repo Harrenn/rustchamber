@@ -42,6 +42,7 @@ pub enum Action {
     /// Latest viewer selection snapshot (`ViewerSelection` JSON), or `None`
     /// when the selection was cleared.
     SetViewerSelection(Option<Value>),
+    ForkBefore{session:String,before:String,text:String},
     SelectSession(String),
     CreateSession {
         squad: Option<crate::swarm::Preset>,
@@ -310,6 +311,7 @@ pub enum GitAppliedOp {
 
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
+    ForkDraft(String,String),
     Connection(Connection),
     Server(Box<ServerInfo>),
     Sessions(Vec<Session>),

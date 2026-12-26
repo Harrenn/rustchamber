@@ -572,7 +572,7 @@ impl BackendWorker {
         } else {
             self.timeout
         };
-        let deadline = tokio::time::Instant::now() + budget;
+        let deadline=policy_deadline(budget);
         loop {
             if req.cancel.is_cancelled() {
                 let _ = self.client.interrupt(session_id).await;
@@ -591,7 +591,7 @@ impl BackendWorker {
                 }
                 return Ok(text);
             }
-            if tokio::time::Instant::now() >= deadline {
+            if deadline.is_some_and(|end|tokio::time::Instant::now() >= end) {
                 return Err("worker timed out".into());
             }
             tokio::select! {
@@ -1105,6 +1105,12 @@ impl AgyWorker {
             "timeout": timeout_ms,
         })
         .to_string();
+        let (_,warn,idle,view)=POLICY.try_with(|p|*p).unwrap_or_default();
+        #[cfg(unix)]
+        let mut viewer=if !review && scope.starts_with("squad:") {Viewer::new(model).ok()}else{None};
+        #[cfg(unix)]
+        if view && let Some(v)=viewer.as_ref(){let _=open_agent_view();v.flush();}
+        let (pulse,mut activity)=tokio::sync::watch::channel(());
         let work = async {
             stdin
                 .write_all(payload.as_bytes())
@@ -1133,6 +1139,9 @@ impl AgyWorker {
                     if let Some(data) = line.strip_prefix("RCH_EVENT ")
                         && let Ok(event) = serde_json::from_str::<String>(data)
                     {
+                        #[cfg(unix)]
+                        if let Some(v)=viewer.as_mut(){v.update(&event);}
+                        let _=pulse.send(());
                         let _ = LIVE.try_with(|sink| sink(event));
                     }
                 }
@@ -1155,15 +1164,9 @@ impl AgyWorker {
         };
         let (status, out) = tokio::select! {
             _ = cancel.cancelled() => return Err(CANCELLED.into()),
-            r = tokio::time::timeout(
-                Duration::from_millis(timeout_ms) + Duration::from_secs(15),
-                work,
-            ) => {
-                match r {
-                    Ok(v) => v?,
-                    Err(_) => return Err("AGY worker timed out".into()),
-                }
-            }
+            r=work=>r?,
+            _=wait_limit(timeout_ms,15000)=>return Err(format!("AGY timed out after {} minutes. Check partial changes before retrying.",timeout_ms/60000)),
+            _=watch_quiet(&mut activity,u64::from(warn)*60000,u64::from(idle)*60000)=>return Err(format!("AGY timed out after {idle} minutes without observable events. Check partial changes.")),
         };
         #[cfg(unix)]
         { group.0 = None; }
@@ -1211,6 +1214,147 @@ fn agy_mapped_model(role: &RoleBinding) -> Result<String, String> {
 /// Strict bridge output contract (Custom's zod shape): `{text}` with a
 /// non-empty trimmed string, or `{error}` matching `^[A-Z_]+$`. Anything
 /// else is malformed and rejected.
+fn policy_deadline(default: Duration) -> Option<tokio::time::Instant> {
+    let duration = POLICY
+        .try_with(|p| Duration::from_secs(u64::from(p.0.min(240)) * 60))
+        .unwrap_or(default);
+    (!duration.is_zero()).then(|| tokio::time::Instant::now() + duration)
+}
+// Terminal reads only a private, bounded event snapshot. No second AGY process.
+static VIEW: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+pub fn open_agent_view() -> Result<(), String> {
+    let file = VIEW
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("No active AGY implementation")?;
+    let _ = std::fs::write(file.with_file_name("enabled"), b"");
+    std::process::Command::new("/usr/bin/open")
+        .args(["-g", "-a", "Terminal"])
+        .arg(file)
+        .spawn()
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
+        .map_err(|e| e.to_string())
+}
+struct Viewer {
+    dir: PathBuf,
+    rows: std::collections::VecDeque<String>,
+    tools: usize,
+}
+impl Viewer {
+    #[cfg(unix)]
+    fn new(model: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("rchamber-view-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let cmd = dir.join("AGY.command");
+        let mut view = Self {
+            dir,
+            rows: Default::default(),
+            tools: 0,
+        };
+        std::fs::write(
+            &cmd,
+            format!(
+                r#"#!/bin/bash
+cd "$(dirname "$0")" || exit 1
+while [[ -f AGY.command ]] && kill -0 {} 2>/dev/null; do
+  if [[ -f events && events -nt .seen-$$ ]]; then
+    touch .seen-$$
+    printf '\033[2J\033[H'
+    cat events
+  fi
+  sleep 1
+done
+printf '\nStream closed. Check RustChamber for the result.\n'
+"#,
+                std::process::id()
+            ),
+        )?;
+        std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o700))?;
+        #[cfg(test)]
+        let _ = std::fs::write(view.dir.join("enabled"), b"");
+        view.update(&format!("AGY · {model} · read-only worker events"));
+        *VIEW.lock().unwrap() = Some(cmd);
+        Ok(view)
+    }
+    fn update(&mut self, event: &str) {
+        let text: String = event
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .take(4000)
+            .collect();
+        if let Some((step, _)) = text.split_once(" · ") {
+            if step.starts_with("Text #") || step.starts_with("Tool #") {
+                if let Some(row) = self
+                    .rows
+                    .iter_mut()
+                    .rev()
+                    .find(|v| v.split_once(" · ").is_some_and(|(s, _)| s == step))
+                {
+                    *row = text.clone();
+                    self.flush();
+                    return;
+                }
+                if step.starts_with("Tool #") {
+                    self.tools += 1;
+                }
+            }
+        }
+        if self.rows.len() >= 80 {
+            self.rows.pop_front();
+        }
+        self.rows.push_back(text);
+        self.flush();
+    }
+    fn flush(&self) {
+        if !self.dir.join("enabled").exists() {
+            return;
+        }
+        let temp = self.dir.join("next");
+        let mut buf = format!(
+            "AGY · {} tool calls · close this window to detach\n",
+            self.tools
+        );
+        for line in self.rows.iter().rev().take(16).rev() {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+        if std::fs::write(&temp, buf).is_ok() {
+            let _ = std::fs::rename(temp, self.dir.join("events"));
+        }
+    }
+}
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let mut active = VIEW.lock().unwrap();
+        if active.as_ref().and_then(|v| v.parent()) == Some(&self.dir) {
+            *active = None;
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+async fn wait_limit(ms: u64, grace: u64) {
+    if ms == 0 {
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep(Duration::from_millis(ms + grace)).await;
+}
+async fn watch_quiet(rx: &mut tokio::sync::watch::Receiver<()>, warn: u64, idle: u64) {
+    let mut warned = false;
+    loop {
+        tokio::select! {biased;
+            r=rx.changed()=>{if r.is_err(){std::future::pending::<()>().await;}warned=false;},
+            _=wait_limit(if warned {idle.saturating_sub(warn)}else{idle},0)=>return,
+            _=wait_limit(warn,0),if !warned=>{warned=true;let _=LIVE.try_with(|sink|sink(format!("Quiet for {} min · still waiting",warn/60000)));}
+        }
+    }
+}
+
 fn parse_bridge_output(stdout: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(stdout)
         .map_err(|_| "AGY returned unreadable output".to_string())?;
@@ -1226,7 +1370,13 @@ fn parse_bridge_output(stdout: &str) -> Result<String, String> {
                         .all(|ch| ch.is_ascii_uppercase() || ch == '_')
             })
             .ok_or("AGY returned malformed output")?;
-        return Err(format!("AGY {code}. Check quota and sign-in."));
+        return Err(match code {
+            "TIMEOUT"=>"AGY TIMEOUT: execution deadline reached. Partial changes may exist.".into(),
+            "QUOTA_EXHAUSTED"=>"AGY quota or rate limit reached.".into(),
+            "AUTH_REQUIRED"=>"AGY authentication required. Sign in to AGY.".into(),
+            "NETWORK"|"NETWORK_ERROR"=>"AGY network error. Check connectivity.".into(),
+            _=>format!("AGY {code}"),
+        });
     }
     match obj.get("text").and_then(Value::as_str) {
         Some(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
@@ -1259,10 +1409,8 @@ impl Worker for AgyWorker {
                     }
                 ));
             }
-            // Bridge contract: timeout is in MILLISECONDS (Custom
-            // runtime.ts: review 120000, worker 600000). Sending
-            // seconds makes the plugin host timer fire instantly.
-            let timeout_ms = if req.review { 120_000 } else { 600_000 };
+            let minutes=POLICY.try_with(|p|p.0).unwrap_or(if req.review {10}else{0});
+            let timeout_ms=u64::from(minutes.min(240))*60_000;
             // Review calls run in an empty scratch directory (Custom
             // `mkdtemp('oc-agy-')`), deleted afterwards.
             let scratch: Option<PathBuf> = if req.review {
@@ -1296,6 +1444,7 @@ impl Worker for AgyWorker {
 
 tokio::task_local! {
     static LIVE: StatusSink;
+    static POLICY:(u32,u32,u32,bool);
 }
 
 /// The primary Lead owns the visible chat. Other roles retain their isolated sessions.
@@ -1339,7 +1488,7 @@ impl ChatWorker {
             .prompt(&self.session, &text)
             .await
             .map_err(|e| format!("Lead prompt: {e}"))?;
-        let deadline = tokio::time::Instant::now() + backend.timeout;
+        let deadline=policy_deadline(backend.timeout);
         loop {
             let messages = client
                 .list_messages(&self.session, 200)
@@ -1363,7 +1512,7 @@ impl ChatWorker {
                     return Ok(answer);
                 }
             }
-            if tokio::time::Instant::now() >= deadline {
+            if deadline.is_some_and(|end|tokio::time::Instant::now() >= end) {
                 return Err("Lead timed out".into());
             }
             tokio::time::sleep(backend.poll).await;
@@ -2530,7 +2679,7 @@ pub async fn recover_active_goals<W: Worker + ?Sized>(
         let Some(goal) = parse_goal(session) else {
             continue;
         };
-        if !goal.persistent || goal.status != GoalStatus::Active {
+        if !goal.persistent || goal.status != GoalStatus::Active || cycle::interrupted(&session.id,&goal.id) {
             continue;
         }
         // Startup recovery NEVER infers completion from idleness: the
@@ -3150,6 +3299,28 @@ mod tests {
         assert!(!std::path::Path::new(used).exists(), "scratch dir must be deleted");
     }
 
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn terminal_is_read_only_bounded_and_detachable(){
+        let mut view=Viewer::new("test").unwrap();let dir=view.dir.clone();
+        for i in 0..100{view.update(&format!("Text #1 · message {i}\x1b[2J"));}
+        let log=std::fs::read_to_string(dir.join("events")).unwrap();assert!(!log.contains('\x1b'));assert_eq!(log.matches("message").count(),1);
+        let launch=||std::process::Command::new("/bin/bash").arg(dir.join("AGY.command")).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut first=launch();first.kill().unwrap();first.wait().unwrap();view.update("Tool #3 · Done · test");
+        let second=launch();tokio::time::sleep(Duration::from_millis(150)).await;drop(view);
+        let out=second.wait_with_output().unwrap();assert!(String::from_utf8_lossy(&out.stdout).contains("Done · test"));assert!(!dir.exists());
+    }
+    #[tokio::test]
+    async fn inactivity_resets_and_unlimited_wait_never_fires(){
+        let (tx,mut rx)=tokio::sync::watch::channel(());
+        let watch=watch_quiet(&mut rx,10,100);tokio::pin!(watch);
+        for _ in 0..5{assert!(tokio::time::timeout(Duration::from_millis(30),&mut watch).await.is_err());tx.send(()).unwrap();}
+        tokio::time::timeout(Duration::from_secs(1),watch).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30),wait_limit(0,0)).await.is_err());
+        for (code,reason) in [("TIMEOUT","deadline"),("QUOTA_EXHAUSTED","quota"),("AUTH_REQUIRED","Sign in")] {
+            let err=parse_bridge_output(&json!({"error":code}).to_string()).unwrap_err();assert!(err.contains(reason));assert!(!err.contains("Check quota"));
+        }
+    }
     #[tokio::test]
     async fn agy_cancellation_kills_bridge_promptly() {
         let dir = fake_bridge();

@@ -1885,6 +1885,8 @@ pub(crate) fn activity_strip(
                         actions.push(Action::SwarmApprove {run_id:id.clone(),approved:true});
                     }
                 }
+                if a.started.is_some() && a.model_name.starts_with("agy/") && a.stage=="Implementing" && ui.button("Terminal").on_hover_text("Open read-only worker events").clicked(){let _=rchamber_app::swarm::open_agent_view();}
+                if a.started.is_some() && a.history.last().is_some_and(|v|v.contains(" · Quiet for ")){ui.label("Quiet · still waiting");}
                 let label = if model.worker_open {"Hide"} else if a.started.is_some() {"View live"} else {"History"};
                 if model.swarm_approval.is_none() {
                     toggle_view = ui.button(label).on_hover_text("Show or hide worker output without interrupting the task").clicked();

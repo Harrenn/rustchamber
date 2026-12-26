@@ -9,9 +9,9 @@ Choose **Modes** by Attach. All toggles start off. Plan and Lead work independen
 
 The primary Lead uses the existing session. Its messages, investigation, questions and revisions appear in chat. Approve or cancel inline. Lead fallback models run separately and return their plan for approval. The previous agent is restored on normal exit. The backend stores the prompt instructions alongside each request; chat renders the user portion and folds final evidence. Lead and Plan still accept text only.
 
-During implementation, **Ask Lead** sends a question with recent worker events without redirecting the worker. Switch to **Steer worker** before sending a revision. **Stop** cancels execution and cannot undo earlier edits. **View live** opens a resizable read-only panel. It starts hidden. The last visibility and Terminal/Activity choice are saved locally. **Hide** or **Back to chat** leaves work running. **Pause view** freezes a snapshot while the worker continues; **Latest** resumes following. Roles filter both the view and **Copy log**. History retains 300 recent events in memory per session until dismissed, replaced or the application exits. Pending approvals take priority over an expanded viewer. Background OpenCode roles report outcomes; intermediate AGY steps require the streaming bridge.
+During implementation, **Ask Lead** sends a question with recent worker events without redirecting the worker. Switch to **Steer worker** before sending a revision. **Stop** cancels execution and cannot undo earlier edits. **View live** opens a resizable read-only panel. It starts hidden. The last visibility and Events/Activity choice are saved locally. **Hide** or **Back to chat** leaves work running. **Pause view** freezes a snapshot while the worker continues; **Latest** resumes following. Roles filter both the view and **Copy log**. History retains 300 recent events in memory per session until dismissed, replaced or the application exits. Pending approvals take priority over an expanded viewer. Background OpenCode roles report outcomes; intermediate AGY steps require the streaming bridge.
 
-Terminal renders public events from the same AGY invocation, including selected command names, file paths and reported test counts. It has no interactive shell or raw process output. Activity folds long entries. The composer only shows the stage and controls; model and recovery details are in the status tooltip.
+Events renders public events from the same AGY invocation, including selected command names, file paths and reported test counts. It has no interactive shell or raw process output. Activity folds long entries. The composer only shows the stage and controls; model and recovery details are in the status tooltip.
 
 ## Settings → Squad & Goal
 
@@ -21,3 +21,13 @@ Terminal renders public events from the same AGY invocation, including selected 
 - **Persistence** limits direct correction attempts (default 3) and total recoveries (default 10). A genuine blocker ends the run. Never resubmit to work around a missing permission.
 
 Legacy role definitions remain in older preset files. New runs use the `flow` fields; older presets without them receive the four-role defaults. Old saved goals retain their existing audit configuration. Configure models and consent before sending confidential work. See [AGY bridge requirements](agy-bridge-contract.md).
+
+## Interruption and recovery
+
+Settings → Squad & Goal → Orchestration controls per-call deadlines (0 disables, maximum 240 minutes). Lead defaults to 15 minutes, implementation to unlimited, review to 10 minutes. AGY silence warns after 5 minutes. Stopping for silence is opt-in because long operations can be quiet. Stop remains available. AGY uses `--no-server` to avoid attaching to a shared daemon or restarting unrelated turns.
+
+Activity hides individual tool rows. Events shows them. Terminal opens a read-only, bounded snapshot of the current public AGY stream, with optional automatic opening. It never starts Agent View or a second inference. The Terminal window can be closed and reopened during a run.
+
+Edit & retry restores text when the composer is empty. Rewind in fork opens a child before the prompt with a text draft; it leaves the original session and files intact. Recover plan (or Use as plan) opens the final answer for editing. Review the objective, verification switches and workspace; Restore for approval always requires a separate explicit approval. The active preset supplies the models. A new goal can replace a previous goal.
+
+One private local checkpoint per session retains the objective, plan, correction context, counters and available evidence. Resume after an interruption checks for the original directory; inspect workspace changes before using a saved report. Editing invalidates the report. Review retries rerun all enabled reviewers on the same evidence. A successful handoff to the chat clears the checkpoint. Checkpoints do not roll back files or provide a full execution archive.

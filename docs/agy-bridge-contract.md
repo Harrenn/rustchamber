@@ -48,7 +48,7 @@ Request (single JSON object on stdin, then EOF):
 ```
 
 - `model` is the AGY model id **without** the `agy/` prefix.
-- `timeout` is in **milliseconds**: 600000 worker / 120000 review
+- `timeout` is in **milliseconds**: 0 (unlimited) worker / 600000 review by default. The patched plugin passes `--print-timeout 0s` without a host timer for unlimited calls and uses `--no-server` for worker isolation.
   (Custom `runtime.ts` parity). Sending seconds makes the plugin host
   timer fire instantly with `{"error":"TIMEOUT"}` (verified live).
 - Prompt cap: 100 000 bytes (enforced before dispatch).

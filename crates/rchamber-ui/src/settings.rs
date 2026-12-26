@@ -3397,6 +3397,14 @@ fn flow_settings(
                 );
                 ui.label("Lead interprets your request and delegates to the Implementer. Turn on Plan to discuss the approach and approve it before work begins.");
                 ui.label("Send another message during a run to redirect work. Stop ends the run. Editing a plan requires fresh approval.");
+                ui.label("Squad deadlines in minutes · 0 disables. Silence controls apply to AGY only.");
+                changed |= stepper(ui,"Lead deadline",&mut flow.lead_minutes,0..=240,p);
+                changed |= stepper(ui,"Worker deadline",&mut flow.worker_minutes,0..=240,p);
+                changed |= stepper(ui,"Reviewer deadline",&mut flow.review_minutes,0..=240,p);
+                changed |= stepper(ui,"Quiet warning",&mut flow.quiet_minutes,0..=240,p);
+                changed |= stepper(ui,"Stop after silence",&mut flow.idle_minutes,0..=240,p);
+                changed |= ui.checkbox(&mut flow.agent_view,"Open read-only AGY events in Terminal").changed();
+                ui.label("Closing Terminal leaves the worker running. Reopen from View live.");
                 changed |= stepper(ui, "Lead reassessments", &mut flow.reassess, 0..=3, p);
             });
             ui.add_space(10.0);

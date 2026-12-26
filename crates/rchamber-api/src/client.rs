@@ -366,6 +366,10 @@ impl Client {
             .await
     }
 
+    pub async fn fork_before(&self,id:&str,before:&str)->Result<Session,ApiError>{
+        let envelope:Data<Session>=self.post(&format!("/api/session/{id}/fork"),&serde_json::json!({"before":before})).await?;
+        Ok(envelope.data)
+    }
     pub async fn get_session(&self, id: &str) -> Result<Session, ApiError> {
         let envelope: Data<Session> = self.get(&format!("/api/session/{id}")).await?;
         Ok(envelope.data)

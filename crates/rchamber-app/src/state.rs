@@ -1004,6 +1004,7 @@ impl AppModel {
                     self.extensions.badges.remove(&id);
                 }
             },
+            BackendEvent::ForkDraft(id,text)=>{self.drafts.insert(id,text);}
             BackendEvent::ExtensionOpenSession(id) => {
                 self.pending_open_session = Some(id);
             }

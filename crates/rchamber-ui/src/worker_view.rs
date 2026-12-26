@@ -139,7 +139,7 @@ fn panel(
 
     ui.horizontal_wrapped(|ui| {
         let changed = ui
-            .selectable_value(terminal, true, "Terminal")
+            .selectable_value(terminal, true, "Events")
             .on_hover_text("Read-only AGY event stream")
             .changed()
             | ui.selectable_value(terminal, false, "Activity").changed();
@@ -181,9 +181,20 @@ fn panel(
     }
     let jump = std::mem::take(&mut a.jump);
     let history = a.visible();
+    if live
+        && a.model_name.starts_with("agy/")
+        && a.stage == "Implementing"
+        && ui
+            .button("Open Terminal")
+            .on_hover_text("Read-only events from this worker")
+            .clicked()
+        && let Err(e) = rchamber_app::swarm::open_agent_view()
+    {
+        ui.label(e);
+    }
     let rows: Vec<_> = history
         .iter()
-        .filter(|l| matches_role(l, &a.filter))
+        .filter(|l| matches_role(l, &a.filter) && (*terminal || !l.contains(" · Tool #")))
         .collect();
     ui.horizontal_wrapped(|ui| {
         if ui

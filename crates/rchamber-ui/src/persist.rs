@@ -23,7 +23,7 @@ pub struct Settings {
     pub compact_density: bool,
     #[serde(default)]
     pub worker_open: bool,
-    #[serde(default)]
+    #[serde(default = "default_worker_summary",rename="compact_worker_events")]
     pub worker_summary: bool,
     #[serde(default)]
     pub reduce_motion: bool,
@@ -119,7 +119,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             compact_density: false,
             worker_open: false,
-            worker_summary: false,
+            worker_summary: true,
             reduce_motion: false,
             accent: None,
             sidebar_width: 248.0,
@@ -660,3 +660,5 @@ mod tests {
         assert_eq!(settings.appearance.brightness, 1.0);
     }
 }
+
+fn default_worker_summary()->bool{true}

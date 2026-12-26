@@ -354,6 +354,11 @@ fn transcript(
 
     let mut load_older = false;
     let mut open_file: Option<String> = None;
+    let mut selected=None;let mut edit=None;
+    let run_cache=Id::unique(("saved-run",session_id));
+    let saved=if app.model.swarm_run.is_some(){ui.ctx().data_mut(|d|d.remove::<Option<Checkpoint>>(run_cache));None}else{
+        ui.ctx().data_mut(|d|d.get_temp_mut_or_insert_with(run_cache,||checkpoint_path(session_id).and_then(|path|Checkpoint::load(&path))).clone())
+    };
     let mut approvals: Vec<Action> = Vec::new();
     let mut md = std::mem::take(&mut app.md);
 
@@ -406,6 +411,16 @@ fn transcript(
                     let retired = retired_turns(&turns);
                     for (index, turn) in turns.iter().enumerate() {
                         turn_view(ui, p, &mut md, turn, retired[index], &mut open_file);
+                        if !chat.busy && model.swarm_run.is_none() && let Some(user)=turn.user && !user.text.starts_with("Squad verification\n") && !user.text.is_empty(){
+                            ui.push_id(("restore",turn.key),|ui|ui.horizontal_wrapped(|ui|{
+                                if user.files.is_empty() && ui.add_enabled(chat.draft.is_empty(),egui::Button::new("Edit & retry").small()).on_hover_text("Restore text to the composer. Send with current settings. Save any draft first.").clicked(){edit=Some(clean_prompt(&user.text).to_owned());}
+                                if ui.small_button("Rewind in fork").on_hover_text("Open a new chat before this message. Restore prompt text only. Files and original history stay unchanged.").clicked(){approvals.push(Action::ForkBefore{session:session_id.into(),before:user.id.clone(),text:clean_prompt(&user.text).into()});}
+                                if final_step(turn).is_some_and(|i|!turn.steps[i].content.iter().any(|v|matches!(v,Part::Text(t) if t.text.trim_start().starts_with("QUESTION:")))) && ui.small_button(if user.text.contains("--- Lead instructions ---"){"Recover plan"}else{"Use as plan"}).clicked() && let Some(mut point)=plan_from(turn){
+                                    let goal=rchamber_app::swarm::parse_goal(&chat.session);
+                                    point.goal=model.goal_mode||goal.is_some();point.persist=model.persist_mode||goal.is_some_and(|g|g.persistent);selected=Some(point);
+                                }
+                            }));
+                        }
                     }
                 }
                 if let Some(text) = pending_objective {
@@ -419,6 +434,7 @@ fn transcript(
                     if !messages.iter().any(|m|matches!(m,Message::Assistant(a) if a.content.iter().any(|p|matches!(p,Part::Text(t) if t.text.trim()==plan.trim())))) { ui.label(plan); }
                     plan_controls(ui, run_id, plan, &mut approvals);
                 }
+                if let Some(point)=&saved && !chat.busy && ui.button(format!("Resume · {}",point.stage)).clicked(){selected=Some(point.clone());}
                 if let Some(error) = &chat.error {
                     ui.add_space(12.0);
                     error_card(ui, p, &mut md, Some("Run failed"), error);
@@ -441,6 +457,8 @@ fn transcript(
 
     app.md = md;
 
+    if let Some(text)=edit && let Some(chat)=app.model.active.as_mut(){chat.draft=text;app.model.composer_focus=true;}
+    recover_window(ui,app,session_id,selected);
     for action in approvals {
         if matches!(&action,Action::SwarmApprove{..}) {app.model.swarm_approval=None;}
         app.backend.send(action);
@@ -569,6 +587,124 @@ fn follow_next(pinned: bool, distance: f32, previous: f32, offset: f32, followin
         return false;
     }
     following
+}
+
+use rchamber_app::swarm::cycle::{Checkpoint, checkpoint_path};
+fn clean_prompt(text: &str) -> &str {
+    text.split_once("\n\n--- Lead instructions ---\n")
+        .map_or(text, |v| v.0)
+}
+fn plan_from(turn: &Turn) -> Option<Checkpoint> {
+    let text = &turn.user?.text;
+    let answer = turn.steps[final_step(turn)?];
+    let brief = answer
+        .content
+        .iter()
+        .filter_map(|part| {
+            if let Part::Text(t) = part {
+                Some(t.text.as_str())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if brief.trim().is_empty() || brief.trim_start().starts_with("QUESTION:") {
+        return None;
+    }
+    let objective = text
+        .split_once("\n\n--- Lead instructions ---\n")
+        .and_then(|(_, instructions)| {
+            instructions.lines().find_map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()?
+                    .get("request")?
+                    .as_str()
+                    .map(String::from)
+            })
+        })
+        .unwrap_or_else(|| clean_prompt(text).to_owned());
+    Some(Checkpoint {
+        objective,
+        brief,
+        ..Default::default()
+    })
+}
+fn recover_window(ui: &mut Ui, app: &mut RustChamber, sid: &str, selected: Option<Checkpoint>) {
+    let key = Id::unique(("restore-plan", sid));
+    let Some(mut point) =
+        selected.or_else(|| ui.ctx().data_mut(|d| d.remove_temp::<Checkpoint>(key)))
+    else {
+        return;
+    };
+    let Some(chat) = app.model.active.as_ref() else {
+        return;
+    };
+    let dir = chat
+        .session
+        .directory()
+        .map(str::to_owned)
+        .or_else(|| app.model.workspace.clone())
+        .unwrap_or_default();
+    let available = !chat.busy
+        && app.model.swarm_run.is_none()
+        && chat.pending.is_empty()
+        && !dir.is_empty()
+        && (point.directory.is_empty() || point.directory == dir);
+    let mut preset = app.settings.effective_swarm_preset();
+    let (open, run) = recovery_dialog(
+        ui,
+        key,
+        &mut point,
+        available,
+        &preset.flow.implementer.model,
+        &dir,
+    );
+    if run {
+        preset.flow.plan = true;
+        preset.flow.local = false;
+        let goal = point.goal;
+        let goal_persistence = preset.flow.goal(point.persist);
+        let text = point.objective.clone();
+        preset.flow.restore = Some(point);
+        app.backend.send(Action::SwarmRun {
+            session_id: sid.into(),
+            directory: dir,
+            text,
+            goal,
+            preset,
+            goal_persistence,
+        });
+    } else if open {
+        ui.ctx().data_mut(|d| d.insert_temp(key, point));
+    }
+}
+fn recovery_dialog(
+    ui: &mut Ui,
+    key: Id,
+    point: &mut Checkpoint,
+    available: bool,
+    model: &str,
+    dir: &str,
+) -> (bool, bool) {
+    let mut open = true;
+    let mut run = false;
+    egui::Window::new("Recover plan").id(key.with("window")).open(&mut open).resizable(true).default_width((ui.ctx().content_rect().width()-40.).clamp(200.,530.)).show(ui.ctx(),|ui|{
+        ui.label(format!("{} · {}",model,dir));
+        ui.label("Partial edits may exist. Check the objective and plan. Starting replaces the current goal if verification is enabled.");
+        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height()*0.38).show(ui,|ui|{
+            ui.strong("Objective");
+            let mut edited=ui.add(egui::TextEdit::multiline(&mut point.objective).desired_rows(2).desired_width(f32::INFINITY)).changed();
+            ui.strong("Plan");edited|=ui.add(egui::TextEdit::multiline(&mut point.brief).desired_rows(7).desired_width(f32::INFINITY)).changed();
+            if edited{point.evidence.clear();point.feedback.clear();}
+            if !point.feedback.is_empty(){ui.label(&point.feedback);}
+            if !point.evidence.is_empty(){ui.strong("Saved report · reuse only if the workspace is unchanged");ui.label(&point.evidence);if ui.button("Discard report and implement again").clicked(){point.evidence.clear();}}
+        });
+        ui.horizontal_wrapped(|ui|{ui.checkbox(&mut point.goal,"Goal");if point.goal{ui.checkbox(&mut point.persist,"Persist");}else{point.persist=false;}});
+        if !available{ui.label("Wait for the current run or return to the original workspace.");}
+        run=ui.add_enabled(available && !point.objective.trim().is_empty() && !point.brief.trim().is_empty(),egui::Button::new(if point.evidence.is_empty(){"Restore for approval"}else{"Restore report for approval"})).clicked();
+    });
+    (open, run)
 }
 
 fn plan_controls(ui: &mut Ui, run_id: &str, plan: &str, actions: &mut Vec<Action>) -> Option<Rect> {
@@ -1467,7 +1603,7 @@ fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> 
             },
         );
         if copy_response.clicked() {
-            ui.ctx().copy_text(user.text.clone());
+            ui.ctx().copy_text(clean_prompt(&user.text).into());
         }
 
         let time = time_label(user.time.created);
@@ -4257,6 +4393,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_dialog_click_for_long_historical_plan(){
+        for width in [360.,900.] {
+            let ctx=egui::Context::default();let mut point=Checkpoint{objective:"task".repeat(1200),brief:"check work\n".repeat(300),..Default::default()};
+            let mut frame=|events|{
+                let mut run=false;
+                let out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,510.))),events,..Default::default()},|ui|{run=recovery_dialog(ui,Id::unique("qa"),&mut point,true,"agy/gemini-pro-orchestrator-neon","/demo").1;});
+                let button=out.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()=="Restore for approval"=>Some(t.pos+t.galley.size()*0.5),_=>None});out.drop_without_applying_deltas();(button,run)
+            };
+            for _ in 0..5{frame(vec![]);}
+            let pos=frame(vec![]).0.unwrap();assert!(pos.x<width && pos.y<510.,"{pos:?}");
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true,false]{let (_,run)=frame(vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);assert_eq!(run,!pressed);}
+        }
+    }
+    #[test]
     fn long_plan_approval_clears_expanded_idle_composer() {
         for (width, height, expanded) in [(620.0, 450.0, 210.0), (360.0, 540.0, 252.0), (900.0, 600.0, 185.0)] {
             let ctx = egui::Context::default();
@@ -4780,6 +4931,10 @@ mod tests {
             description: Some("Session note".into()),
             metadata: None,
         });
+        let original=Message::User(Box::new(user("revise\n\n--- Lead instructions ---\nLead\n{\"request\":\"original with revision\"}\n[Lead turn id]")));
+        let historical=build_turns(&[&original,&assistant]);
+        let recovered=plan_from(&historical[0]).unwrap();
+        assert_eq!(recovered.objective,"original with revision");assert_eq!(recovered.brief,"done");assert!(recovered.evidence.is_empty());
         let messages = vec![&user_message, &notice, &assistant, &assistant];
         let turns = build_turns(&messages);
         assert_eq!(turns.len(), 1);

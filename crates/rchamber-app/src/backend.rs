@@ -832,6 +832,12 @@ impl Inner {
             | Action::SetActiveProjectContext { .. }
             | Action::SetAuditEnabled(_)
             | Action::SetViewerSelection(_) => {}
+            Action::ForkBefore{session,before,text}=>{
+                match client.fork_before(&session,&before).await{
+                    Ok(fork)=>{let id=fork.id.clone();self.emit(BackendEvent::SessionUpsert(Box::new(fork)));self.emit(BackendEvent::ForkDraft(id.clone(),text));self.emit(BackendEvent::ExtensionOpenSession(id));},
+                    Err(e)=>self.emit(BackendEvent::Toast{kind:ToastKind::Error,message:format!("Fork failed: {e}")}),
+                }
+            }
             Action::SelectSession(id) => {
                 self.activate(client, id).await;
             }
@@ -2736,7 +2742,7 @@ impl Inner {
         if let Ok(sessions) = client.list_sessions(50).await {
             for session in &sessions {
                 if crate::swarm::parse_goal(session)
-                    .is_some_and(|g| g.status == crate::swarm::GoalStatus::Active)
+                    .is_some_and(|g| g.status == crate::swarm::GoalStatus::Active && !crate::swarm::cycle::interrupted(&session.id,&g.id))
                 {
                     self.goal_sessions.insert(session.id.clone());
                 }
@@ -2797,6 +2803,8 @@ impl Inner {
             return;
         }
 
+        let mut preset=preset;
+        preset.flow.checkpoint_path=cycle::checkpoint_path(&session_id);
         let armed = if goal {
             match crate::swarm::arm_goal(client, &session_id, text.clone(), None, &goal_persistence)
                 .await
@@ -2917,6 +2925,7 @@ impl Inner {
                 client_run.prompt_full(&session_run,&prompt,&[],Some("queue")).await.map(|_|()).map_err(|e|format!("Lead delivery failed: {e}"))
             }.await;
             let delivered = result.is_ok();
+            if delivered && let Some(path)=&preset.flow.checkpoint_path {let _=std::fs::remove_file(path);}
             let message = match result {
                 Ok(()) => "Squad finished · sent to Lead".to_owned(),
                 Err(mut reason) => {
@@ -4978,6 +4987,7 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::ExtensionCompose { .. } => "extension-compose",
         BackendEvent::ExtensionAttach { .. } => "extension-attach",
         BackendEvent::ExtensionBadge { .. } => "extension-badge",
+        BackendEvent::ForkDraft(..)=>"fork-draft",
         BackendEvent::ExtensionOpenSession(_) => "extension-open-session",
         BackendEvent::ExtensionClipboard(_) => "extension-clipboard",
         BackendEvent::ExtensionContextAttachment { .. } => "extension-context-attachment",
