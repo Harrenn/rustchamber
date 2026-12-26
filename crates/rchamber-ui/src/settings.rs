@@ -431,7 +431,7 @@ pub static PAGES: [Page; 17] = [
             "preset",
             "agy",
             "reviewer",
-            "persistent",
+            "persistent", "fallbacks", "implementer", "orchestration",
             "agents",
             "parallel",
         ],
@@ -3167,18 +3167,6 @@ fn quota_meter(ui: &mut Ui, p: &Palette, fraction: f32) {
 }
 
 
-fn cycle_button(ui: &mut Ui, label: &str, current: &str, p: &Palette) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .font(theme::font(theme::TEXT_UI_LABEL))
-                .color(p.fg_muted),
-        );
-        widgets::ghost_button(ui, current, None, p).clicked()
-    })
-    .inner
-}
-
 pub(crate) fn stepper(
     ui: &mut Ui,
     label: &str,
@@ -3251,39 +3239,379 @@ fn import_swarm_presets(app: &mut RustChamber) -> Result<usize, String> {
     Ok(count)
 }
 
+use rchamber_app::swarm::cycle::{Choice, Flow, JUDGE, ORCHESTRATOR, PERSIST};
+
+pub(crate) fn open_squad(ctx: &egui::Context, tab: usize) {
+    set(ctx, Id::unique("settings.section"), Section::Squad);
+    set(ctx, Id::unique("squad-tab"), tab);
+}
+fn choice_picker(
+    ui: &mut Ui,
+    choice: &mut Choice,
+    models: &[(String, String, Vec<String>)],
+) -> bool {
+    let mut changed = false;
+    let search_id = ui.scope_id().with("filter");
+    let mut query = get::<String>(ui.ctx(), search_id);
+    let label = models
+        .iter()
+        .find(|m| m.0 == choice.model)
+        .map(|m| m.1.clone())
+        .unwrap_or_else(|| choice.model.clone());
+    let width = ui.available_width().min(370.0);
+    egui::ComboBox::from_id_salt("model")
+        .selected_text(if label.is_empty() {
+            "Choose a model"
+        } else {
+            &label
+        })
+        .width(width)
+        .show_ui(ui, |ui| {
+            ui.set_min_width(width - 20.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .hint_text("Search provider or model")
+                    .desired_width(width - 28.0),
+            );
+            let q = query.to_lowercase();
+            for (key, title, _) in models
+                .iter()
+                .filter(|m| m.0.to_lowercase().contains(&q) || m.1.to_lowercase().contains(&q))
+            {
+                if ui
+                    .selectable_label(&choice.model == key, title)
+                    .on_hover_text(key)
+                    .clicked()
+                {
+                    *choice = Choice::new(key);
+                    changed = true;
+                    query.clear();
+                    ui.close();
+                }
+            }
+        });
+    set(ui.ctx(), search_id, query);
+    if let Some((_, _, variants)) = models.iter().find(|m| m.0 == choice.model)
+        && !variants.is_empty()
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Reasoning");
+            egui::ComboBox::from_id_salt("effort")
+                .selected_text(if choice.effort.is_empty() {
+                    "Model default"
+                } else {
+                    &choice.effort
+                })
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut choice.effort, String::new(), "Model default")
+                        .changed();
+                    for v in variants {
+                        changed |= ui
+                            .selectable_value(&mut choice.effort, v.clone(), v)
+                            .changed();
+                    }
+                });
+        });
+    }
+    ui.collapsing("Exact model ID", |ui| {
+        if ui.text_edit_singleline(&mut choice.model).changed() {
+            choice.effort.clear();
+            changed = true;
+        }
+    });
+    changed
+}
+fn chain_editor(
+    ui: &mut Ui,
+    chain: &mut Vec<Choice>,
+    models: &[(String, String, Vec<String>)],
+) -> bool {
+    let mut changed = false;
+    let mut remove = None;
+    let mut swap = None;
+    for (i, item) in chain.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("Fallback {}", i + 1));
+                if i > 0 && ui.button("Move up").clicked() {
+                    swap = Some(i)
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(i)
+                }
+            });
+            changed |= choice_picker(ui, item, models);
+        });
+    }
+    if let Some(i) = remove {
+        chain.remove(i);
+        changed = true;
+    } else if let Some(i) = swap {
+        chain.swap(i - 1, i);
+        changed = true;
+    }
+    if chain.len() < 8 && ui.button("+ Add fallback model").clicked() {
+        chain.push(Default::default());
+        changed = true;
+    }
+    changed
+}
+fn flow_settings(
+    ui: &mut Ui,
+    flow: &mut Flow,
+    p: &Palette,
+    models: &[(String, String, Vec<String>)],
+) -> bool {
+    let mut changed = false;
+    let tab_id = Id::unique("squad-tab");
+    let mut tab = get::<usize>(ui.ctx(), tab_id);
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        for (index, title) in ["Orchestration", "Agents", "Fallbacks", "Persistence"]
+            .iter()
+            .enumerate()
+        {
+            if ui
+                .selectable_label(index == tab, RichText::new(*title).strong())
+                .clicked()
+            {
+                tab = index;
+                set(ui.ctx(), tab_id, tab);
+            }
+        }
+    });
+    ui.separator();
+    ui.add_space(8.0);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    match tab {
+        0 => {
+            settings_card(ui, p, |ui| {
+                card_heading(
+                    ui,
+                    p,
+                    "Lead uses the current chat model",
+                    "Use Modes next to Attach to choose how each message runs.",
+                );
+                ui.label("Lead interprets your request and delegates to the Implementer. Turn on Plan to discuss the approach and approve it before work begins.");
+                ui.label("Send another message during a run to redirect work. Stop ends the run. Editing a plan requires fresh approval.");
+                changed |= stepper(ui, "Lead reassessments", &mut flow.reassess, 0..=3, p);
+            });
+            ui.add_space(10.0);
+            settings_card(ui, p, |ui| {
+                card_heading(
+                    ui,
+                    p,
+                    "Verification",
+                    "Goal checks the result. With Persist, both decisions must agree on the same evidence.",
+                );
+                changed |= ui
+                    .checkbox(
+                        &mut flow.include_patch,
+                        "Include tracked Git diff excerpts in squad reviews",
+                    )
+                    .changed();
+                ui.label("Off by default. Excerpts can contain sensitive code and concurrent changes. Only enable for projects you can share with both reviewers.");
+            });
+        }
+        1 => {
+            ui.label("Lead inherits your chat model and reasoning effort. AGY tiers are included in model names.");
+            for (name, description, choice) in [
+                (
+                    "Implementer",
+                    "Executes the brief and supplies test evidence.",
+                    &mut flow.implementer,
+                ),
+                (
+                    "Goal",
+                    "Checks the objective and identifies missing work.",
+                    &mut flow.judge,
+                ),
+                (
+                    "Persist",
+                    "Independently checks completion and proposes recovery.",
+                    &mut flow.persist,
+                ),
+            ] {
+                ui.push_id(name, |ui| {
+                    settings_card(ui, p, |ui| {
+                        card_heading(ui, p, name, description);
+                        changed |= choice_picker(ui, choice, models);
+                        let count = flow.chains.get(name).unwrap_or(&flow.global).len();
+                        if ui
+                            .link(format!(
+                                "Fallbacks: {} · Manage",
+                                if flow.fallback {
+                                    count.to_string()
+                                } else {
+                                    "Off".into()
+                                }
+                            ))
+                            .clicked()
+                        {
+                            set(ui.ctx(), tab_id, 2usize);
+                        }
+                    })
+                });
+                ui.add_space(10.0);
+            }
+            ui.collapsing("Extra implementation instructions", |ui| {
+                changed |= ui
+                    .add(
+                        egui::TextEdit::multiline(&mut flow.instructions)
+                            .desired_rows(4)
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed();
+            });
+        }
+        2 => {
+            settings_card(ui, p, |ui| {
+                card_heading(
+                    ui,
+                    p,
+                    "Model fallbacks",
+                    "Each request starts on its primary model. Ordered alternatives are tried only on selected errors.",
+                );
+                changed |= ui
+                    .checkbox(&mut flow.fallback, "Enable automatic fallback")
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut flow.cross_provider,
+                        "Allow sharing with other providers in these lists",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut flow.quota, "Quota exhausted or rate limited")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut flow.unavailable, "Model or service unavailable")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut flow.timeout, "Timeout on read-only calls")
+                    .changed();
+                changed |= stepper(
+                    ui,
+                    "Retries before switching",
+                    &mut flow.retry_primary,
+                    0..=2,
+                    p,
+                );
+                ui.label("Approvals, authentication failures and Stop never trigger fallback. The final chat response stays on the selected chat model.");
+            });
+            ui.add_space(10.0);
+            settings_card(ui, p, |ui| {
+                card_heading(ui, p, "Default chain", "Used by roles set to Inherit.");
+                changed |= chain_editor(ui, &mut flow.global, models);
+            });
+            for name in ["Lead", "Implementer", "Goal", "Persist"] {
+                ui.push_id(name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(name);
+                        let mut custom = flow.chains.contains_key(name);
+                        egui::ComboBox::from_id_salt("source")
+                            .selected_text(if custom { "Custom" } else { "Inherit" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut custom, false, "Inherit");
+                                ui.selectable_value(&mut custom, true, "Custom");
+                            });
+                        if custom != flow.chains.contains_key(name) {
+                            if custom {
+                                flow.chains.insert(name.into(), vec![]);
+                            } else {
+                                flow.chains.remove(name);
+                            }
+                            changed = true;
+                        }
+                    });
+                    if let Some(chain) = flow.chains.get_mut(name) {
+                        if chain.is_empty() {
+                            ui.label("No fallback for this role.");
+                        }
+                        changed |= chain_editor(ui, chain, models);
+                    }
+                    ui.separator();
+                });
+            }
+        }
+        _ => settings_card(ui, p, |ui| {
+            card_heading(
+                ui,
+                p,
+                "Recovery limits",
+                "Enable Goal and Persist under Modes. Missing, malformed or conflicting verdicts cannot mark a goal complete.",
+            );
+            changed |= stepper(
+                ui,
+                "Corrections before reassessment",
+                &mut flow.retries,
+                1..=5,
+                p,
+            );
+            changed |= stepper(ui, "Total recovery limit", &mut flow.lifetime, 1..=25, p);
+            ui.label("A repeated finding goes back to Lead. Permission or external blockers stop execution. Standalone goals return corrections to the current chat.");
+            if ui.link("Change reviewer models").clicked() {
+                set(ui.ctx(), tab_id, 1usize);
+            }
+        }),
+    }
+    if ui.button("Reset this preset’s agent settings").clicked() {
+        *flow = Flow::default();
+        changed = true;
+    }
+    changed
+}
+
 fn squad_goal(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
-    use rchamber_app::swarm::{
-        agy_swarm_preset, GoalPersistence, PlanningMode, Preset, ReviewMode, Strategy,
-    };
+    use rchamber_app::swarm::Preset;
     page_header(
         ui,
         p,
         "Squad & Goal",
-        "Lead preset, worker models/effort and concurrency, adaptive planning and review; independent persistent Goal review. Saved to settings.json.",
+        "Choose agents, review rules and fallback models. Changes save automatically for new runs.",
     );
     let mut changed = false;
     if app.settings.swarm_presets.is_empty() {
         app.settings.swarm_presets = app.settings.all_swarm_presets();
     }
     let idx_id = Id::unique("settings.squad.preset_idx");
-    let mut preset_idx: usize = get::<usize>(ui.ctx(), idx_id);
-    if preset_idx >= app.settings.swarm_presets.len() {
-        preset_idx = app.settings.swarm_presets.len().saturating_sub(1);
-    }
-    // Preset management: cycle / new / delete / default / import / export.
-    ui.horizontal(|ui| {
+    let active = app.settings.effective_swarm_preset();
+    let mut preset_idx = app
+        .settings
+        .swarm_presets
+        .iter()
+        .position(|v| v.id == active.id)
+        .unwrap_or(0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt("choose-preset")
+            .selected_text(&app.settings.swarm_presets[preset_idx].name)
+            .show_ui(ui, |ui| {
+                for (idx, preset) in app.settings.swarm_presets.iter().enumerate() {
+                    changed |= ui
+                        .selectable_value(&mut preset_idx, idx, &preset.name)
+                        .changed();
+                }
+            });
         let current = app.settings.swarm_presets[preset_idx].name.clone();
-        if widgets::ghost_button(ui, &format!("Preset: {current}"), None, p).clicked() {
-            preset_idx = (preset_idx + 1) % app.settings.swarm_presets.len();
-            set(ui.ctx(), idx_id, preset_idx);
-            changed = true;
-        }
         let is_default = app
             .settings
             .swarm_preset_default
             .as_deref()
             .is_some_and(|d| d == current);
-        if widgets::ghost_button(ui, if is_default { "Default \u{2713}" } else { "Set default" }, None, p).clicked() {
+        if widgets::ghost_button(
+            ui,
+            if is_default {
+                "Default \u{2713}"
+            } else {
+                "Set default"
+            },
+            None,
+            p,
+        )
+        .clicked()
+        {
             app.settings.swarm_preset_default = Some(current.clone());
             changed = true;
         }
@@ -3332,251 +3660,57 @@ fn squad_goal(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             changed = true;
         }
     });
-    let preset: &mut Preset = &mut app.settings.swarm_presets[preset_idx];
-    let goal: &mut GoalPersistence = app
-        .settings
-        .goal_persistence
-        .get_or_insert_with(GoalPersistence::default);
-
+    let mut catalog = app
+        .model
+        .enabled_models()
+        .iter()
+        .map(|m| {
+            (
+                format!("{}/{}", m.provider_id, m.id),
+                format!("{} · {}", m.provider_id, m.display_name()),
+                m.variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (id, label) in [
+        (ORCHESTRATOR, "Orchestrator (Neon)"),
+        (PERSIST, "Neon High"),
+        ("agy/gemini-4-neon-xhigh", "Neon XHigh"),
+        ("agy/gemini-4-neon-medium", "Neon Medium"),
+        ("agy/gemini-4-neon-low", "Neon Low"),
+        ("agy/gemini-helium-low", "Helium Low"),
+        ("agy/gemini-helium-xhigh", "Helium XHigh"),
+        ("agy/gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ] {
+        catalog.push((id.into(), format!("AGY · {label}"), vec![]));
+    }
+    if !catalog.iter().any(|m| m.0 == JUDGE) {
+        catalog.push((JUDGE.into(), "9Router · Jev 1.13 Free".into(), vec![]));
+    }
+    catalog.sort_by(|a, b| a.0.cmp(&b.0));
+    catalog.dedup_by(|a, b| a.0 == b.0);
+    if !app.model.agy_catalog.is_empty() {
+        catalog.retain(|m| !m.0.starts_with("agy/") || app.model.agy_catalog.contains(&m.0));
+        for key in &app.model.agy_catalog {
+            if !catalog.iter().any(|m| &m.0 == key) {
+                catalog.push((
+                    key.clone(),
+                    format!("AGY · {}", key.trim_start_matches("agy/")),
+                    vec![],
+                ));
+            }
+        }
+    }
+    if matches!(get::<usize>(ui.ctx(), Id::unique("squad-tab")), 1 | 2)
+        && ui.button("Refresh AGY models").clicked()
     {
-        let mut limit_u32 = preset.limit as u32;
-        changed |= stepper(ui, "Team concurrency (max parallel workers)", &mut limit_u32, 1..=8, p);
-        preset.limit = limit_u32 as usize;
+        app.backend.send(Action::RefreshAgyModels);
     }
-    let mut retries = preset.retries as i64;
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Reviewer rework rounds (max 2)")
-                .font(theme::font(theme::TEXT_UI_LABEL))
-                .color(p.fg_muted),
-        );
-        if widgets::ghost_button(ui, "-", None, p).clicked() && retries > 0 {
-            retries -= 1;
-            changed = true;
-        }
-        ui.label(
-            RichText::new(retries.to_string())
-                .font(theme::font(theme::TEXT_UI_LABEL))
-                .color(p.fg),
-        );
-        if widgets::ghost_button(ui, "+", None, p).clicked() && retries < 2 {
-            retries += 1;
-            changed = true;
-        }
-    });
-    preset.retries = retries as usize;
-
-    if cycle_button(ui, "Strategy", match preset.strategy {
-        Strategy::Adaptive => "Adaptive",
-        Strategy::Conservative => "Conservative",
-        Strategy::Aggressive => "Aggressive",
-    }, p) {
-        preset.strategy = match preset.strategy {
-            Strategy::Adaptive => Strategy::Conservative,
-            Strategy::Conservative => Strategy::Aggressive,
-            Strategy::Aggressive => Strategy::Adaptive,
-        };
-        changed = true;
-    }
-    if cycle_button(ui, "Planning", match preset.planning {
-        PlanningMode::Needed => "When needed",
-        PlanningMode::Always => "Always",
-        PlanningMode::Approval => "Approval first",
-        PlanningMode::Off => "Off",
-    }, p) {
-        preset.planning = match preset.planning {
-            PlanningMode::Needed => PlanningMode::Always,
-            PlanningMode::Always => PlanningMode::Approval,
-            PlanningMode::Approval => PlanningMode::Off,
-            PlanningMode::Off => PlanningMode::Needed,
-        };
-        changed = true;
-    }
-    if cycle_button(ui, "Review", match preset.review {
-        ReviewMode::Needed => "When needed",
-        ReviewMode::Changes => "On changes",
-        ReviewMode::Always => "Always",
-        ReviewMode::Off => "Off",
-    }, p) {
-        preset.review = match preset.review {
-            ReviewMode::Needed => ReviewMode::Changes,
-            ReviewMode::Changes => ReviewMode::Always,
-            ReviewMode::Always => ReviewMode::Off,
-            ReviewMode::Off => ReviewMode::Needed,
-        };
-        changed = true;
-    }
-
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new("Worker roles: model (provider/model or agy/…), effort variant, concurrency limit (blank/0 = team), enabled")
-            .font(theme::font(theme::TEXT_META))
-            .color(p.fg_faint),
-    );
-    for role in preset.roles.iter_mut() {
-        ui.horizontal(|ui| {
-            let mut enabled = role.enabled;
-            if widgets::checkbox(ui, &mut enabled, p).clicked() {
-                role.enabled = enabled;
-                changed = true;
-            }
-            ui.label(
-                RichText::new(&role.name)
-                    .font(theme::font(theme::TEXT_UI_LABEL))
-                    .color(p.fg),
-            );
-            let mut model = role.model.clone();
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut model)
-                        .hint_text("model")
-                        .desired_width(220.0),
-                )
-                .changed()
-            {
-                role.model = model;
-                changed = true;
-            }
-            let mut variant = role.variant.clone().unwrap_or_default();
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut variant)
-                        .hint_text("effort")
-                        .desired_width(90.0),
-                )
-                .changed()
-            {
-                role.variant = if variant.trim().is_empty() {
-                    None
-                } else {
-                    Some(variant)
-                };
-                changed = true;
-            }
-            let mut limit = role.limit.unwrap_or(0) as i64;
-            if widgets::ghost_button(ui, "-", None, p).clicked() && limit > 0 {
-                limit -= 1;
-                changed = true;
-            }
-            ui.label(
-                RichText::new(if limit == 0 {
-                    "team".to_string()
-                } else {
-                    limit.to_string()
-                })
-                .font(theme::font(theme::TEXT_META))
-                .color(p.fg_muted),
-            );
-            if widgets::ghost_button(ui, "+", None, p).clicked() && limit < 8 {
-                limit += 1;
-                changed = true;
-            }
-            role.limit = if limit == 0 { None } else { Some(limit as usize) };
-        });
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("instructions")
-                    .font(theme::font(theme::TEXT_META))
-                    .color(p.fg_faint),
-            );
-            let mut instructions = role.instructions.clone();
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut instructions)
-                        .hint_text("Role instructions")
-                        .desired_width(420.0),
-                )
-                .changed()
-            {
-                role.instructions = instructions;
-                changed = true;
-            }
-        });
-    }
-
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new("Persist defaults · enable under Modes → Goal → Persist")
-            .font(theme::font(theme::TEXT_UI_LABEL))
-            .color(p.fg),
-    );
-    let mut reviewer = goal.model.clone();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Reviewer model")
-                .font(theme::font(theme::TEXT_UI_LABEL))
-                .color(p.fg_muted),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut reviewer)
-                    .hint_text("agy/gemini-4-neon-xhigh")
-                    .desired_width(260.0),
-            )
-            .changed()
-        {
-            goal.model = reviewer.clone();
-            changed = true;
-        }
-    });
-    let mut goal_variant = goal.variant.clone();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Reviewer effort")
-                .font(theme::font(theme::TEXT_UI_LABEL))
-                .color(p.fg_muted),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut goal_variant)
-                    .hint_text("optional")
-                    .desired_width(160.0),
-            )
-            .changed()
-        {
-            goal.variant = goal_variant.clone();
-            changed = true;
-        }
-    });
-    changed |= stepper(ui, "Recovery attempts (1-5)", &mut goal.attempts, 1..=5, p);
-    changed |= stepper(ui, "Recovery lifetime (max continuations)", &mut goal.lifetime, 1..=25, p);
-    let mut verify = goal.verify;
-    ui.horizontal(|ui| {
-        if widgets::checkbox(ui, &mut verify, p).clicked() {
-            goal.verify = verify;
-            changed = true;
-        }
-        ui.label(
-            RichText::new("Verify claimed completions with the independent reviewer before accepting")
-                .font(theme::font(theme::TEXT_UI_LABEL))
-                .color(p.fg_muted),
-        );
-    });
-
-    if let Err(e) = preset.validate() {
-        ui.label(
-            RichText::new(format!("Preset problem: {e}"))
-                .font(theme::font(theme::TEXT_META))
-                .color(p.error_text),
-        );
-    }
-    let mut reset_defaults = false;
-    ui.horizontal(|ui| {
-        if widgets::ghost_button(ui, "Reset AGY Swarm defaults", Some(Icon::Refresh), p).clicked() {
-            reset_defaults = true;
-        }
-    });
+    preset_idx = preset_idx.min(app.settings.swarm_presets.len() - 1);
+    let preset: &mut Preset = &mut app.settings.swarm_presets[preset_idx];
+    changed |= flow_settings(ui, &mut preset.flow, p, &catalog);
     if changed {
-        *goal = goal.clone().clamped();
-        app.settings.save();
-    }
-    if reset_defaults {
-        app.settings.swarm_preset = None;
-        app.settings.swarm_presets = vec![agy_swarm_preset()];
-        app.settings.swarm_preset_default = None;
-        app.settings.swarm_preset_last = None;
-        app.settings.goal_persistence = Some(GoalPersistence::default());
-        set(ui.ctx(), Id::unique("settings.squad.preset_idx"), 0usize);
+        app.settings.swarm_preset_last = Some(preset.id.clone());
         app.settings.save();
     }
 }
@@ -5396,6 +5530,22 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::{Group, NAV_WIDTH, PAGES, Section, nav_pages, nav_rank, nav_title, shortcut};
+
+    #[test]
+    fn squad_settings_render_each_tab_without_changing_defaults(){
+        use super::{Palette,Flow,flow_settings,open_squad,egui};
+        for tab in 0..4usize {
+            egui::__run_test_ui(|ui|{
+                let p=Palette::dark();
+                ui.set_width(520.0);
+                open_squad(ui.ctx(),tab);
+                let mut flow=Flow::default();
+                let before=serde_json::to_value(&flow).unwrap();
+                assert!(!flow_settings(ui,&mut flow,&p,&[]));
+                assert_eq!(before,serde_json::to_value(&flow).unwrap());
+            });
+        }
+    }
 
     #[test]
     fn settings_sidebar_uses_the_mock_width() {

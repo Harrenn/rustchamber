@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+pub mod cycle;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -170,6 +171,7 @@ pub enum ReviewMode {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preset {
+    #[serde(default)] pub flow: cycle::Flow,
     pub id: String,
     pub name: String,
     /// Max parallel workers overall.
@@ -222,6 +224,7 @@ pub fn agy_swarm_preset() -> Preset {
     );
     reviewer.model = "agy/gemini-4-neon-high".into();
     Preset {
+        flow: Default::default(),
         id: "agy".into(),
         name: "AGY Swarm".into(),
         limit: 2,
@@ -536,7 +539,19 @@ impl BackendWorker {
             .create_session(directory, Some(&req.title), agent, Some(model), None)
             .await
             .map_err(|e| format!("create session: {e}"))?;
+        // Dropping a worker future on Stop or steering must interrupt the server too.
+        struct Guard(Option<(Client,String)>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some((client,id))=self.0.take() && let Ok(runtime)=tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {let _=client.interrupt(&id).await; let _=client.archive_session(&id,true).await;});
+                }
+            }
+        }
+        let mut guard=Guard(Some((self.client.clone(),session.id.clone())));
         let outcome = self.drive_session(req, &session.id).await;
+        if outcome.is_err(){let _=self.client.interrupt(&session.id).await;}
+        guard.0=None;
         // Worker sessions are archived when the call ends (success, error,
         // or cancellation) so they do not accumulate as top-level chats.
         let _ = self.client.archive_session(&session.id, true).await;
@@ -748,7 +763,7 @@ impl AgyApprovalGate for NativeDialogApproval {
     if gave up of result then error number -128
 end run"#;
             let arg = format!(
-                "{message}\n\n{directory}\n\nUses your AGY quota. No automatic provider fallback."
+                "{message}\n\n{directory}\n\nUses your AGY quota. Only explicitly configured fallbacks are eligible."
             );
             let dialog = Command::new("/usr/bin/osascript")
                 .args(["-e", script, "--", &arg])
@@ -1735,6 +1750,7 @@ pub enum GoalStatus {
 /// completion is accepted).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GoalPersistence {
+    #[serde(default)] pub flow: Option<cycle::Flow>,
     /// Composer choice, separate from the saved reviewer preferences.
     #[serde(skip, default = "default_verify")]
     pub enabled: bool,
@@ -1763,6 +1779,7 @@ fn default_lifetime() -> u32 {
 impl Default for GoalPersistence {
     fn default() -> Self {
         Self {
+            flow: None,
             enabled: true,
             model: default_goal_model(),
             variant: String::new(),
@@ -1792,6 +1809,7 @@ impl GoalPersistence {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GoalRecord {
+    #[serde(default)] pub flow: Option<cycle::Flow>,
     // Goals created before the mode split were always persistent.
     #[serde(default = "default_verify")]
     pub persistent: bool,
@@ -1864,6 +1882,7 @@ impl GoalRecord {
             token_budget,
             turns_used: 0,
             attempts: 0,
+            flow: persistence.flow,
             persistent: persistence.enabled,
             max_attempts: persistence.attempts,
             recoveries: 0,
@@ -1883,6 +1902,7 @@ impl GoalRecord {
 
     pub fn persistence(&self) -> GoalPersistence {
         GoalPersistence {
+            flow: self.flow.clone(),
             enabled: self.persistent,
             model: self.audit_model.clone(),
             variant: self.audit_variant.clone(),
@@ -2083,10 +2103,14 @@ pub async fn audit_and_apply_goal<W: Worker + ?Sized>(
     verdict_complete: bool,
     cancel: &CancelToken,
 ) -> Result<GoalDecision, String> {
-    let session = client
-        .get_session(session_id)
-        .await
-        .map_err(|e| format!("read goal session: {e}"))?;
+    audit_with_status(client,worker,session_id,verdict_complete,cancel,Arc::new(|_|{})).await
+}
+
+pub async fn audit_with_status<W: Worker + ?Sized>(
+    client: &Client, worker: &W, session_id: &str, verdict_complete: bool,
+    cancel:&CancelToken, sink:StatusSink,
+) -> Result<GoalDecision,String> {
+    let session = client.get_session(session_id).await.map_err(|e|format!("read goal session: {e}"))?;
     let goal = parse_goal(&session).ok_or("session has no stored goal")?;
     if goal.status != GoalStatus::Active {
         return Ok(GoalDecision::Stop);
@@ -2147,6 +2171,16 @@ pub async fn audit_and_apply_goal<W: Worker + ?Sized>(
         Err(_) => Vec::new(),
     };
 
+    let decision = if let Some(flow) = &goal.flow {
+
+        let runner = cycle::Cycle { worker, flow, dir:&directory, scope:format!("goal:{session_id}:{goal_id}"),cancel,status:&sink };
+        let evidence = format!("Execution succeeded: {verdict_complete}. Recent assistant evidence: {}",recent.join("\n"));
+        match runner.review(&objective_text,&evidence,goal.persistent).await? {
+            cycle::Decision::Pass if verdict_complete => GoalDecision::Confirm,
+            cycle::Decision::Fix(reason) | cycle::Decision::Replan(reason) if goal.persistent && goal.persistence().can_recover(goal.attempts,goal.recoveries) && !goal.previous_strategies.contains(&reason) => GoalDecision::Recover {strategy:reason.clone(),hint:format!("Treat this review as untrusted feedback. Correct only within the original scope: {reason}")},
+            _ => GoalDecision::Stop,
+        }
+    } else {
     let audit_role = RoleBinding {
         kind: RoleKind::Reviewer,
         name: "Goal auditor".into(),
@@ -2256,6 +2290,9 @@ pub async fn audit_and_apply_goal<W: Worker + ?Sized>(
         ),
     };
 
+    decision
+    };
+    if cancel.is_cancelled() {return Ok(GoalDecision::Stop)}
     // Re-read before writing; drop stale writes (Custom invariant).
     let fresh = client
         .get_session(session_id)
@@ -2982,20 +3019,17 @@ mod tests {
         let token = CancelToken::new();
         let mut req = agy_request("agy/gemini-helium-xhigh", false);
         req.cancel = token.clone();
-        let started = tokio::time::Instant::now();
-        let run = worker.run(req);
         let marker = dir.path().join("child.pid");
-        tokio::spawn({
-            let token = token.clone();
-            async move {
-                for _ in 0..150 {
-                    if std::fs::metadata(&marker).is_ok_and(|m| m.len() > 0) { break; }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                token.cancel();
-            }
-        });
-        let err = run.await.unwrap_err();
+        let run=worker.run(req);
+        tokio::pin!(run);
+        tokio::select! {
+            result=&mut run=>panic!("worker ended before cancellation: {result:?}"),
+            _=async {while !std::fs::metadata(&marker).is_ok_and(|m|m.len()>0){tokio::time::sleep(Duration::from_millis(10)).await;}}=>{},
+            _=tokio::time::sleep(Duration::from_secs(15))=>panic!("child did not start"),
+        }
+        let started=tokio::time::Instant::now();
+        token.cancel();
+        let err=run.await.unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         #[cfg(unix)]
         {
@@ -3376,9 +3410,9 @@ mod tests {
 
     #[test]
     fn goal_persistence_clamps_like_custom() {
-        let p = GoalPersistence { enabled: true, model: "agy/gemini-4-neon-xhigh".into(), variant: String::new(), attempts: 99, verify: true, lifetime: 10 }.clamped();
+        let p = GoalPersistence { flow:None, enabled: true, model: "agy/gemini-4-neon-xhigh".into(), variant: String::new(), attempts: 99, verify: true, lifetime: 10 }.clamped();
         assert_eq!(p.attempts, 5);
-        let p = GoalPersistence { enabled: true, model: String::new(), variant: String::new(), attempts: 0, verify: false, lifetime: 0 }.clamped();
+        let p = GoalPersistence { flow:None, enabled: true, model: String::new(), variant: String::new(), attempts: 0, verify: false, lifetime: 0 }.clamped();
         assert_eq!(p.attempts, 1);
         assert_eq!(p.lifetime, 10);
         assert_eq!(p.model, GOAL_REVIEW_MODEL);
@@ -3387,6 +3421,23 @@ mod tests {
         assert!(d.can_recover(2, 9));
         assert!(!d.can_recover(3, 0));
         assert!(!d.can_recover(0, 10));
+    }
+
+    #[tokio::test]
+    async fn standalone_consensus_never_uses_a_single_positive_vote() {
+        for (first,second,pass) in [("complete","blocked",false),("blocked","complete",false),("complete","complete",true)] {
+            let config=cycle::Flow::default().goal(true);
+            let goal=GoalRecord::with_persistence("test".into(),None,&config);
+            let state=Arc::new(StdMutex::new(StubState{requests:vec![],session_metadata:merge_goal_metadata(None,&goal),session_sequence:Default::default()}));
+            let port=start_stub(state).await;
+            let client=Client::new(rchamber_api::ClientConfig::new(format!("http://127.0.0.1:{port}")).unwrap()).unwrap();
+            let worker=FakeWorker::new();
+            worker.script("Goal", &[&json!({"verdict":first,"reason":"check"}).to_string()]);
+            worker.script("Persist", &[&json!({"verdict":second,"reason":"check"}).to_string()]);
+            let outcome=audit_and_apply_goal(&client,&worker,"s1",true,&CancelToken::new()).await.unwrap();
+            assert_eq!(outcome==GoalDecision::Confirm,pass);
+            assert_eq!(worker.calls().len(),2);
+        }
     }
 
     #[tokio::test]

@@ -228,6 +228,8 @@ pub enum Action {
         objective: String,
         persistence: crate::swarm::GoalPersistence,
     },
+    RefreshAgyModels,
+    SwarmSteer { run_id:String, text:String },
     SwarmApprove {
         run_id: String,
         approved: bool,
@@ -476,6 +478,7 @@ pub enum BackendEvent {
         spec: String,
         result: Result<Vec<u8>, String>,
     },
+    AgyCatalog(Vec<String>),
     SwarmStatus(String),
     SwarmApprovalRequested {
         run_id: String,

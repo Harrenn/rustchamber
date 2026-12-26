@@ -486,6 +486,8 @@ pub struct AppModel {
     /// Queued per-project capability prompts awaiting a user decision.
     pub capability_prompts: Vec<CapabilityPrompt>,
     /// Lead mode: next send runs the native Squad orchestration.
+    pub agy_catalog: Vec<String>,
+    pub plan_mode: bool,
     pub lead_mode: bool,
     /// Arm a persistent Goal with the next Lead run.
     pub goal_mode: bool,
@@ -542,6 +544,8 @@ impl Default for AppModel {
             pending_extension_panel: None,
             pending_extension_approval: None,
             capability_prompts: Vec::new(),
+            agy_catalog: Vec::new(),
+            plan_mode: false,
             lead_mode: false,
             goal_mode: false,
             persist_mode: false,
@@ -953,6 +957,10 @@ impl AppModel {
                 } else {
                     self.extensions.store.busy.remove(&id);
                 }
+            }
+            BackendEvent::AgyCatalog(models)=>{
+                self.agy_catalog=models;
+                self.toast(ToastKind::Success,format!("Loaded {} AGY models",self.agy_catalog.len()));
             }
             BackendEvent::SwarmStatus(message) => {
                 self.swarm_status = Some(message.clone());

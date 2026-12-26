@@ -1116,6 +1116,9 @@ fn submit(ui: &Ui, app: &mut RustChamber, text: &str, skill: bool) {
     let model = composer::current_model(app);
     let agent = composer::current_agent(app);
     let files = app.model.attachments_for("home");
+    if (app.model.lead_mode || app.model.plan_mode) && (!files.is_empty() || app.model.swarm_run.is_some()) {
+        app.model.toast(rchamber_app::ToastKind::Warning, "Finish the current run and remove attachments before starting Lead or Plan.");return;
+    }
     let directory = app.home_target_directory();
     if let Some(target) = app.ui.home_project.clone()
         && target != CHATS_TARGET
@@ -1124,7 +1127,7 @@ fn submit(ui: &Ui, app: &mut RustChamber, text: &str, skill: bool) {
         app.model.workspace_store.save();
     }
     app.backend.send(Action::CreateSession {
-        squad: app.model.lead_mode.then(|| app.settings.effective_swarm_preset()),
+        squad: composer::next_squad(app),
         goal: composer::next_goal(app),
         directory,
         prompt: Some(prompt),

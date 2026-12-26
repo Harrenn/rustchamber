@@ -1071,8 +1071,24 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         app.model.remove_attachment(&key, index);
     }
 
+    if send && (app.model.lead_mode || app.model.plan_mode || app.model.squad_session.as_deref()==Some(&key)) && has_attachments {
+        app.model.toast(rchamber_app::ToastKind::Warning,"Lead and Plan accept text only. Remove attachments or use regular chat.");send=false;
+    }
+    if send && app.model.squad_session.as_deref()==Some(&key) && let Some(run_id)=app.model.swarm_run.clone() && !draft.trim().is_empty(){
+        if let Some(a)=app.model.squad_activity.get_mut(&key) {
+            if a.pending.as_ref().is_some_and(|v|v.trim()==draft.trim()) {
+                app.model.toast(rchamber_app::ToastKind::Warning,"This request is already running.");
+            }else{
+                let text=std::mem::take(&mut draft);
+                if let Some(pending)=a.pending.as_mut(){pending.push_str("\nUser update: ");pending.push_str(&text);}
+                app.model.swarm_approval=None;
+                actions.push(Action::SwarmSteer{run_id,text});
+            }
+        }
+        send=false;
+    }
     if send && (app.model.squad_session.as_deref() == Some(key.as_str())
-        || (app.model.lead_mode && app.model.swarm_run.is_some())
+        || ((app.model.lead_mode || app.model.plan_mode) && (app.model.swarm_run.is_some() || busy))
         || app.model.squad_activity.get(&key).is_some_and(|a| a.auditing)) {
         app.model.toast(rchamber_app::ToastKind::Warning, "Already running. Stop or wait before sending. Your draft is saved.");
         send = false;
@@ -1112,7 +1128,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 }
                 app.model.workspace_store.save();
                 actions.push(Action::CreateSession {
-                    squad: app.model.lead_mode.then(|| app.settings.effective_swarm_preset()),
+                    squad: next_squad(app),
                     goal: next_goal(app),
                     directory,
                     prompt: Some(text),
@@ -1132,10 +1148,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                         work: true,
                     });
                 }
-                match submit_route(app.model.lead_mode, app.model.goal_mode) {
+                match submit_route(app.model.lead_mode || app.model.plan_mode, app.model.goal_mode) {
                     SubmitRoute::Swarm { goal } => {
                         let effective = app.settings.effective_swarm_preset();
-                        app.settings.swarm_preset_last = Some(effective.name.clone());
+                        app.settings.swarm_preset_last = Some(effective.id.clone());
                         app.settings.save();
                         let directory = app
                             .model
@@ -1151,7 +1167,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                             directory,
                             text,
                             goal,
-                            preset: app.settings.effective_swarm_preset(),
+                            preset: next_squad(app).expect("Lead or Plan enabled"),
                             goal_persistence: next_goal(app).unwrap_or_default(),
                         });
                     }
@@ -1762,29 +1778,62 @@ fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> 
     response
 }
 
+pub(crate) fn next_squad(app: &RustChamber) -> Option<rchamber_app::swarm::Preset> {
+    (app.model.lead_mode || app.model.plan_mode).then(|| {
+        let mut preset = app.settings.effective_swarm_preset();
+        preset.flow.plan = app.model.plan_mode;
+        preset.flow.local = !app.model.lead_mode;
+        preset
+    })
+}
 pub(crate) fn next_goal(app: &RustChamber) -> Option<rchamber_app::swarm::GoalPersistence> {
-    app.model.goal_mode.then(|| rchamber_app::swarm::GoalPersistence {
-        enabled: app.model.persist_mode,
-        ..app.settings.effective_goal_persistence()
+    app.model.goal_mode.then(|| {
+        app.settings
+            .effective_swarm_preset()
+            .flow
+            .goal(app.model.persist_mode)
     })
 }
 
 fn mode_row(ui: &mut Ui, p: &Palette, name: &str, hint: &str, value: &mut bool) {
     let state = if *value { "On" } else { "Off" };
     if widgets::menu_item_ex(ui, name, None, Some(state), *value, true, p)
-        .on_hover_text(hint).clicked() {
+        .on_hover_text(hint)
+        .clicked()
+    {
         *value = !*value;
     }
 }
 
-fn activity_strip(ui: &mut Ui, app: &mut RustChamber, p: &Palette, sid: &str, actions: &mut Vec<Action>) {
+fn activity_strip(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    sid: &str,
+    actions: &mut Vec<Action>,
+) {
     let model = &app.model;
-    let run = model.swarm_run.as_ref().filter(|_| model.squad_session.as_deref() == Some(sid));
+    let run = model
+        .swarm_run
+        .as_ref()
+        .filter(|_| model.squad_session.as_deref() == Some(sid));
     let activity = model.squad_activity.get(sid);
-    let goal = model.active.as_ref().filter(|c| c.session.id == sid)
+    let goal = model
+        .active
+        .as_ref()
+        .filter(|c| c.session.id == sid)
         .and_then(|c| rchamber_app::swarm::parse_goal(&c.session));
-    if activity.is_none() && !goal.as_ref().is_some_and(|g| g.status == rchamber_app::swarm::GoalStatus::Active) { return; }
-    let approval = model.swarm_approval.as_ref().filter(|(id,_)| Some(id) == run);
+    if activity.is_none()
+        && !goal
+            .as_ref()
+            .is_some_and(|g| g.status == rchamber_app::swarm::GoalStatus::Active)
+    {
+        return;
+    }
+    let approval = model
+        .swarm_approval
+        .as_ref()
+        .filter(|(id, _)| Some(id) == run);
     let mut dismiss = false;
     let mut answered = false;
     egui::Frame::new().inner_margin(8).show(ui, |ui| {
@@ -1799,28 +1848,51 @@ fn activity_strip(ui: &mut Ui, app: &mut RustChamber, p: &Palette, sid: &str, ac
             if let Some(start) = activity.and_then(|a| a.started) {
                 let seconds = start.elapsed().as_secs();
                 ui.monospace(format!("{:02}:{:02}", seconds / 60, seconds % 60));
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
             }
             if let Some(g) = &goal {
-                let title = if g.persistent { format!("Persist · {:?} · retries {}/{}", g.status, g.attempts, g.max_attempts) }
-                    else { format!("Goal · {:?}", g.status) };
-                ui.label(title).on_hover_text(format!("{} · {} of {} total recoveries", g.audit_model, g.recoveries, g.lifetime));
-                if run.is_none() && g.status == rchamber_app::swarm::GoalStatus::Active && footer_chip(ui,p,"Pause",None).clicked() {
-                    actions.push(Action::GoalSetStatus { session_id: sid.to_owned(), goal_id: g.id.clone(), status: Some(rchamber_app::swarm::GoalStatus::Paused) });
+                let title = if g.persistent {
+                    format!(
+                        "Persist · {:?} · recoveries {}/{}",
+                        g.status, g.recoveries, g.lifetime
+                    )
+                } else {
+                    format!("Goal · {:?}", g.status)
+                };
+                ui.label(title).on_hover_text(format!(
+                    "{} · {} of {} total recoveries",
+                    g.audit_model, g.recoveries, g.lifetime
+                ));
+                if run.is_none()
+                    && g.status == rchamber_app::swarm::GoalStatus::Active
+                    && footer_chip(ui, p, "Pause", None).clicked()
+                {
+                    actions.push(Action::GoalSetStatus {
+                        session_id: sid.to_owned(),
+                        goal_id: g.id.clone(),
+                        status: Some(rchamber_app::swarm::GoalStatus::Paused),
+                    });
                 }
             }
             if run.is_none() && activity.is_some_and(|a| !a.auditing) {
-                dismiss = footer_chip(ui,p,"Dismiss",None).clicked();
+                dismiss = footer_chip(ui, p, "Dismiss", None).clicked();
             }
         });
         if let Some(a) = activity {
             if run.is_some() {
                 let mut active = Vec::new();
                 for line in &a.history {
-                    let Some((stage, task)) = line.split_once(" · ") else { continue };
+                    let Some((stage, task)) = line.split_once(" · ") else {
+                        continue;
+                    };
                     match stage {
                         "Running" => active.push(task),
-                        "Finished" | "Failed" => active.retain(|item| !item.strip_prefix(task).is_some_and(|suffix| suffix.starts_with(" · "))),
+                        "Finished" | "Failed" => active.retain(|item| {
+                            !item
+                                .strip_prefix(task)
+                                .is_some_and(|suffix| suffix.starts_with(" · "))
+                        }),
                         _ => {}
                     }
                 }
@@ -1828,27 +1900,57 @@ fn activity_strip(ui: &mut Ui, app: &mut RustChamber, p: &Palette, sid: &str, ac
                     ui.add(egui::Label::new(format!("Running · {task}")).truncate());
                 }
             }
-            if let Some(last) = a.history.last().filter(|line| !line.starts_with("Running · ")) { ui.add(egui::Label::new(last.as_str()).truncate()).on_hover_text(last); }
+            if let Some(last) = a
+                .history
+                .last()
+                .filter(|line| !line.starts_with("Running · "))
+            {
+                ui.add(egui::Label::new(last.as_str()).truncate())
+                    .on_hover_text(last);
+            }
             if let Some((id, plan)) = approval {
-                ScrollArea::vertical().id_salt(("plan",sid)).max_height(110.0).show(ui, |ui| { ui.label(plan); });
+                ScrollArea::vertical()
+                    .id_salt(("plan", sid))
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        ui.label(plan);
+                    });
                 ui.horizontal(|ui| {
-                    for (label,approved) in [("Approve plan",true),("Reject",false)] {
-                        if footer_chip(ui,p,label,None).clicked() { answered = true; actions.push(Action::SwarmApprove { run_id: id.clone(), approved }); }
+                    for (label, approved) in [("Approve plan", true), ("Reject", false)] {
+                        if approved && plan.trim_start().starts_with("QUESTION:") {
+                            continue;
+                        }
+                        if footer_chip(ui, p, label, None).clicked() {
+                            answered = true;
+                            actions.push(Action::SwarmApprove {
+                                run_id: id.clone(),
+                                approved,
+                            });
+                        }
                     }
                 });
             } else {
-                ui.push_id(("activity",sid), |ui| {
+                ui.push_id(("activity", sid), |ui| {
                     ui.collapsing("View details", |ui| {
-                        ScrollArea::vertical().max_height(130.0).stick_to_bottom(true).show(ui, |ui| {
-                            for step in &a.history { ui.label(step); }
-                        });
+                        ScrollArea::vertical()
+                            .max_height(130.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for step in &a.history {
+                                    ui.label(step);
+                                }
+                            });
                     });
                 });
             }
         }
     });
-    if answered { app.model.swarm_approval = None; }
-    if dismiss { app.model.squad_activity.remove(sid); }
+    if answered {
+        app.model.swarm_approval = None;
+    }
+    if dismiss {
+        app.model.squad_activity.remove(sid);
+    }
 }
 
 fn mode_label(lead: bool, goal: bool, persist: bool) -> &'static str {
@@ -1862,8 +1964,28 @@ fn mode_label(lead: bool, goal: bool, persist: bool) -> &'static str {
     }
 }
 
-fn mode_picker(ui: &mut Ui, app: &mut RustChamber, p: &Palette, actions: &mut Vec<Action>, home: bool) {
-    let selected = mode_label(app.model.lead_mode, app.model.goal_mode, app.model.persist_mode);
+fn mode_picker(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+    home: bool,
+) {
+    let selected = mode_label(
+        app.model.lead_mode,
+        app.model.goal_mode,
+        app.model.persist_mode,
+    );
+    let with_plan = if selected == "Modes ▴" {
+        "Plan ▴".to_owned()
+    } else {
+        format!("Plan + {selected}")
+    };
+    let selected = if app.model.plan_mode {
+        with_plan.as_str()
+    } else {
+        selected
+    };
     let label = if app.model.swarm_approval.is_some() {
         "Review plan"
     } else if app.model.swarm_run.is_some() {
@@ -1873,7 +1995,8 @@ fn mode_picker(ui: &mut Ui, app: &mut RustChamber, p: &Palette, actions: &mut Ve
     } else {
         selected
     };
-    let trigger = footer_chip(ui, p, label, None).on_hover_text("Lead, Goal and Persist · manage the active run");
+    let trigger = footer_chip(ui, p, label, None)
+        .on_hover_text("Lead, Goal and Persist · manage the active run");
     let width = (ui.ctx().content_rect().width() - 40.0).clamp(180.0, 310.0);
     let height = (ui.ctx().content_rect().height() - 100.0).clamp(110.0, 440.0);
     egui::Popup::from_toggle_button_response(&trigger)
@@ -1885,80 +2008,139 @@ fn mode_picker(ui: &mut Ui, app: &mut RustChamber, p: &Palette, actions: &mut Ve
         .show(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-            ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-                menu_section(ui, "Next message", p);
-                let preset = app.settings.effective_swarm_preset();
-                mode_row(ui, p, "Lead", &format!("Delegate to {}", preset.name), &mut app.model.lead_mode);
-                if app.model.lead_mode {
-                    ui.label(RichText::new(preset.name).small().color(p.fg_muted));
-                }
-                mode_row(ui, p, "Goal", "Track the objective and check progress using the chat model.", &mut app.model.goal_mode);
-                if app.model.goal_mode {
-                    mode_row(ui, p, "Persist", "Use an independent reviewer and allow bounded automatic recovery.", &mut app.model.persist_mode);
-                    if app.model.persist_mode {
-                        ui.collapsing("Reviewer settings", |ui| {
-                            let config = app.settings.goal_persistence.get_or_insert_with(Default::default);
-                            ui.label("Reviewer model");
-                            let mut changed = ui.add(TextEdit::singleline(&mut config.model).desired_width(ui.available_width())).changed();
-                            changed |= ui.add(TextEdit::singleline(&mut config.variant).hint_text("Effort (optional)").desired_width(ui.available_width())).changed();
-                            changed |= crate::settings::stepper(ui, "Recovery attempts", &mut config.attempts, 1..=5, p);
-                            changed |= crate::settings::stepper(ui, "Total recoveries", &mut config.lifetime, 1..=25, p);
-                            changed |= ui.checkbox(&mut config.verify, "Verify completion").changed();
-                            if changed { app.settings.save(); }
-                        });
+            ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    menu_section(ui, "Next message", p);
+                    let preset = app.settings.effective_swarm_preset();
+                    mode_row(
+                        ui,
+                        p,
+                        "Lead",
+                        &format!("Delegate to {}", preset.name),
+                        &mut app.model.lead_mode,
+                    );
+                    if app.model.lead_mode {
+                        ui.label(RichText::new(preset.name).small().color(p.fg_muted));
+                    }
+                    mode_row(
+                        ui,
+                        p,
+                        "Plan",
+                        "Discuss the plan with your chat model and approve it before work starts.",
+                        &mut app.model.plan_mode,
+                    );
+                    mode_row(
+                        ui,
+                        p,
+                        "Goal",
+                        "Check evidence against your objective.",
+                        &mut app.model.goal_mode,
+                    );
+                    if app.model.goal_mode {
+                        mode_row(
+                            ui,
+                            p,
+                            "Persist",
+                            "Require both reviews to pass. Correct incomplete work within limits.",
+                            &mut app.model.persist_mode,
+                        );
+                        ui.label(
+                            RichText::new(format!("Goal: {}", preset.flow.judge.model))
+                                .small()
+                                .color(p.fg_muted),
+                        );
+                        if app.model.persist_mode {
+                            ui.label(
+                                RichText::new(format!("Persist: {}", preset.flow.persist.model))
+                                    .small()
+                                    .color(p.fg_muted),
+                            );
+                        }
                     } else {
-                        ui.label(RichText::new("Standard goal · no automatic retries").small().color(p.fg_muted));
+                        app.model.persist_mode = false;
                     }
-                } else {
-                    app.model.persist_mode = false;
-                }
-                if !home {
-                    if let Some(goal) = app
-                        .model
-                        .active
-                        .as_ref()
-                        .and_then(|chat| rchamber_app::swarm::parse_goal(&chat.session))
-                    {
-                        ui.separator();
-                        menu_section(ui, if goal.persistent { "Current goal · persistent" } else { "Current goal · standard" }, p);
-                        let goal_id = goal.id.clone();
-                        let goal_session = app.model.active_id().map(str::to_string).unwrap_or_default();
-                        let status_label = match goal.status {
-                            rchamber_app::swarm::GoalStatus::Active => "Goal: active",
-                            rchamber_app::swarm::GoalStatus::Paused => "Goal: paused",
-                            rchamber_app::swarm::GoalStatus::Blocked => "Goal: blocked",
-                            rchamber_app::swarm::GoalStatus::BudgetLimited => "Goal: budget limit",
-                            rchamber_app::swarm::GoalStatus::Complete => "Goal: complete",
-                        };
-                        ui.label(status_label);
-                        ui.collapsing("Saved objective", |ui| {
-                            ui.label(&goal.objective);
-                            if footer_chip(ui, p, "Copy objective", None).clicked() {
-                                ui.ctx().copy_text(goal.objective.clone());
-                            }
-                        });
-                        goal_actions(ui, p, actions, &goal, goal_id, goal_session);
-                    }
-                }
-                if let Some(run_id) = app.model.swarm_run.clone() {
-                    ui.separator();
-                    if footer_chip(ui, p, "Stop squad", None).clicked() {
-                        actions.push(Action::SwarmCancel { run_id });
-                    }
-                }
-                if let Some((run_id, plan)) = app.model.swarm_approval.clone() {
-                    menu_section(ui, "Plan awaiting approval", p);
-                    ui.label(plan);
                     ui.horizontal_wrapped(|ui| {
-                        for (label, approved) in [("Approve plan", true), ("Reject plan", false)] {
-                            if footer_chip(ui, p, label, None).clicked() {
-                                app.model.swarm_approval = None;
-                                actions.push(Action::SwarmApprove { run_id: run_id.clone(), approved });
+                        for (tab, label) in [(1, "Configure agents"), (2, "Fallbacks")] {
+                            if ui.link(label).clicked() {
+                                crate::settings::open_squad(ui.ctx(), tab);
+                                app.open_settings();
+                                ui.close();
                             }
                         }
                     });
-                }
-            });
+                    if !home {
+                        if let Some(goal) = app
+                            .model
+                            .active
+                            .as_ref()
+                            .and_then(|chat| rchamber_app::swarm::parse_goal(&chat.session))
+                        {
+                            ui.separator();
+                            menu_section(
+                                ui,
+                                if goal.persistent {
+                                    "Current goal · persistent"
+                                } else {
+                                    "Current goal · standard"
+                                },
+                                p,
+                            );
+                            let goal_id = goal.id.clone();
+                            let goal_session = app
+                                .model
+                                .active_id()
+                                .map(str::to_string)
+                                .unwrap_or_default();
+                            let status_label = match goal.status {
+                                rchamber_app::swarm::GoalStatus::Active => "Goal: active",
+                                rchamber_app::swarm::GoalStatus::Paused => "Goal: paused",
+                                rchamber_app::swarm::GoalStatus::Blocked => "Goal: blocked",
+                                rchamber_app::swarm::GoalStatus::BudgetLimited => {
+                                    "Goal: budget limit"
+                                }
+                                rchamber_app::swarm::GoalStatus::Complete => "Goal: complete",
+                            };
+                            ui.label(status_label);
+                            ui.collapsing("Saved objective", |ui| {
+                                ui.label(&goal.objective);
+                                if footer_chip(ui, p, "Copy objective", None).clicked() {
+                                    ui.ctx().copy_text(goal.objective.clone());
+                                }
+                            });
+                            if app.model.squad_session.as_deref() != Some(&goal_session) {
+                                goal_actions(ui, p, actions, &goal, goal_id, goal_session);
+                            }
+                        }
+                    }
+                    if let Some(run_id) = app.model.swarm_run.clone() {
+                        ui.separator();
+                        if footer_chip(ui, p, "Stop squad", None).clicked() {
+                            actions.push(Action::SwarmCancel { run_id });
+                        }
+                    }
+                    if let Some((run_id, plan)) = app.model.swarm_approval.clone() {
+                        menu_section(ui, "Plan awaiting approval", p);
+                        ui.label(&plan);
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, approved) in
+                                [("Approve plan", true), ("Reject plan", false)]
+                            {
+                                if approved && plan.trim_start().starts_with("QUESTION:") {
+                                    continue;
+                                }
+                                if footer_chip(ui, p, label, None).clicked() {
+                                    app.model.swarm_approval = None;
+                                    actions.push(Action::SwarmApprove {
+                                        run_id: run_id.clone(),
+                                        approved,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
         });
 }
 
