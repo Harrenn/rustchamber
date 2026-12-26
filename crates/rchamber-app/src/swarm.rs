@@ -1116,23 +1116,44 @@ impl AgyWorker {
                 .map_err(|e| format!("close AGY request: {e}"))?;
             drop(stdin);
             let mut out: Vec<u8> = Vec::new();
-            // Cap bridge stdout at 256 KiB + 1 (Custom parity).
-            stdout
-                .take(256 * 1024 + 1)
-                .read_to_end(&mut out)
-                .await
-                .map_err(|e| format!("read AGY bridge output: {e}"))?;
-            let mut err_bytes: Vec<u8> = Vec::new();
-            let _ = stderr.take(8192).read_to_end(&mut err_bytes).await;
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| format!("AGY bridge: {e}"))?;
-            Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String>((
-                status, out, err_bytes,
-            ))
+            // Drain both pipes concurrently. Progress is separate from the final JSON contract.
+            let read_events = async {
+                use tokio::io::AsyncBufReadExt;
+                let mut reader = tokio::io::BufReader::new(stderr);
+                loop {
+                    let mut line = String::new();
+                    let n = (&mut reader)
+                        .take(32768)
+                        .read_line(&mut line)
+                        .await
+                        .map_err(|_| "Invalid bridge event")?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(data) = line.strip_prefix("RCH_EVENT ")
+                        && let Ok(event) = serde_json::from_str::<String>(data)
+                    {
+                        let _ = LIVE.try_with(|sink| sink(event));
+                    }
+                }
+                Ok::<(), String>(())
+            };
+            let read_result = async {
+                stdout
+                    .take(256 * 1024 + 1)
+                    .read_to_end(&mut out)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if out.len() > 256 * 1024 {
+                    return Err("AGY output too large".to_string());
+                }
+                Ok(())
+            };
+            tokio::try_join!(read_result, read_events)?;
+            let status = child.wait().await.map_err(|e| format!("AGY bridge: {e}"))?;
+            Ok::<_, String>((status, out))
         };
-        let (status, out, err_bytes) = tokio::select! {
+        let (status, out) = tokio::select! {
             _ = cancel.cancelled() => return Err(CANCELLED.into()),
             r = tokio::time::timeout(
                 Duration::from_millis(timeout_ms) + Duration::from_secs(15),
@@ -1150,12 +1171,7 @@ impl AgyWorker {
             return Err("AGY output too large".into());
         }
         if !status.success() {
-            let detail = String::from_utf8_lossy(&err_bytes).trim().to_string();
-            return Err(if detail.is_empty() {
-                "AGY worker terminated".into()
-            } else {
-                format!("AGY worker terminated: {}", detail.chars().take(300).collect::<String>())
-            });
+            return Err("AGY worker terminated".into());
         }
         let stdout_text = String::from_utf8_lossy(&out).to_string();
         parse_bridge_output(stdout_text.trim())
@@ -1278,6 +1294,112 @@ impl Worker for AgyWorker {
     }
 }
 
+tokio::task_local! {
+    static LIVE: StatusSink;
+}
+
+/// The primary Lead owns the visible chat. Other roles retain their isolated sessions.
+pub struct ChatWorker {
+    pub router: RouterWorker,
+    pub session: String,
+    pub status: StatusSink,
+    pub pending_turn: AtomicBool,
+}
+
+impl ChatWorker {
+    pub async fn settle(&self) -> Result<(), String> {
+        if self.pending_turn.load(Ordering::SeqCst) {
+            self.router
+                .backend
+                .client
+                .interrupt(&self.session)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.pending_turn.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    async fn lead(&self, req: &WorkerRequest) -> Result<String, String> {
+        self.settle().await?;
+        let backend = &self.router.backend;
+        let client = &backend.client;
+        let current = client
+            .get_session(&self.session)
+            .await
+            .map_err(|e| e.to_string())?;
+        if current.agent.as_deref() != Some("plan")
+            || current.model.as_ref().map(|m| m.key()) != Some(req.role.model.clone())
+        {
+            return Err("Chat agent or model changed during planning".into());
+        }
+        let marker = format!("[Lead turn {}]", uuid::Uuid::new_v4());
+        let text = format!("{}\n{}", req.prompt, marker);
+        self.pending_turn.store(true, Ordering::SeqCst);
+        client
+            .prompt(&self.session, &text)
+            .await
+            .map_err(|e| format!("Lead prompt: {e}"))?;
+        let deadline = tokio::time::Instant::now() + backend.timeout;
+        loop {
+            let messages = client
+                .list_messages(&self.session, 200)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(i) = messages
+                .iter()
+                .rposition(|m| matches!(m,Message::User(u) if u.text.trim_end().ends_with(&marker)))
+            {
+                let turn = &messages[i + 1..];
+                if turn.iter().any(|m| matches!(m, Message::User(_))) {
+                    return Err("Lead turn superseded".into());
+                }
+                if matches!(turn.last(), Some(Message::Idle(_))) {
+                    self.pending_turn.store(false, Ordering::SeqCst);
+                    let answer =
+                        last_assistant_finished(turn).ok_or("Lead ended without an answer")??;
+                    if answer.trim().is_empty() {
+                        return Err("Lead returned empty text".into());
+                    }
+                    return Ok(answer);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Lead timed out".into());
+            }
+            tokio::time::sleep(backend.poll).await;
+        }
+    }
+}
+impl Worker for ChatWorker {
+    fn run<'a>(
+        &'a self,
+        req: WorkerRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            if req.role.name == "Lead"
+                && self
+                    .router
+                    .backend
+                    .lead_model
+                    .as_ref()
+                    .is_some_and(|m| m.key() == req.role.model)
+            {
+                return self.lead(&req).await;
+            }
+            let send = self.status.clone();
+            let name = req.role.name.clone();
+            let sink: StatusSink = Arc::new(move |event| send(format!("{name} · {event}")));
+            let result = LIVE.scope(sink.clone(), self.router.run(req)).await;
+            if let Ok(text) = &result {
+                sink(format!(
+                    "Response · {}",
+                    text.chars().take(4000).collect::<String>()
+                ));
+            }
+            result
+        })
+    }
+}
 /// Routes each role to its bound backend: `agy/…` models go to the local
 /// Antigravity bridge, everything else to a fresh authenticated backend
 /// session. Failures are returned, never silently re-modelled.
@@ -3177,9 +3299,22 @@ mod tests {
                         } else {
                             st.session_metadata.clone()
                         };
-                        let session = stub_session_json("s1", meta.clone());
+                        let mut session = stub_session_json("s1", meta.clone());
+                        if meta.get("main_chat").is_some(){session["agent"]=json!("plan");session["model"]=json!({"providerID":"test","id":"m"});}
                         if first.contains("POST /api/session ") || first == "POST /api/session" {
                             (200, json!({"data": session}).to_string())
+                        } else if first.contains("/message") && meta.get("main_chat").is_some(){
+                            let sent=st.requests.iter().find(|r|r.contains("/prompt")).unwrap();
+                            let prompt:Value=serde_json::from_str(&sent[sent.find('{').unwrap()..]).unwrap();
+                            let mut messages=json!([
+                                {"type":"idle","id":"end","outcome":"succeeded"},
+                                {"type":"assistant","id":"new","time":{"created":1.0,"completed":2.0},"content":[{"type":"text","text":"visible plan"}]},
+                                {"type":"user","id":"question","text":prompt["text"]}
+                            ]);
+                            if st.requests.iter().filter(|r|r.contains("/message")).count()==1 {
+                                messages=json!([{"type":"assistant","id":"old","time":{"created":1.0,"completed":2.0},"content":[{"type":"text","text":"stale answer"}]}]);
+                            }
+                            (200,json!({"data":messages,"cursor":null}).to_string())
                         } else if first.contains("/message") && meta.get("simulate_steps").is_some()
                             && st.requests.iter().filter(|r|r.contains("/message")).count() <= 2 {
                             let content = if st.requests.iter().filter(|r|r.contains("/message")).count() == 1 {
@@ -3214,6 +3349,49 @@ mod tests {
         port
     }
 
+    #[tokio::test]
+    async fn lead_waits_for_own_chat_turn_and_never_archives_it() {
+        let state = Arc::new(StdMutex::new(StubState {
+            requests: vec![],
+            session_metadata: json!({"main_chat":true}),
+            session_sequence: Default::default(),
+        }));
+        let port = start_stub(state.clone()).await;
+        let client =
+            Client::new(rchamber_api::ClientConfig::new(format!("http://127.0.0.1:{port}")).unwrap())
+                .unwrap();
+        let mut backend = BackendWorker::new(
+            client,
+            Some(ModelRef {
+                provider_id: "test".into(),
+                id: "m".into(),
+                variant: None,
+            }),
+        );
+        backend.poll = Duration::from_millis(5);
+        backend.timeout = Duration::from_secs(3);
+        let chat = ChatWorker {
+            router: RouterWorker {
+                backend: Arc::new(backend),
+                agy: None,
+            },
+            session: "s1".into(),
+            status: Arc::new(|_| {}),
+            pending_turn: Default::default(),
+        };
+        let mut req = agy_request("test/m", false);
+        req.role.name = "Lead".into();
+        assert_eq!(chat.run(req).await.unwrap(), "visible plan");
+        chat.settle().await.unwrap();
+        let requests = &state.lock().unwrap().requests;
+        assert_eq!(
+            requests.iter().filter(|r| r.contains("/s1/prompt")).count(),
+            1
+        );
+        assert!(!requests.iter().any(|r| r.contains("/interrupt")
+            || r.contains("archive")
+            || r.starts_with("POST /api/session ")));
+    }
     #[tokio::test]
     async fn backend_worker_session_answers_and_archives() {
         let state = Arc::new(StdMutex::new(StubState {

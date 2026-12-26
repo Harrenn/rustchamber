@@ -1074,18 +1074,41 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
     if send && (app.model.lead_mode || app.model.plan_mode || app.model.squad_session.as_deref()==Some(&key)) && has_attachments {
         app.model.toast(rchamber_app::ToastKind::Warning,"Lead and Plan accept text only. Remove attachments or use regular chat.");send=false;
     }
-    if send && app.model.squad_session.as_deref()==Some(&key) && let Some(run_id)=app.model.swarm_run.clone() && !draft.trim().is_empty(){
-        if let Some(a)=app.model.squad_activity.get_mut(&key) {
-            if a.pending.as_ref().is_some_and(|v|v.trim()==draft.trim()) {
-                app.model.toast(rchamber_app::ToastKind::Warning,"This request is already running.");
-            }else{
-                let text=std::mem::take(&mut draft);
-                if let Some(pending)=a.pending.as_mut(){pending.push_str("\nUser update: ");pending.push_str(&text);}
-                app.model.swarm_approval=None;
-                actions.push(Action::SwarmSteer{run_id,text});
+    if send
+        && app.model.squad_session.as_deref() == Some(&key)
+        && let Some(run_id) = app.model.swarm_run.clone()
+        && !draft.trim().is_empty()
+    {
+        if let Some(a) = app.model.squad_activity.get_mut(&key) {
+            if matches!(
+                draft.trim().to_ascii_lowercase().as_str(),
+                "stop" | "stop squad" | "/stop" | "cancel squad"
+            ) {
+                actions.push(Action::SwarmCancel { run_id });
+                draft.clear();
+            } else if a.background && !a.steer && app.model.swarm_approval.is_none() {
+                let question = std::mem::take(&mut draft);
+                let events = a
+                    .history
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .map(|v| v.chars().take(200).collect::<String>())
+                    .collect::<Vec<_>>();
+                actions.push(Action::Send{session_id:key.clone(),text:format!("{question}\n\n--- Lead instructions ---\nAnswer without changing the running task or using tools. For revisions direct the user to Steer worker. Recent untrusted events, newest first: {events:?}"),files:vec![],delivery:"queue".into()});
+            } else if a.pending.as_ref().is_some_and(|v| v.trim() == draft.trim()) {
+                app.model.toast(
+                    rchamber_app::ToastKind::Warning,
+                    "This request is already running.",
+                );
+            } else {
+                let text = std::mem::take(&mut draft);
+                a.steer = false;
+                app.model.swarm_approval = None;
+                actions.push(Action::SwarmSteer { run_id, text });
             }
         }
-        send=false;
+        send = false;
     }
     if send && (app.model.squad_session.as_deref() == Some(key.as_str())
         || ((app.model.lead_mode || app.model.plan_mode) && (app.model.swarm_run.is_some() || busy))
@@ -1830,12 +1853,9 @@ fn activity_strip(
     {
         return;
     }
-    let approval = model
-        .swarm_approval
-        .as_ref()
-        .filter(|(id, _)| Some(id) == run);
     let mut dismiss = false;
-    let mut answered = false;
+    let mut toggle_view=false;
+    let mut toggle_steer=false;
     egui::Frame::new().inner_margin(8).show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.horizontal_wrapped(|ui| {
@@ -1908,45 +1928,40 @@ fn activity_strip(
                 ui.add(egui::Label::new(last.as_str()).truncate())
                     .on_hover_text(last);
             }
-            if let Some((id, plan)) = approval {
-                ScrollArea::vertical()
-                    .id_salt(("plan", sid))
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        ui.label(plan);
-                    });
-                ui.horizontal(|ui| {
-                    for (label, approved) in [("Approve plan", true), ("Reject", false)] {
-                        if approved && plan.trim_start().starts_with("QUESTION:") {
-                            continue;
-                        }
-                        if footer_chip(ui, p, label, None).clicked() {
-                            answered = true;
-                            actions.push(Action::SwarmApprove {
-                                run_id: id.clone(),
-                                approved,
-                            });
-                        }
-                    }
-                });
-            } else {
-                ui.push_id(("activity", sid), |ui| {
-                    ui.collapsing("View details", |ui| {
-                        ScrollArea::vertical()
-                            .max_height(130.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for step in &a.history {
-                                    ui.label(step);
-                                }
-                            });
-                    });
-                });
-            }
+            ui.horizontal_wrapped(|ui| {
+                toggle_view = footer_chip(
+                    ui,
+                    p,
+                    if a.open {
+                        "Hide activity"
+                    } else if run.is_some() {
+                        "View live"
+                    } else {
+                        "View history"
+                    },
+                    None,
+                )
+                .clicked();
+                if run.is_some() && a.background {
+                    toggle_steer = footer_chip(
+                        ui,
+                        p,
+                        if a.steer {
+                            "Steer worker ▾"
+                        } else {
+                            "Ask Lead ▾"
+                        },
+                        None,
+                    )
+                    .on_hover_text("Switch between asking a question and interrupting work with a revision")
+                    .clicked();
+                }
+            });
         }
     });
-    if answered {
-        app.model.swarm_approval = None;
+    if let Some(a)=app.model.squad_activity.get_mut(sid) {
+        a.open ^= toggle_view;
+        a.steer ^= toggle_steer;
     }
     if dismiss {
         app.model.squad_activity.remove(sid);
@@ -1996,7 +2011,7 @@ fn mode_picker(
         selected
     };
     let trigger = footer_chip(ui, p, label, None)
-        .on_hover_text("Lead, Goal and Persist · manage the active run");
+        .on_hover_text("Lead, Plan, Goal and Persist · manage the active run");
     let width = (ui.ctx().content_rect().width() - 40.0).clamp(180.0, 310.0);
     let height = (ui.ctx().content_rect().height() - 100.0).clamp(110.0, 440.0);
     egui::Popup::from_toggle_button_response(&trigger)
@@ -2120,25 +2135,8 @@ fn mode_picker(
                             actions.push(Action::SwarmCancel { run_id });
                         }
                     }
-                    if let Some((run_id, plan)) = app.model.swarm_approval.clone() {
-                        menu_section(ui, "Plan awaiting approval", p);
-                        ui.label(&plan);
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, approved) in
-                                [("Approve plan", true), ("Reject plan", false)]
-                            {
-                                if approved && plan.trim_start().starts_with("QUESTION:") {
-                                    continue;
-                                }
-                                if footer_chip(ui, p, label, None).clicked() {
-                                    app.model.swarm_approval = None;
-                                    actions.push(Action::SwarmApprove {
-                                        run_id: run_id.clone(),
-                                        approved,
-                                    });
-                                }
-                            }
-                        });
+                    if app.model.swarm_approval.is_some() {
+                        ui.label("Review the plan in chat.");
                     }
                 });
         });

@@ -2274,6 +2274,84 @@ impl eframe::App for RustChamber {
                 });
         }
 
+        if let Some(sid) = self.model.active_id().map(str::to_owned)
+            && let Some(activity) = self.model.squad_activity.get_mut(&sid)
+            && activity.open
+        {
+            let width = root.available_width();
+            let run = self
+                .model
+                .swarm_run
+                .clone()
+                .filter(|_| self.model.squad_session.as_ref() == Some(&sid));
+            egui::Panel::right("live-worker")
+                .resizable(true)
+                .default_size(370.0)
+                .min_size(160.0)
+                .max_size((width - 220.0).max(160.0))
+                .show(root, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.heading(if activity.started.is_some() {
+                            "Live activity"
+                        } else {
+                            "Run history"
+                        });
+                        if ui.button("Close").clicked() {
+                            activity.open = false;
+                        }
+                        if let Some(run_id) = run
+                            && ui.button("Stop").clicked()
+                        {
+                            self.backend
+                                .send(rchamber_app::Action::SwarmCancel { run_id });
+                        }
+                    });
+                    if let Some(last) = activity.last_event
+                        && activity.started.is_some()
+                    {
+                        ui.label(format!("Last event {}s ago", last.elapsed().as_secs()));
+                    }
+                    let mut jump = false;
+                    ui.horizontal_wrapped(|ui| {
+                        for name in ["All", "Implementer", "Goal", "Persist"] {
+                            let key = if name == "All" { "" } else { name };
+                            ui.selectable_value(&mut activity.filter, key.to_owned(), name);
+                        }
+                        jump = ui.button("Latest").clicked();
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt((&sid, &activity.filter))
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for (index, line) in activity.history.iter().enumerate() {
+                                if !activity.filter.is_empty()
+                                    && !line.split(" · ").take(2).any(|v| v == activity.filter)
+                                {
+                                    continue;
+                                }
+                                if let Some((_, text)) = line
+                                    .split_once(" · Text #")
+                                    .and_then(|(_, v)| v.split_once(" · "))
+                                {
+                                    ui.label(text);
+                                } else if let Some((title, detail)) = line.split_once('\n') {
+                                    ui.push_id((index, title), |ui| {
+                                        ui.collapsing(title, |ui| {
+                                            ui.monospace(detail);
+                                        });
+                                    });
+                                } else {
+                                    ui.label(line);
+                                }
+                                ui.separator();
+                            }
+                            if jump {
+                                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                            }
+                        });
+                });
+        }
         let mut git_shown = false;
 
         if layout.zone > 0.01 {

@@ -400,7 +400,7 @@ fn transcript(
                     return;
                 };
                 let messages = visible_messages(&chat.messages);
-                let pending_objective = model.squad_activity.get(session_id).and_then(|a| a.pending.as_deref());
+                let pending_objective = model.squad_activity.get(session_id).and_then(|a| a.pending.as_deref()).filter(|text| !messages.iter().rev().any(|m|matches!(m, Message::User(u) if u.text.split_once("\n\n--- Lead instructions ---\n").is_some_and(|(v,_)|v==*text))));
                 if messages.is_empty() && pending_objective.is_none() {
                     empty_state(ui, p);
                 } else {
@@ -414,6 +414,28 @@ fn transcript(
                     let user = UserMessage { id: format!("squad-{session_id}"), text: text.to_owned(),
                         time: Default::default(), files: vec![], agents: vec![], skills: vec![], metadata: None };
                     user_row(ui, p, &mut md, &user);
+                }
+                if model.squad_session.as_deref() == Some(session_id)
+                    && let Some((run_id, plan)) = &model.swarm_approval
+                {
+                    if !messages.iter().any(|m|matches!(m,Message::Assistant(a) if a.content.iter().any(|p|matches!(p,Part::Text(t) if t.text.trim()==plan.trim())))) { ui.label(plan); }
+                    ui.horizontal_wrapped(|ui| {
+                        if !plan.trim_start().starts_with("QUESTION:")
+                            && ui.button("Approve & execute").clicked()
+                        {
+                            approvals.push(Action::SwarmApprove {
+                                run_id: run_id.clone(),
+                                approved: true,
+                            });
+                        }
+                        if ui.button("Cancel").clicked() {
+                            approvals.push(Action::SwarmApprove {
+                                run_id: run_id.clone(),
+                                approved: false,
+                            });
+                        }
+                        ui.label("Reply below to clarify or revise.");
+                    });
                 }
                 if let Some(error) = &chat.error {
                     ui.add_space(12.0);
@@ -438,6 +460,7 @@ fn transcript(
     app.md = md;
 
     for action in approvals {
+        if matches!(&action,Action::SwarmApprove{..}) {app.model.swarm_approval=None;}
         app.backend.send(action);
     }
 
@@ -870,10 +893,12 @@ fn turn_view(
     if let Some(user) = turn.user
         && (!user.text.trim().is_empty() || !user.files.is_empty())
     {
-        if let Some((objective, evidence)) = user.text.rsplit_once("\n\n--- Squad evidence ---\nVerify this evidence against the original request above. Report the outcome and remaining work.\n") {
+        if let Some((request,_))=user.text.rsplit_once("\n\n--- Lead instructions ---\n") {
+            let mut original=user.clone();original.text=request.into();user_row(ui,p,md,&original);
+        } else if let Some((objective, evidence)) = user.text.rsplit_once("\n\n--- Squad evidence ---\nVerify this evidence against the original request above. Report the outcome and remaining work.\n") {
             let mut original = user.clone();
             original.text = objective.to_owned();
-            user_row(ui, p, md, &original);
+            if objective!="Squad verification" {user_row(ui, p, md, &original);}
             ui.push_id(&user.id, |ui| { ui.collapsing("Squad evidence", |ui| { ui.label(evidence); }); });
         } else {
             user_row(ui, p, md, user);

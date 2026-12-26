@@ -2,12 +2,14 @@
 
 Choose **Modes** by Attach. All toggles start off. Plan and Lead work independently; Persist requires Goal.
 
-- **Lead** runs a read-only brief using the selected chat model, its effort and up to eight recent messages, then gives the task to the Implementer. The default is `agy/gemini-pro-orchestrator-neon` without an effort override. RustChamber treats it as a single worker and makes no assumption about its internals.
+- **Lead** prepares a read-only brief in the current conversation using the selected chat model and Plan agent, then gives the task to the Implementer. The default is `agy/gemini-pro-orchestrator-neon` without an effort override. RustChamber treats it as a single worker and makes no assumption about its internals.
 - **Plan** asks the current model for questions if necessary and a plan for approval. Answer or request changes in the composer. Without Lead, the selected chat model also executes approved work. Without Plan, Lead goes straight from the brief to implementation unless a critical question is raised. AGY sharing permissions are separate.
 - **Goal** checks completion with `9router/oc/jev-1.13-free` by default. Goal alone reports an incomplete result without automatic recovery.
 - **Persist** adds an independent check by `agy/gemini-4-neon-high`. Both must return complete with a reason on the same evidence. Missing or invalid votes do not count. Corrections discard previous votes. Repeated findings and wrong approaches return to Lead. With Plan on, revised plans need approval. Without Lead or Plan, recovery goes to the chat session.
 
-The activity panel shows stage changes, decisions and the latest findings. During a squad run a new text message redirects the run. A cancelled command may already have made changes; Stop does not undo edits. The immediate message is local until the final chat handoff. Lead and Plan accept text, not attachments. Sending files through normal chat remains available.
+The primary Lead uses the existing session. Its messages, investigation, questions and revisions appear in chat. Approve or cancel inline. Lead fallback models run separately and return their plan for approval. The previous agent is restored on normal exit. The backend stores the prompt instructions alongside each request; chat renders the user portion and folds final evidence. Lead and Plan still accept text only.
+
+During implementation, **Ask Lead** sends a question with recent worker events without redirecting the worker. Switch to **Steer worker** before sending a revision. **Stop** cancels execution and cannot undo earlier edits. **View live** opens a resizable transcript with role filters and **Latest**. **View history** retains up to 300 recent entries in memory until dismissed, replaced or the application exits. Background OpenCode roles report outcomes; streaming intermediate steps requires a streaming AGY bridge.
 
 ## Settings → Squad & Goal
 

@@ -422,6 +422,11 @@ pub struct GitView {
 
 #[derive(Default)]
 pub struct SquadActivity {
+    pub open: bool,
+    pub steer: bool,
+    pub background: bool,
+    pub filter: String,
+    pub last_event: Option<std::time::Instant>,
     pub started: Option<std::time::Instant>,
     pub pending: Option<String>,
     pub history: Vec<String>,
@@ -430,11 +435,30 @@ pub struct SquadActivity {
 
 impl SquadActivity {
     fn record(&mut self, message: String) {
-        if self.history.len() >= 80 { self.history.remove(0); }
-        self.history.push(message.chars().take(1000).collect());
+        self.last_event = Some(std::time::Instant::now());
+        if message.starts_with("Started · Lead ·") {
+            self.background = false;
+        }
+        if message.starts_with("Started · Implementer ·") {
+            self.background = true;
+        }
+        if let Some((prefix, _)) = message.split_once(" · ")
+            && let Some((step, _)) = message
+                .split_once(" · Text #")
+                .and_then(|(_, tail)| tail.split_once(" · "))
+            && self
+                .history
+                .last()
+                .is_some_and(|line| line.starts_with(&format!("{prefix} · Text #{step} · ")))
+        {
+            self.history.pop();
+        }
+        if self.history.len() >= 300 {
+            self.history.remove(0);
+        }
+        self.history.push(message.chars().take(4096).collect());
     }
 }
-
 pub struct AppModel {
     pub squad_activity: HashMap<String, SquadActivity>,
     pub squad_session: Option<String>,
@@ -984,7 +1008,7 @@ impl AppModel {
                 }
                 self.squad_activity.insert(session_id, SquadActivity {
                     started: Some(std::time::Instant::now()), pending: Some(objective),
-                    history: vec!["Starting squad…".into()], auditing: false,
+                    history: vec!["Starting squad…".into()], ..Default::default()
                 });
                 self.swarm_run = Some(run_id);
             }
@@ -3447,4 +3471,22 @@ mod tests {
         assert!(active.awaiting_permission);
         assert_eq!(active.pending.len(), 1);
     }
+}
+
+#[test]
+fn worker_text_updates_replace_only_the_current_step() {
+    let mut view = SquadActivity::default();
+    for text in [
+        "Started · Implementer · model",
+        "Implementer · Text #1 · Hel",
+        "Implementer · Text #1 · Hello",
+        "Implementer · Text #2 · Next",
+    ] {
+        view.record(text.into());
+    }
+    assert!(view.background);
+    assert_eq!(view.history.len(), 3);
+    assert_eq!(view.history[1], "Implementer · Text #1 · Hello");
+    view.record("Started · Lead · model".into());
+    assert!(!view.background);
 }

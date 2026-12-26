@@ -96,3 +96,9 @@ Response (single JSON object on stdout):
 
 Every id is validated against the live `agy models` catalog before
 dispatch; unknown ids fail with `Unknown AGY model` and no quota spend.
+
+## Live event extension
+
+Before signing, run `bash packaging/custom-agy/enable.sh <fresh-custom-agy-directory>` on the compatible bundled plugin. This adds `--output-format stream-json` to the existing guarded invocation. Run `bun packaging/custom-agy/live.test.mjs` for the offline decoder fixture. The original stdout result contract stays intact. Each optional stderr line prefixed `RCH_EVENT ` contains a JSON string. The reader drains both pipes concurrently. Legacy bridges still return final results without live steps.
+
+Only public `agent_response` deltas, tool names, selected path fields, checkpoints and reported token totals appear. Raw arguments, process stderr, tool outputs and reasoning are excluded. The display uses a bounded rolling text window. A missing, interrupted or unsuccessful terminal result cannot count as a successful answer. See https://antigravity.google/docs/cli/headless/ for event fields.
