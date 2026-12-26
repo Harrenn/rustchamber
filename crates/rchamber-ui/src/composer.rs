@@ -951,7 +951,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                     .font(theme::font(EDITOR_FONT))
                     .layouter(&mut layouter)
                     .show(ui);
-                caret_follow(ui, &output, focused, text_id, &draft);
+                caret_follow(ui, &output, focused);
                 output
             });
         editor_height = scroll.inner_rect.height();
@@ -1103,6 +1103,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 }
                 app.model.workspace_store.save();
                 actions.push(Action::CreateSession {
+                    squad: app.model.lead_mode.then(|| app.settings.effective_swarm_preset()),
+                    goal: next_goal(app),
                     directory,
                     prompt: Some(text),
                     files,
@@ -1121,12 +1123,51 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                         work: true,
                     });
                 }
-                actions.push(Action::Send {
-                    session_id: id.clone(),
-                    text,
-                    files,
-                    delivery: delivery.into(),
-                });
+                match submit_route(app.model.lead_mode, app.model.goal_mode) {
+                    SubmitRoute::Swarm { goal } => {
+                        let effective = app.settings.effective_swarm_preset();
+                        app.settings.swarm_preset_last = Some(effective.name.clone());
+                        app.settings.save();
+                        let directory = app
+                            .model
+                            .sessions
+                            .iter()
+                            .find(|session| &session.id == id)
+                            .and_then(|session| session.directory())
+                            .map(str::to_string)
+                            .or_else(|| app.model.workspace.clone())
+                            .unwrap_or_else(|| ".".into());
+                        actions.push(Action::SwarmRun {
+                            session_id: id.clone(),
+                            directory,
+                            text,
+                            goal,
+                            preset: app.settings.effective_swarm_preset(),
+                            goal_persistence: next_goal(app).unwrap_or_default(),
+                        });
+                    }
+                    SubmitRoute::GoalOnly => {
+                        actions.push(Action::GoalArm {
+                            session_id: id.clone(),
+                            objective: text.clone(),
+                            persistence: next_goal(app).expect("GoalOnly requires Goal"),
+                        });
+                        actions.push(Action::Send {
+                            session_id: id.clone(),
+                            text,
+                            files,
+                            delivery: delivery.into(),
+                        });
+                    }
+                    SubmitRoute::Plain => {
+                        actions.push(Action::Send {
+                            session_id: id.clone(),
+                            text,
+                            files,
+                            delivery: delivery.into(),
+                        });
+                    }
+                }
                 ui.memory_mut(|memory| {
                     memory
                         .data
@@ -1511,8 +1552,6 @@ fn caret_follow(
     ui: &Ui,
     output: &egui::widgets::text_edit::TextEditOutput,
     focused: bool,
-    _text_id: Id,
-    _draft: &str,
 ) {
     if !focused {
         return;
@@ -1714,6 +1753,217 @@ fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> 
     response
 }
 
+pub(crate) fn next_goal(app: &RustChamber) -> Option<rchamber_app::swarm::GoalPersistence> {
+    app.model.goal_mode.then(|| rchamber_app::swarm::GoalPersistence {
+        enabled: app.model.persist_mode,
+        ..app.settings.effective_goal_persistence()
+    })
+}
+
+fn mode_row(ui: &mut Ui, p: &Palette, name: &str, hint: &str, value: &mut bool) {
+    let state = if *value { "On" } else { "Off" };
+    if widgets::menu_item_ex(ui, name, None, Some(state), *value, true, p)
+        .on_hover_text(hint).clicked() {
+        *value = !*value;
+    }
+}
+
+fn mode_label(lead: bool, goal: bool, persist: bool) -> &'static str {
+    match (lead, goal, persist) {
+        (false, false, _) => "Modes ▴",
+        (true, false, _) => "Lead ▴",
+        (false, true, false) => "Goal ▴",
+        (false, true, true) => "Persist ▴",
+        (true, true, false) => "Lead + Goal ▴",
+        (true, true, true) => "Lead + Persist ▴",
+    }
+}
+
+fn mode_picker(ui: &mut Ui, app: &mut RustChamber, p: &Palette, actions: &mut Vec<Action>, home: bool) {
+    let selected = mode_label(app.model.lead_mode, app.model.goal_mode, app.model.persist_mode);
+    let label = if app.model.swarm_approval.is_some() {
+        "Review plan"
+    } else if app.model.swarm_run.is_some() {
+        "Squad •"
+    } else if ui.available_width() < 330.0 && selected != "Modes ▴" {
+        "Modes ✓"
+    } else {
+        selected
+    };
+    let trigger = footer_chip(ui, p, label, None).on_hover_text("Lead, Goal and Persist · manage the active run");
+    let width = (ui.ctx().content_rect().width() - 40.0).clamp(180.0, 310.0);
+    let height = (ui.ctx().content_rect().height() - 100.0).clamp(110.0, 440.0);
+    egui::Popup::from_toggle_button_response(&trigger)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::TOP_START)
+        .layout(Layout::top_down(Align::Min))
+        .gap(POPUP_GAP)
+        .frame(popover_frame(p))
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                menu_section(ui, "Next message", p);
+                let preset = app.settings.effective_swarm_preset();
+                mode_row(ui, p, "Lead", &format!("Delegate to {}", preset.name), &mut app.model.lead_mode);
+                if app.model.lead_mode {
+                    ui.label(RichText::new(preset.name).small().color(p.fg_muted));
+                }
+                mode_row(ui, p, "Goal", "Track the objective and check progress using the chat model.", &mut app.model.goal_mode);
+                if app.model.goal_mode {
+                    mode_row(ui, p, "Persist", "Use an independent reviewer and allow bounded automatic recovery.", &mut app.model.persist_mode);
+                    if app.model.persist_mode {
+                        ui.collapsing("Reviewer settings", |ui| {
+                            let config = app.settings.goal_persistence.get_or_insert_with(Default::default);
+                            ui.label("Reviewer model");
+                            let mut changed = ui.add(TextEdit::singleline(&mut config.model).desired_width(ui.available_width())).changed();
+                            changed |= ui.add(TextEdit::singleline(&mut config.variant).hint_text("Effort (optional)").desired_width(ui.available_width())).changed();
+                            changed |= crate::settings::stepper(ui, "Recovery attempts", &mut config.attempts, 1..=5, p);
+                            changed |= crate::settings::stepper(ui, "Total recoveries", &mut config.lifetime, 1..=25, p);
+                            changed |= ui.checkbox(&mut config.verify, "Verify completion").changed();
+                            if changed { app.settings.save(); }
+                        });
+                    } else {
+                        ui.label(RichText::new("Standard goal · no automatic retries").small().color(p.fg_muted));
+                    }
+                } else {
+                    app.model.persist_mode = false;
+                }
+                if !home {
+                    if let Some(goal) = app
+                        .model
+                        .active
+                        .as_ref()
+                        .and_then(|chat| rchamber_app::swarm::parse_goal(&chat.session))
+                    {
+                        ui.separator();
+                        menu_section(ui, if goal.persistent { "Current goal · persistent" } else { "Current goal · standard" }, p);
+                        let goal_id = goal.id.clone();
+                        let goal_session = app.model.active_id().map(str::to_string).unwrap_or_default();
+                        let status_label = match goal.status {
+                            rchamber_app::swarm::GoalStatus::Active => "Goal: active",
+                            rchamber_app::swarm::GoalStatus::Paused => "Goal: paused",
+                            rchamber_app::swarm::GoalStatus::Blocked => "Goal: blocked",
+                            rchamber_app::swarm::GoalStatus::BudgetLimited => "Goal: budget limit",
+                            rchamber_app::swarm::GoalStatus::Complete => "Goal: complete",
+                        };
+                        ui.label(status_label);
+                        goal_actions(ui, p, actions, &goal, goal_id, goal_session);
+                    }
+                }
+                if let Some(run_id) = app.model.swarm_run.clone() {
+                    ui.separator();
+                    if footer_chip(ui, p, "Stop squad", None).clicked() {
+                        actions.push(Action::SwarmCancel { run_id });
+                    }
+                }
+                if let Some((run_id, plan)) = app.model.swarm_approval.clone() {
+                    menu_section(ui, "Plan awaiting approval", p);
+                    ui.label(plan);
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, approved) in [("Approve plan", true), ("Reject plan", false)] {
+                            if footer_chip(ui, p, label, None).clicked() {
+                                app.model.swarm_approval = None;
+                                actions.push(Action::SwarmApprove { run_id: run_id.clone(), approved });
+                            }
+                        }
+                    });
+                }
+            });
+        });
+}
+
+fn goal_actions(ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>, goal: &rchamber_app::swarm::GoalRecord, goal_id: String, goal_session: String) {
+    match goal.status {
+        rchamber_app::swarm::GoalStatus::Active => {
+            if footer_chip(ui, p, "Pause goal", None).clicked() {
+                actions.push(Action::GoalSetStatus {
+                    session_id: goal_session.clone(),
+                    goal_id: goal_id.clone(),
+                    status: Some(
+                        rchamber_app::swarm::GoalStatus::Paused,
+                    ),
+                });
+            }
+        }
+        rchamber_app::swarm::GoalStatus::Paused => {
+            if footer_chip(ui, p, "Resume goal", None).clicked() {
+                actions.push(Action::GoalSetStatus {
+                    session_id: goal_session.clone(),
+                    goal_id: goal_id.clone(),
+                    status: Some(
+                        rchamber_app::swarm::GoalStatus::Active,
+                    ),
+                });
+            }
+        }
+        _ => {}
+    }
+    if goal.persistent && footer_chip(ui, p, "Recover goal", None)
+        .on_hover_text(
+            "Review idle persistent goals across sessions. AGY may ask for permission.",
+        )
+        .clicked()
+    {
+        actions.push(Action::SwarmGoalRecover);
+    }
+    if footer_chip(ui, p, "Edit goal", None).clicked() {
+        let edit_id = Id::unique(("goal-edit-text", goal_session.as_str()));
+        ui.memory_mut(|memory| {
+            memory.data.insert_temp(edit_id, goal.objective.clone());
+            memory.data.insert_temp(
+                Id::unique(("goal-editing", goal_session.as_str())),
+                true,
+            );
+        });
+    }
+    if footer_chip(ui, p, "Clear goal", None).clicked() {
+        actions.push(Action::GoalSetStatus {
+            session_id: goal_session.clone(),
+            goal_id: goal_id.clone(),
+            status: None,
+        });
+    }
+    let editing_id = Id::unique(("goal-editing", goal_session.as_str()));
+    let is_editing = ui
+        .memory(|memory| memory.data.get_temp::<bool>(editing_id))
+        .unwrap_or(false);
+    if is_editing {
+        let text_id = Id::unique(("goal-edit-text", goal_session.as_str()));
+        let mut text: String = ui
+            .memory(|memory| memory.data.get_temp::<String>(text_id))
+            .unwrap_or_else(|| goal.objective.clone());
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("Goal objective")
+                .desired_width(ui.available_width()),
+        );
+        ui.memory_mut(|memory| memory.data.insert_temp(text_id, text.clone()));
+        if response.lost_focus()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            actions.push(Action::GoalSetObjective {
+                session_id: goal_session.clone(),
+                goal_id: goal_id.clone(),
+                objective: text.clone(),
+            });
+            ui.memory_mut(|memory| {
+                memory.data.insert_temp(editing_id, false)
+            });
+        }
+        if footer_chip(ui, p, "Save goal", None).clicked() {
+            actions.push(Action::GoalSetObjective {
+                session_id: goal_session.clone(),
+                goal_id: goal_id.clone(),
+                objective: text,
+            });
+            ui.memory_mut(|memory| {
+                memory.data.insert_temp(editing_id, false)
+            });
+        }
+    }
+}
+
 fn composer_footer(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -1743,9 +1993,10 @@ fn composer_footer(
             );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
-                let compact = ui.available_width() < 560.0;
+                let compact = ui.available_width() < 610.0;
                 composer_attachment_controls(ui, app, p, key);
-                if !compact {
+                mode_picker(ui, app, p, actions, home);
+                if ui.available_width() > 570.0 {
                     if footer_chip(ui, p, "@ Files", None).clicked() {
                         insert_text_at_caret(ui.ctx(), text_id, draft, "@");
                         ui.memory_mut(|memory| memory.request_focus(text_id));
@@ -2075,7 +2326,11 @@ fn permission_pill(
 }
 
 fn composer_attachment_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
-    let response = footer_chip(ui, p, "+ Attach", None);
+    let response = if ui.available_width() < 420.0 {
+        footer_chip(ui, p, "", Some(Icon::Paperclip)).on_hover_text("Attach files")
+    } else {
+        footer_chip(ui, p, "+ Attach", None)
+    };
     let id = Id::unique(("attach-menu", key.to_string()));
     let mut open = app.ui.attach_menu;
     let mut items: Vec<Response> = Vec::new();
@@ -3751,6 +4006,31 @@ fn char_to_byte(text: &str, index: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+
+/// Where a composer send goes: Lead mode routes the objective to the
+/// native squad orchestration (`Action::SwarmRun`, optionally arming a
+/// persistent Goal); otherwise it is a plain prompt (`Action::Send`).
+/// Extracted as a pure function so the routing can be unit-tested
+/// without driving egui.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitRoute {
+    Swarm { goal: bool },
+    /// Standalone Goal: arm the persistent Goal, then send normally.
+    /// Goal is independent of Lead (Custom parity).
+    GoalOnly,
+    Plain,
+}
+
+fn submit_route(lead_mode: bool, goal_mode: bool) -> SubmitRoute {
+    if lead_mode {
+        SubmitRoute::Swarm { goal: goal_mode }
+    } else if goal_mode {
+        SubmitRoute::GoalOnly
+    } else {
+        SubmitRoute::Plain
+    }
+}
+
 fn expand_extension_command(text: &str) -> (String, Option<rchamber_api::PromptFile>) {
     let trimmed = text.trim_start();
     let Some(rest) = trimmed.strip_prefix("/new-extension") else {
@@ -4425,6 +4705,35 @@ mod tests {
 
         assert!(!should_submit_enter(plain, true, false, false));
         assert!(should_submit_enter(ctrl, true, false, false));
+    }
+
+
+    #[test]
+    fn mode_summary_distinguishes_all_six_routes() {
+        for lead in [false, true] {
+            assert_eq!(mode_label(lead, false, true), mode_label(lead, false, false));
+            assert!(mode_label(lead, true, false).contains("Goal"));
+            assert!(mode_label(lead, true, true).contains("Persist"));
+            for (goal, persist) in [(false, false), (true, false), (true, true)] {
+                assert_eq!(mode_label(lead, goal, persist).contains("Lead"), lead);
+            }
+        }
+    }
+
+    #[test]
+    fn submit_route_sends_lead_mode_to_swarm() {
+        assert_eq!(
+            submit_route(true, false),
+            SubmitRoute::Swarm { goal: false }
+        );
+        assert_eq!(
+            submit_route(true, true),
+            SubmitRoute::Swarm { goal: true }
+        );
+        assert_eq!(submit_route(false, false), SubmitRoute::Plain);
+        // Goal is independent of Lead: it arms a standalone persistent
+        // Goal on a plain send, without forcing a squad run.
+        assert_eq!(submit_route(false, true), SubmitRoute::GoalOnly);
     }
 
     #[test]

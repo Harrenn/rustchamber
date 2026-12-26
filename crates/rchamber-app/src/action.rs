@@ -44,6 +44,8 @@ pub enum Action {
     SetViewerSelection(Option<Value>),
     SelectSession(String),
     CreateSession {
+        squad: Option<crate::swarm::Preset>,
+        goal: Option<crate::swarm::GoalPersistence>,
         directory: String,
         prompt: Option<String>,
         files: Vec<PromptFile>,
@@ -207,6 +209,49 @@ pub enum Action {
     },
     Reconnect,
     Shutdown,
+    /// Run the objective through the native Lead/Squad orchestration
+    /// (AGY Swarm preset) instead of a plain prompt to this session.
+    SwarmRun {
+        session_id: String,
+        directory: String,
+        text: String,
+        /// Also arm a persistent Goal (independent Neon XHigh audit).
+        goal: bool,
+        /// User-customized squad preset (Settings > Squad & Goal).
+        preset: crate::swarm::Preset,
+        goal_persistence: crate::swarm::GoalPersistence,
+    },
+    /// Arm a persistent Goal on a session without any squad run
+    /// (standalone Goal, independent of Lead).
+    GoalArm {
+        session_id: String,
+        objective: String,
+        persistence: crate::swarm::GoalPersistence,
+    },
+    SwarmApprove {
+        run_id: String,
+        approved: bool,
+    },
+    /// Re-scan the backend for active persistent Goals and audit idle ones.
+    SwarmGoalRecover,
+    SwarmCancel {
+        run_id: String,
+    },
+    /// Internal: a goal audit task finished; clear its in-flight guard.
+    SwarmGoalAudited {
+        session_id: String,
+    },
+    GoalSetStatus {
+        session_id: String,
+        goal_id: String,
+        /// None clears the goal entirely.
+        status: Option<crate::swarm::GoalStatus>,
+    },
+    GoalSetObjective {
+        session_id: String,
+        goal_id: String,
+        objective: String,
+    },
     GitRefresh {
         workspace: String,
         request_id: u64,
@@ -429,6 +474,17 @@ pub enum BackendEvent {
         request_id: u64,
         spec: String,
         result: Result<Vec<u8>, String>,
+    },
+    SwarmStatus(String),
+    SwarmApprovalRequested {
+        run_id: String,
+        plan: String,
+    },
+    SwarmStarted {
+        run_id: String,
+    },
+    SwarmFinished {
+        run_id: String,
     },
 }
 

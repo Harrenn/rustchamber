@@ -468,6 +468,15 @@ pub struct AppModel {
     pub pending_extension_approval: Option<String>,
     /// Queued per-project capability prompts awaiting a user decision.
     pub capability_prompts: Vec<CapabilityPrompt>,
+    /// Lead mode: next send runs the native Squad orchestration.
+    pub lead_mode: bool,
+    /// Arm a persistent Goal with the next Lead run.
+    pub goal_mode: bool,
+    pub persist_mode: bool,
+    /// Pending squad plan approval: (run_id, plan summary).
+    pub swarm_approval: Option<(String, String)>,
+    pub swarm_run: Option<String>,
+    pub swarm_status: Option<String>,
 }
 
 impl Default for AppModel {
@@ -516,6 +525,12 @@ impl Default for AppModel {
             pending_extension_panel: None,
             pending_extension_approval: None,
             capability_prompts: Vec::new(),
+            lead_mode: false,
+            goal_mode: false,
+            persist_mode: false,
+            swarm_approval: None,
+            swarm_run: None,
+            swarm_status: None,
         }
     }
 }
@@ -918,6 +933,24 @@ impl AppModel {
                     self.extensions.store.busy.insert(id);
                 } else {
                     self.extensions.store.busy.remove(&id);
+                }
+            }
+            BackendEvent::SwarmStatus(message) => {
+                self.swarm_status = Some(message.clone());
+                self.toast(ToastKind::Info, message);
+            }
+            BackendEvent::SwarmApprovalRequested { run_id, plan } => {
+                self.swarm_approval = Some((run_id, plan));
+            }
+            BackendEvent::SwarmStarted { run_id } => {
+                self.swarm_run = Some(run_id);
+            }
+            BackendEvent::SwarmFinished { run_id } => {
+                if self.swarm_run.as_deref() == Some(run_id.as_str()) {
+                    self.swarm_run = None;
+                }
+                if matches!(&self.swarm_approval, Some((id, _)) if *id == run_id) {
+                    self.swarm_approval = None;
                 }
             }
             BackendEvent::CapabilityRequest {

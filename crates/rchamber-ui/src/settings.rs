@@ -98,6 +98,7 @@ enum Section {
     Desktop,
     Transfer,
     Editor,
+    Squad,
 }
 
 impl Section {
@@ -119,6 +120,7 @@ impl Section {
             Section::Desktop => Icon::MessageSquare,
             Section::Transfer => Icon::FolderInput,
             Section::Editor => Icon::Pencil,
+            Section::Squad => Icon::Bot,
         }
     }
 }
@@ -128,6 +130,7 @@ fn nav_title(section: Section) -> &'static str {
         Section::General => "General & OpenCode Server",
         Section::Appearance => "Appearance & Theme Engine",
         Section::Compute => "Compute & Quotas",
+        Section::Squad => "Squad & Goal",
         Section::Shortcuts => "Shortcuts & Keymap",
         Section::Extensions => "Extensions (Lua 5.4)",
         Section::About => "Privacy & Audit Log",
@@ -167,7 +170,7 @@ pub struct Page {
     keywords: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 16] = [
+pub static PAGES: [Page; 17] = [
     Page {
         section: Section::General,
         label: "General",
@@ -416,6 +419,23 @@ pub static PAGES: [Page; 16] = [
             "prettier",
         ],
     },
+    Page {
+        section: Section::Squad,
+        label: "Squad & Goal",
+        description: "Lead squad preset, worker models, and independent Goal review.",
+        group: Group::General,
+        keywords: &[
+            "squad",
+            "lead",
+            "goal",
+            "preset",
+            "agy",
+            "reviewer",
+            "persistent",
+            "agents",
+            "parallel",
+        ],
+    },
 ];
 
 pub fn open_page(ctx: &egui::Context, index: usize) {
@@ -459,6 +479,7 @@ fn nav_rank(section: Section) -> u8 {
         Section::Desktop => 13,
         Section::Transfer => 5,
         Section::Editor => 7,
+        Section::Squad => 16,
     }
 }
 
@@ -831,6 +852,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Desktop => crate::settings_desktop::show(ui, app, &p),
                         Section::Transfer => crate::settings_transfer::show(ui, app, &p),
                         Section::Editor => crate::settings_editor::show(ui, app, &p),
+                        Section::Squad => squad_goal(ui, app, &p),
                     });
                 });
 
@@ -3144,6 +3166,421 @@ fn quota_meter(ui: &mut Ui, p: &Palette, fraction: f32) {
         });
 }
 
+
+fn cycle_button(ui: &mut Ui, label: &str, current: &str, p: &Palette) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+        widgets::ghost_button(ui, current, None, p).clicked()
+    })
+    .inner
+}
+
+pub(crate) fn stepper(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    p: &Palette,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+        if widgets::ghost_button(ui, "-", None, p).clicked()
+            && *value > *range.start()
+        {
+            *value -= 1;
+            changed = true;
+        }
+        ui.label(
+            RichText::new(value.to_string())
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg),
+        );
+        if widgets::ghost_button(ui, "+", None, p).clicked()
+            && *value < *range.end()
+        {
+            *value += 1;
+            changed = true;
+        }
+    });
+    changed
+}
+
+
+fn swarm_presets_path() -> Option<std::path::PathBuf> {
+    crate::persist::path().map(|p| {
+        p.parent()
+            .map(|d| d.join("swarm-presets.json"))
+            .unwrap_or_else(|| p.clone())
+    })
+}
+
+fn export_swarm_presets(app: &RustChamber) -> Result<std::path::PathBuf, String> {
+    let path = swarm_presets_path().ok_or("settings path unavailable")?;
+    let text = serde_json::to_string_pretty(&app.settings.all_swarm_presets())
+        .map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn import_swarm_presets(app: &mut RustChamber) -> Result<usize, String> {
+    let path = swarm_presets_path().ok_or("settings path unavailable")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let presets: Vec<rchamber_app::swarm::Preset> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if presets.is_empty() {
+        return Err("no presets in file".into());
+    }
+    for preset in &presets {
+        preset.validate()?;
+    }
+    let count = presets.len();
+    app.settings.swarm_presets = presets;
+    app.settings.save();
+    Ok(count)
+}
+
+fn squad_goal(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
+    use rchamber_app::swarm::{
+        agy_swarm_preset, GoalPersistence, PlanningMode, Preset, ReviewMode, Strategy,
+    };
+    page_header(
+        ui,
+        p,
+        "Squad & Goal",
+        "Lead preset, worker models/effort and concurrency, adaptive planning and review; independent persistent Goal review. Saved to settings.json.",
+    );
+    let mut changed = false;
+    if app.settings.swarm_presets.is_empty() {
+        app.settings.swarm_presets = app.settings.all_swarm_presets();
+    }
+    let idx_id = Id::unique("settings.squad.preset_idx");
+    let mut preset_idx: usize = get::<usize>(ui.ctx(), idx_id);
+    if preset_idx >= app.settings.swarm_presets.len() {
+        preset_idx = app.settings.swarm_presets.len().saturating_sub(1);
+    }
+    // Preset management: cycle / new / delete / default / import / export.
+    ui.horizontal(|ui| {
+        let current = app.settings.swarm_presets[preset_idx].name.clone();
+        if widgets::ghost_button(ui, &format!("Preset: {current}"), None, p).clicked() {
+            preset_idx = (preset_idx + 1) % app.settings.swarm_presets.len();
+            set(ui.ctx(), idx_id, preset_idx);
+            changed = true;
+        }
+        let is_default = app
+            .settings
+            .swarm_preset_default
+            .as_deref()
+            .is_some_and(|d| d == current);
+        if widgets::ghost_button(ui, if is_default { "Default \u{2713}" } else { "Set default" }, None, p).clicked() {
+            app.settings.swarm_preset_default = Some(current.clone());
+            changed = true;
+        }
+        if widgets::ghost_button(ui, "New from current", None, p).clicked() {
+            let mut copy = app.settings.swarm_presets[preset_idx].clone();
+            copy.name = format!("{} copy", copy.name);
+            copy.id = format!("{}-{}", copy.id, app.settings.swarm_presets.len());
+            app.settings.swarm_presets.push(copy);
+            preset_idx = app.settings.swarm_presets.len() - 1;
+            set(ui.ctx(), idx_id, preset_idx);
+            changed = true;
+        }
+        if app.settings.swarm_presets.len() > 1
+            && widgets::ghost_button(ui, "Delete preset", None, p).clicked()
+        {
+            app.settings.swarm_presets.remove(preset_idx);
+            preset_idx = preset_idx.min(app.settings.swarm_presets.len() - 1);
+            set(ui.ctx(), idx_id, preset_idx);
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        if widgets::ghost_button(ui, "Export presets", None, p).clicked() {
+            match export_swarm_presets(app) {
+                Ok(path) => app.model.toast(
+                    rchamber_app::ToastKind::Success,
+                    format!("Presets exported to {}", path.display()),
+                ),
+                Err(e) => app.model.toast(
+                    rchamber_app::ToastKind::Error,
+                    format!("Preset export failed: {e}"),
+                ),
+            }
+        }
+        if widgets::ghost_button(ui, "Import presets", None, p).clicked() {
+            match import_swarm_presets(app) {
+                Ok(count) => app.model.toast(
+                    rchamber_app::ToastKind::Success,
+                    format!("Imported {count} preset(s)."),
+                ),
+                Err(e) => app.model.toast(
+                    rchamber_app::ToastKind::Error,
+                    format!("Preset import failed: {e}"),
+                ),
+            }
+            changed = true;
+        }
+    });
+    let preset: &mut Preset = &mut app.settings.swarm_presets[preset_idx];
+    let goal: &mut GoalPersistence = app
+        .settings
+        .goal_persistence
+        .get_or_insert_with(GoalPersistence::default);
+
+    {
+        let mut limit_u32 = preset.limit as u32;
+        changed |= stepper(ui, "Team concurrency (max parallel workers)", &mut limit_u32, 1..=8, p);
+        preset.limit = limit_u32 as usize;
+    }
+    let mut retries = preset.retries as i64;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Reviewer rework rounds (max 2)")
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+        if widgets::ghost_button(ui, "-", None, p).clicked() && retries > 0 {
+            retries -= 1;
+            changed = true;
+        }
+        ui.label(
+            RichText::new(retries.to_string())
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg),
+        );
+        if widgets::ghost_button(ui, "+", None, p).clicked() && retries < 2 {
+            retries += 1;
+            changed = true;
+        }
+    });
+    preset.retries = retries as usize;
+
+    if cycle_button(ui, "Strategy", match preset.strategy {
+        Strategy::Adaptive => "Adaptive",
+        Strategy::Conservative => "Conservative",
+        Strategy::Aggressive => "Aggressive",
+    }, p) {
+        preset.strategy = match preset.strategy {
+            Strategy::Adaptive => Strategy::Conservative,
+            Strategy::Conservative => Strategy::Aggressive,
+            Strategy::Aggressive => Strategy::Adaptive,
+        };
+        changed = true;
+    }
+    if cycle_button(ui, "Planning", match preset.planning {
+        PlanningMode::Needed => "When needed",
+        PlanningMode::Always => "Always",
+        PlanningMode::Approval => "Approval first",
+        PlanningMode::Off => "Off",
+    }, p) {
+        preset.planning = match preset.planning {
+            PlanningMode::Needed => PlanningMode::Always,
+            PlanningMode::Always => PlanningMode::Approval,
+            PlanningMode::Approval => PlanningMode::Off,
+            PlanningMode::Off => PlanningMode::Needed,
+        };
+        changed = true;
+    }
+    if cycle_button(ui, "Review", match preset.review {
+        ReviewMode::Needed => "When needed",
+        ReviewMode::Changes => "On changes",
+        ReviewMode::Always => "Always",
+        ReviewMode::Off => "Off",
+    }, p) {
+        preset.review = match preset.review {
+            ReviewMode::Needed => ReviewMode::Changes,
+            ReviewMode::Changes => ReviewMode::Always,
+            ReviewMode::Always => ReviewMode::Off,
+            ReviewMode::Off => ReviewMode::Needed,
+        };
+        changed = true;
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Worker roles: model (provider/model or agy/…), effort variant, concurrency limit (blank/0 = team), enabled")
+            .font(theme::font(theme::TEXT_META))
+            .color(p.fg_faint),
+    );
+    for role in preset.roles.iter_mut() {
+        ui.horizontal(|ui| {
+            let mut enabled = role.enabled;
+            if widgets::checkbox(ui, &mut enabled, p).clicked() {
+                role.enabled = enabled;
+                changed = true;
+            }
+            ui.label(
+                RichText::new(&role.name)
+                    .font(theme::font(theme::TEXT_UI_LABEL))
+                    .color(p.fg),
+            );
+            let mut model = role.model.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut model)
+                        .hint_text("model")
+                        .desired_width(220.0),
+                )
+                .changed()
+            {
+                role.model = model;
+                changed = true;
+            }
+            let mut variant = role.variant.clone().unwrap_or_default();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut variant)
+                        .hint_text("effort")
+                        .desired_width(90.0),
+                )
+                .changed()
+            {
+                role.variant = if variant.trim().is_empty() {
+                    None
+                } else {
+                    Some(variant)
+                };
+                changed = true;
+            }
+            let mut limit = role.limit.unwrap_or(0) as i64;
+            if widgets::ghost_button(ui, "-", None, p).clicked() && limit > 0 {
+                limit -= 1;
+                changed = true;
+            }
+            ui.label(
+                RichText::new(if limit == 0 {
+                    "team".to_string()
+                } else {
+                    limit.to_string()
+                })
+                .font(theme::font(theme::TEXT_META))
+                .color(p.fg_muted),
+            );
+            if widgets::ghost_button(ui, "+", None, p).clicked() && limit < 8 {
+                limit += 1;
+                changed = true;
+            }
+            role.limit = if limit == 0 { None } else { Some(limit as usize) };
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("instructions")
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.fg_faint),
+            );
+            let mut instructions = role.instructions.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut instructions)
+                        .hint_text("Role instructions")
+                        .desired_width(420.0),
+                )
+                .changed()
+            {
+                role.instructions = instructions;
+                changed = true;
+            }
+        });
+    }
+
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new("Persist defaults · enable under Modes → Goal → Persist")
+            .font(theme::font(theme::TEXT_UI_LABEL))
+            .color(p.fg),
+    );
+    let mut reviewer = goal.model.clone();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Reviewer model")
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut reviewer)
+                    .hint_text("agy/gemini-4-neon-xhigh")
+                    .desired_width(260.0),
+            )
+            .changed()
+        {
+            goal.model = reviewer.clone();
+            changed = true;
+        }
+    });
+    let mut goal_variant = goal.variant.clone();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Reviewer effort")
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut goal_variant)
+                    .hint_text("optional")
+                    .desired_width(160.0),
+            )
+            .changed()
+        {
+            goal.variant = goal_variant.clone();
+            changed = true;
+        }
+    });
+    changed |= stepper(ui, "Recovery attempts (1-5)", &mut goal.attempts, 1..=5, p);
+    changed |= stepper(ui, "Recovery lifetime (max continuations)", &mut goal.lifetime, 1..=25, p);
+    let mut verify = goal.verify;
+    ui.horizontal(|ui| {
+        if widgets::checkbox(ui, &mut verify, p).clicked() {
+            goal.verify = verify;
+            changed = true;
+        }
+        ui.label(
+            RichText::new("Verify claimed completions with the independent reviewer before accepting")
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+    });
+
+    if let Err(e) = preset.validate() {
+        ui.label(
+            RichText::new(format!("Preset problem: {e}"))
+                .font(theme::font(theme::TEXT_META))
+                .color(p.error_text),
+        );
+    }
+    let mut reset_defaults = false;
+    ui.horizontal(|ui| {
+        if widgets::ghost_button(ui, "Reset AGY Swarm defaults", Some(Icon::Refresh), p).clicked() {
+            reset_defaults = true;
+        }
+    });
+    if changed {
+        *goal = goal.clone().clamped();
+        app.settings.save();
+    }
+    if reset_defaults {
+        app.settings.swarm_preset = None;
+        app.settings.swarm_presets = vec![agy_swarm_preset()];
+        app.settings.swarm_preset_default = None;
+        app.settings.swarm_preset_last = None;
+        app.settings.goal_persistence = Some(GoalPersistence::default());
+        set(ui.ctx(), Id::unique("settings.squad.preset_idx"), 0usize);
+        app.settings.save();
+    }
+}
+
 fn compute(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     page_header(
         ui,
@@ -4967,7 +5404,8 @@ mod tests {
 
     #[test]
     fn compute_lands_after_appearance_without_shifting_extensions() {
-        assert_eq!(PAGES.len(), 16);
+        assert_eq!(PAGES.len(), 17);
+        assert!(PAGES.iter().any(|page| page.section == Section::Squad));
         assert_eq!(PAGES[5].section, Section::Extensions);
         assert!(PAGES.iter().any(|page| page.section == Section::Compute));
         let order: Vec<Section> = nav_pages(Group::General)

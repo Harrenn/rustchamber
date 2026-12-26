@@ -116,6 +116,7 @@ impl Backend {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let config_clone = config.clone();
+        let loopback_tx = action_tx.clone();
         std::thread::Builder::new()
             .name("rchamber-backend".into())
             .spawn(move || {
@@ -125,7 +126,7 @@ impl Backend {
                     .build();
                 match runtime {
                     Ok(runtime) => runtime.block_on(async move {
-                        let mut inner = Inner::new(config_clone, event_tx, wake);
+                        let mut inner = Inner::new(config_clone, event_tx, loopback_tx, wake);
                         inner.run(action_rx).await;
                     }),
                     Err(err) => {
@@ -153,6 +154,7 @@ impl Backend {
 
 struct Inner {
     tx: UnboundedSender<BackendEvent>,
+    actions: UnboundedSender<Action>,
     wake: Wake,
     config: LaunchConfig,
     client: Option<Client>,
@@ -191,6 +193,15 @@ struct Inner {
     audit_enabled: bool,
     next_capability_request: u64,
     pending_capability: HashMap<(String, String, String), u64>,
+    swarm_approvals: HashMap<String, tokio::sync::oneshot::Sender<bool>>,
+    swarm_cancels: HashMap<String, crate::swarm::CancelToken>,
+    /// Sessions with an active persistent Goal seen this process:
+    /// turn-finish events for these trigger the completion audit.
+    goal_sessions: HashSet<String>,
+    goal_auditing: HashSet<String>,
+    /// Per-session audit cancellation tokens ("" = manual recovery scan).
+    /// Goal pause/edit/clear cancels the in-flight audit for that session.
+    goal_audit_cancels: HashMap<String, crate::swarm::CancelToken>,
 }
 
 enum Control {
@@ -200,7 +211,12 @@ enum Control {
 }
 
 impl Inner {
-    fn new(config: LaunchConfig, tx: UnboundedSender<BackendEvent>, wake: Wake) -> Self {
+    fn new(
+        config: LaunchConfig,
+        tx: UnboundedSender<BackendEvent>,
+        actions: UnboundedSender<Action>,
+        wake: Wake,
+    ) -> Self {
         let ssh_directory = config.ssh_directory.clone();
         let mut connections = ConnectionsStore::load();
         let mut connection_secrets = ConnectionSecrets::load();
@@ -225,6 +241,7 @@ impl Inner {
         let secret_problem = connection_secrets.load_problem.clone().or(pending_problem);
         let mut inner = Self {
             tx,
+            actions,
             wake,
             config,
             client: None,
@@ -263,6 +280,11 @@ impl Inner {
             store: None,
             store_busy: HashSet::new(),
             next_extension_watch: None,
+            swarm_approvals: HashMap::new(),
+            swarm_cancels: HashMap::new(),
+            goal_sessions: HashSet::new(),
+            goal_auditing: HashSet::new(),
+            goal_audit_cancels: HashMap::new(),
             active_project,
             active_project_path,
             viewer_selection: ViewerSnapshot::default(),
@@ -420,6 +442,20 @@ impl Inner {
                     self.subscription = Some(client.subscribe(None));
                 }
                 self.bootstrap().await;
+                if let Some(client) = self.client.clone() {
+                    // Prime only: no launch-time AGY dispatch, so no
+                    // unsolicited consent dialogs. Audits run on the
+                    // next turn end in each armed session, or manually
+                    // via the composer's Recover goal chip.
+                    let before = self.goal_sessions.len();
+                    self.prime_goal_sessions(&client).await;
+                    let armed = self.goal_sessions.len().saturating_sub(before);
+                    if armed > 0 {
+                        self.emit(BackendEvent::SwarmStatus(format!(
+                            "{armed} active Goal(s) armed; audited on their next turn."
+                        )));
+                    }
+                }
             }
             Err(err) => {
                 self.client = None;
@@ -796,6 +832,8 @@ impl Inner {
                 self.activate(client, id).await;
             }
             Action::CreateSession {
+                squad,
+                goal,
                 directory,
                 prompt,
                 files,
@@ -830,6 +868,17 @@ impl Inner {
                         self.emit(BackendEvent::SessionUpsert(Box::new(session)));
                         self.activate(client.clone(), id.clone()).await;
                         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
+                            if let Some(preset) = squad {
+                                self.start_swarm_run(&client, id, directory, prompt, goal.is_some(), preset, goal.unwrap_or_default()).await;
+                                return Control::Continue;
+                            }
+                            if let Some(config) = goal {
+                                if let Err(e) = crate::swarm::arm_goal(&client, &id, prompt.clone(), None, &config).await {
+                                    self.emit(BackendEvent::Toast { kind: ToastKind::Error, message: format!("Could not arm goal: {e}") });
+                                    return Control::Continue;
+                                }
+                                self.goal_sessions.insert(id.clone());
+                            }
                             self.send_prompt(&client, &id, &prompt, &files, "steer")
                                 .await;
                         }
@@ -850,6 +899,152 @@ impl Inner {
                 }
                 self.send_prompt(&client, &session_id, &text, &files, &delivery)
                     .await;
+            }
+            Action::SwarmRun {
+                session_id,
+                directory,
+                text,
+                goal,
+                preset,
+                goal_persistence,
+            } => {
+                self.start_swarm_run(
+                    &client,
+                    session_id,
+                    directory,
+                    text,
+                    goal,
+                    preset,
+                    goal_persistence,
+                )
+                .await;
+            }
+            Action::GoalArm {
+                session_id,
+                objective,
+                persistence,
+            } => {
+                match crate::swarm::arm_goal(
+                    &client,
+                    &session_id,
+                    objective,
+                    None,
+                    &persistence,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        self.goal_sessions.insert(session_id.clone());
+                        self.emit(BackendEvent::SwarmStatus(
+                            if persistence.enabled { "Persistent goal armed." } else { "Standard goal armed." }.into(),
+                        ));
+                    }
+                    Err(e) => self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Could not arm persistent Goal: {e}"),
+                    }),
+                }
+            }
+            Action::SwarmApprove { run_id, approved } => {
+                if let Some(sender) = self.swarm_approvals.remove(&run_id) {
+                    let _ = sender.send(approved);
+                }
+            }
+            Action::SwarmGoalRecover => {
+                // User-initiated only (composer chip): AGY consent may
+                // prompt because the user explicitly asked for recovery.
+                let token = self
+                    .goal_audit_cancels
+                    .entry(String::new())
+                    .or_insert_with(crate::swarm::CancelToken::new)
+                    .clone();
+                self.spawn_goal_recovery(client.clone(), token);
+            }
+            Action::SwarmCancel { run_id } => {
+                if let Some(token) = self.swarm_cancels.get(&run_id) {
+                    token.cancel();
+                }
+                if let Some(sender) = self.swarm_approvals.remove(&run_id) {
+                    let _ = sender.send(false);
+                }
+                self.emit(BackendEvent::SwarmStatus(
+                    "Lead: squad cancellation requested.".into(),
+                ));
+            }
+            Action::SwarmGoalAudited { session_id } => {
+                self.goal_auditing.remove(&session_id);
+                self.goal_audit_cancels.remove(&session_id);
+            }
+            Action::GoalSetStatus {
+                session_id,
+                goal_id,
+                status,
+            } => {
+                let clearing = status.is_none();
+                self.cancel_goal_audit(&session_id);
+                match crate::swarm::set_goal_status(&client, &session_id, &goal_id, status, None)
+                    .await
+                {
+                    Ok(Some(record)) => {
+                        if record.status == crate::swarm::GoalStatus::Active {
+                            self.goal_sessions.insert(session_id.clone());
+                        } else {
+                            self.goal_sessions.remove(&session_id);
+                        }
+                        self.emit(BackendEvent::SwarmStatus(format!(
+                            "Goal {}: {:?}.",
+                            session_id,
+                            record.status
+                        )));
+                    }
+                    Ok(None) if clearing => {
+                        self.goal_sessions.remove(&session_id);
+                        self.emit(BackendEvent::SwarmStatus("Goal cleared.".into()));
+                    }
+                    Ok(None) => {
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Warning,
+                            message: "Goal changed elsewhere; your change was dropped.".into(),
+                        });
+                    }
+                    Err(e) => self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Goal update failed: {e}"),
+                    }),
+                }
+            }
+            Action::GoalSetObjective {
+                session_id,
+                goal_id,
+                objective,
+            } => {
+                self.cancel_goal_audit(&session_id);
+                match crate::swarm::set_goal_status(
+                    &client,
+                    &session_id,
+                    &goal_id,
+                    Some(crate::swarm::GoalStatus::Active),
+                    Some(objective),
+                )
+                .await
+                {
+                    Ok(Some(_)) => {
+                        self.goal_sessions.insert(session_id.clone());
+                        self.emit(BackendEvent::SwarmStatus(
+                            "Goal objective updated.".into(),
+                        ));
+                    }
+                    Ok(None) => {
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Warning,
+                            message: "Goal changed elsewhere; objective edit was dropped.".into(),
+                        });
+                    }
+                    Err(e) => self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Goal objective update failed: {e}"),
+                    }),
+                }
             }
             Action::LoadInbox(session_id) => {
                 self.refresh_inbox(&client, &session_id).await;
@@ -2433,6 +2628,273 @@ impl Inner {
         Some(path)
     }
 
+    fn build_swarm_router(
+        &self,
+        client: &Client,
+        lead_model: Option<rchamber_api::models::ModelRef>,
+    ) -> crate::swarm::RouterWorker {
+        let agy = crate::swarm::AgyWorker::locate()
+            .ok()
+            .map(|w| std::sync::Arc::new(w));
+        crate::swarm::RouterWorker {
+            backend: std::sync::Arc::new(crate::swarm::BackendWorker::new(
+                client.clone(),
+                lead_model,
+            )),
+            agy,
+        }
+    }
+
+    fn cancel_goal_audit(&mut self, session_id: &str) {
+        if let Some(token) = self.goal_audit_cancels.get(session_id) {
+            token.cancel();
+        }
+        if let Some(token) = self.goal_audit_cancels.get("") {
+            token.cancel();
+        }
+        self.goal_auditing.remove(session_id);
+    }
+
+    /// On a real turn finish for a goal-armed session, run the
+    /// independent audit (Custom proposed-stop semantics): a succeeded
+    /// turn proposes completion, failed/interrupted proposes blocked.
+    /// Startup idle scans never do this (see recover_active_goals).
+    fn maybe_audit_goal_on_turn_end(&mut self, session_id: &str, state: ExecutionState) {
+        if !self.goal_sessions.contains(session_id) || self.goal_auditing.contains(session_id) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.goal_auditing.insert(session_id.to_string());
+        let token = self
+            .goal_audit_cancels
+            .entry(session_id.to_string())
+            .or_insert_with(crate::swarm::CancelToken::new)
+            .clone();
+        let router = self.build_swarm_router(&client, None);
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let actions = self.actions.clone();
+        let sid = session_id.to_string();
+        let verdict_complete = state == ExecutionState::Succeeded;
+        tokio::spawn(async move {
+            let result =
+                crate::swarm::audit_and_apply_goal(&client, &router, &sid, verdict_complete, &token)
+                    .await;
+            let message = match &result {
+                Ok(crate::swarm::GoalDecision::Confirm) => {
+                    format!("Goal audit for {sid}: independently confirmed complete.")
+                }
+                Ok(crate::swarm::GoalDecision::Recover { strategy, .. }) => {
+                    format!("Goal audit for {sid}: recovering via {strategy}.")
+                }
+                Ok(crate::swarm::GoalDecision::Stop) => {
+                    format!("Goal audit for {sid}: stopped (blocked).")
+                }
+                Err(e) => format!("Goal audit for {sid} failed: {e}"),
+            };
+            let _ = tx.send(BackendEvent::SwarmStatus(message));
+            let _ = actions.send(Action::SwarmGoalAudited {
+                session_id: sid,
+            });
+            wake();
+        });
+    }
+
+    /// prime_goal_sessions repopulates goal_sessions after connect so
+    /// turn-end audits work across restarts; SwarmGoalAudited clears
+    /// the in-flight guard so recovery continuations can re-audit.
+    async fn prime_goal_sessions(&mut self, client: &Client) {
+        if let Ok(sessions) = client.list_sessions(50).await {
+            for session in &sessions {
+                if crate::swarm::parse_goal(session)
+                    .is_some_and(|g| g.status == crate::swarm::GoalStatus::Active)
+                {
+                    self.goal_sessions.insert(session.id.clone());
+                }
+            }
+        }
+    }
+
+    fn spawn_goal_recovery(&self, client: Client, token: crate::swarm::CancelToken) {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        tokio::spawn(async move {
+            let router = crate::swarm::RouterWorker {
+                backend: std::sync::Arc::new(crate::swarm::BackendWorker::new(
+                    client.clone(),
+                    None,
+                )),
+                agy: crate::swarm::AgyWorker::locate()
+                    .ok()
+                    .map(|w| std::sync::Arc::new(w)),
+            };
+            match crate::swarm::recover_active_goals(&client, &router, &token).await {
+                Ok(found) if !found.is_empty() => {
+                    let _ = tx.send(BackendEvent::SwarmStatus(format!(
+                        "Goal recovery audited {} active goal(s).",
+                        found.len()
+                    )));
+                    wake();
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message: format!("Goal recovery failed: {e}"),
+                    });
+                    wake();
+                }
+            }
+        });
+    }
+
+    async fn start_swarm_run(
+        &mut self,
+        client: &Client,
+        session_id: String,
+        directory: String,
+        text: String,
+        goal: bool,
+        preset: crate::swarm::Preset,
+        goal_persistence: crate::swarm::GoalPersistence,
+    ) {
+        use crate::swarm::ApprovalGate;
+
+        if goal
+            && let Err(e) = crate::swarm::arm_goal(
+                client,
+                &session_id,
+                text.clone(),
+                None,
+                &goal_persistence,
+            )
+            .await
+        {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message: format!("Could not arm persistent Goal: {e}"),
+            });
+            return;
+        }
+
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let (approve_tx, approve_rx) = tokio::sync::oneshot::channel::<bool>();
+        self.swarm_approvals.insert(run_id.clone(), approve_tx);
+        let cancel_token = crate::swarm::CancelToken::new();
+        self.swarm_cancels
+            .insert(run_id.clone(), cancel_token.clone());
+        self.emit(BackendEvent::SwarmStarted {
+            run_id: run_id.clone(),
+        });
+
+        let lead_model = client
+            .get_session(&session_id)
+            .await
+            .ok()
+            .and_then(|s| s.model);
+        let router = self.build_swarm_router(client, lead_model);
+        if goal {
+            self.goal_sessions.insert(session_id.clone());
+        }
+
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let gate_tx = tx.clone();
+        let gate_wake = wake.clone();
+        struct UiGate {
+            tx: UnboundedSender<BackendEvent>,
+            wake: Wake,
+            run_id: String,
+            plan: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+            receiver: std::sync::Arc<
+                tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<bool>>>,
+            >,
+        }
+        impl ApprovalGate for UiGate {
+            fn approve<'a>(
+                &'a self,
+                plan_summary: String,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = bool> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    {
+                        let mut slot = self.plan.lock().await;
+                        *slot = Some(plan_summary.clone());
+                    }
+                    let _ = self.tx.send(BackendEvent::SwarmApprovalRequested {
+                        run_id: self.run_id.clone(),
+                        plan: plan_summary,
+                    });
+                    (self.wake)();
+                    let rx = {
+                        let mut guard = self.receiver.lock().await;
+                        guard.take()
+                    };
+                    match rx {
+                        Some(rx) => rx.await.unwrap_or(false),
+                        None => false,
+                    }
+                })
+            }
+        }
+        let gate = UiGate {
+            tx: gate_tx,
+            wake: gate_wake,
+            run_id: run_id.clone(),
+            plan: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            receiver: std::sync::Arc::new(tokio::sync::Mutex::new(Some(approve_rx))),
+        };
+
+        let status_tx = tx.clone();
+        let status_wake = wake.clone();
+        let status: crate::swarm::StatusSink = std::sync::Arc::new(move |message: String| {
+            let _ = status_tx.send(BackendEvent::SwarmStatus(message));
+            status_wake();
+        });
+        let client_run = client.clone();
+        let session_run = session_id.clone();
+        let text_run = text.clone();
+        let run_id_run = run_id.clone();
+        tokio::spawn(async move {
+            let outcome = crate::swarm::run_squad(
+                &router,
+                &preset,
+                &directory,
+                &text_run,
+                None,
+                &gate,
+                &status,
+                &cancel_token,
+            )
+            .await;
+            let prompt = match &outcome {
+                Ok(report) => format!(
+                    "Your squad finished. Verify the evidence below against the original request, then answer the user with what was done, the evidence, and anything remaining. Do not claim success beyond the evidence.\n\n{}",
+                    report.render()
+                ),
+                Err(e) => format!(
+                    "Your squad run failed and was stopped; no silent fallback or model substitution was applied. Explain this failure to the user and what is needed to proceed.\n\nError: {e}"
+                ),
+            };
+            let _ = client_run
+                .prompt_full(&session_run, &prompt, &[], Some("steer"))
+                .await;
+            // The normal turn-end hook checks the Lead's answer once it exists.
+            let _ = tx.send(BackendEvent::SwarmStatus(match &outcome {
+                Ok(_) => "Lead: squad run posted to the lead session.".into(),
+                Err(e) => format!("Lead: squad run failed: {e}"),
+            }));
+            let _ = tx.send(BackendEvent::SwarmFinished { run_id: run_id_run });
+            wake();
+        });
+        self.emit(BackendEvent::SwarmStatus(
+            "Lead: AGY Swarm run started. The planner will propose a plan for your approval.".into(),
+        ));
+    }
+
     async fn send_prompt(
         &mut self,
         client: &Client,
@@ -2782,6 +3244,7 @@ impl Inner {
                 state,
                 error,
             } if *state != ExecutionState::Started => {
+                self.maybe_audit_goal_on_turn_end(session_id, *state);
                 let outcome = match state {
                     ExecutionState::Succeeded => "completed",
                     ExecutionState::Failed => "failed",
@@ -4462,6 +4925,10 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::GitLoaded { .. } => "git-loaded",
         BackendEvent::GitApplied { .. } => "git-applied",
         BackendEvent::GitBlobLoaded { .. } => "git-blob-loaded",
+        BackendEvent::SwarmStatus(_) => "swarm-status",
+        BackendEvent::SwarmApprovalRequested { .. } => "swarm-approval-requested",
+        BackendEvent::SwarmStarted { .. } => "swarm-started",
+        BackendEvent::SwarmFinished { .. } => "swarm-finished",
     }
 }
 

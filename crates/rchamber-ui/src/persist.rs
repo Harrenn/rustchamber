@@ -60,6 +60,22 @@ pub struct Settings {
     pub vault_enabled: bool,
     #[serde(default = "default_true")]
     pub audit_enabled: bool,
+    /// Legacy single preset (migrated into swarm_presets on load).
+    #[serde(default)]
+    pub swarm_preset: Option<rchamber_app::swarm::Preset>,
+    /// Named user presets (Settings > Squad & Goal).
+    #[serde(default)]
+    pub swarm_presets: Vec<rchamber_app::swarm::Preset>,
+    /// Preset name used by default for new Lead runs.
+    #[serde(default)]
+    pub swarm_preset_default: Option<String>,
+    /// Last preset actually used for a Lead run (per-machine memory).
+    #[serde(default)]
+    pub swarm_preset_last: Option<String>,
+    /// Independent Goal review configuration. None means defaults
+    /// (Neon XHigh reviewer, verification on, attempts 3, lifetime 10).
+    #[serde(default)]
+    pub goal_persistence: Option<rchamber_app::swarm::GoalPersistence>,
     #[serde(skip)]
     pub theme_migrated: bool,
 }
@@ -117,6 +133,11 @@ impl Default for Settings {
             desktop_notifications: true,
             vault_enabled: false,
             audit_enabled: true,
+            swarm_preset: None,
+            swarm_presets: Vec::new(),
+            swarm_preset_default: None,
+            swarm_preset_last: None,
+            goal_persistence: None,
             theme_migrated: false,
         }
     }
@@ -182,6 +203,48 @@ impl Settings {
         if let Ok(text) = serde_json::to_string_pretty(self) {
             write_private(&path, &text);
         }
+    }
+}
+
+impl Settings {
+    /// All named presets, migrating the legacy single preset and
+    /// always including the built-in AGY Swarm defaults as fallback.
+    pub fn all_swarm_presets(&self) -> Vec<rchamber_app::swarm::Preset> {
+        let mut presets = self.swarm_presets.clone();
+        if presets.is_empty()
+            && let Some(legacy) = &self.swarm_preset
+        {
+            presets.push(legacy.clone());
+        }
+        if presets.is_empty() {
+            presets.push(rchamber_app::swarm::agy_swarm_preset());
+        }
+        presets
+    }
+
+    /// Effective preset for a Lead run: last used, else the configured
+    /// default, else the first preset.
+    pub fn effective_swarm_preset(&self) -> rchamber_app::swarm::Preset {
+        let presets = self.all_swarm_presets();
+        let by_name = |name: &Option<String>| {
+            name.as_ref().and_then(|n| {
+                presets
+                    .iter()
+                    .find(|p| &p.name == n || &p.id == n)
+                    .cloned()
+            })
+        };
+        by_name(&self.swarm_preset_last)
+            .or_else(|| by_name(&self.swarm_preset_default))
+            .or_else(|| presets.into_iter().next())
+            .unwrap_or_else(rchamber_app::swarm::agy_swarm_preset)
+    }
+
+    pub fn effective_goal_persistence(&self) -> rchamber_app::swarm::GoalPersistence {
+        self.goal_persistence
+            .clone()
+            .map(|p| p.clamped())
+            .unwrap_or_default()
     }
 }
 

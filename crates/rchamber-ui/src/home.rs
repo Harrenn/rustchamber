@@ -1124,6 +1124,8 @@ fn submit(ui: &Ui, app: &mut RustChamber, text: &str, skill: bool) {
         app.model.workspace_store.save();
     }
     app.backend.send(Action::CreateSession {
+        squad: app.model.lead_mode.then(|| app.settings.effective_swarm_preset()),
+        goal: composer::next_goal(app),
         directory,
         prompt: Some(prompt),
         files,

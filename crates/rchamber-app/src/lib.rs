@@ -8,6 +8,7 @@ pub mod live;
 pub mod snippets;
 pub mod state;
 pub mod vault;
+pub mod swarm;
 pub mod workspace;
 
 pub use action::{

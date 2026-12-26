@@ -4392,6 +4392,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "directories",
+ "futures-util",
  "rchamber-api",
  "rchamber-ext",
  "rchamber-git",
@@ -4405,6 +4406,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
  "zip 2.6.1",
 ]
 
