@@ -365,6 +365,14 @@ pub enum Action {
         op: FileTreeOp,
         request_id: u64,
     },
+    /// Read-only comparison of `HEAD` against a base branch (`base...HEAD`).
+    /// `base: None` auto-detects the upstream merge-base and lists local
+    /// branches so the UI can offer a picker when no upstream exists.
+    GitBranchDiff {
+        workspace: String,
+        request_id: u64,
+        base: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,6 +593,21 @@ pub enum BackendEvent {
         removed_prefix: Option<String>,
         renamed_from: Option<String>,
         refresh: Vec<String>,
+        error: Option<String>,
+    },
+    GitBranchLoaded {
+        workspace: String,
+        request_id: u64,
+        upstream: Option<String>,
+        merge_base: Option<String>,
+        branches: Vec<String>,
+        /// Base revision the diff was computed against (`None` when waiting
+        /// for the user to pick one).
+        base: Option<String>,
+        /// Human label for the base ("origin/main" or the picked branch).
+        label: Option<String>,
+        files: Vec<rchamber_git::NativeFileDiff>,
+        truncated: bool,
         error: Option<String>,
     },
 }

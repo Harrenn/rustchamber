@@ -1686,7 +1686,8 @@ impl Inner {
             | Action::GitApplyLines { .. }
             | Action::GitApplyPatch { .. }
             | Action::GitFileAction { .. }
-            | Action::GitBlob { .. } => {}
+            | Action::GitBlob { .. }
+            | Action::GitBranchDiff { .. } => {}
             Action::SearchMessages { .. }
             | Action::RefreshSearchStatus
             | Action::ReindexSearch
@@ -1877,6 +1878,36 @@ impl Inner {
                             request_id,
                             spec: fallback.1,
                             result: Err("The file could not be read.".into()),
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            Action::GitBranchDiff {
+                workspace,
+                request_id,
+                base,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let base = base.clone();
+                let fallback_workspace = workspace.clone();
+                self.spawn_git(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_branch_events(&workspace, request_id, base.as_deref())
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitBranchLoaded {
+                            workspace: fallback_workspace,
+                            request_id,
+                            upstream: None,
+                            merge_base: None,
+                            branches: Vec::new(),
+                            base: None,
+                            label: None,
+                            files: Vec::new(),
+                            truncated: false,
+                            error: Some("The branch comparison could not be loaded.".into()),
                         }]
                     })
                 });
@@ -4534,6 +4565,79 @@ fn git_file_events(
     )
 }
 
+fn git_branch_events(workspace: &str, request_id: u64, base: Option<&str>) -> Vec<BackendEvent> {
+    let Some(root) = rchamber_git::discover(Path::new(workspace)) else {
+        return vec![BackendEvent::GitBranchLoaded {
+            workspace: workspace.to_string(),
+            request_id,
+            upstream: None,
+            merge_base: None,
+            branches: Vec::new(),
+            base: None,
+            label: None,
+            files: Vec::new(),
+            truncated: false,
+            error: Some(
+                "Branch comparison is only available in local Git repositories on this machine."
+                    .into(),
+            ),
+        }];
+    };
+    let info = match rchamber_git::branch_base_info(&root) {
+        Ok(info) => info,
+        Err(error) => {
+            return vec![BackendEvent::GitBranchLoaded {
+                workspace: workspace.to_string(),
+                request_id,
+                upstream: None,
+                merge_base: None,
+                branches: Vec::new(),
+                base: None,
+                label: None,
+                files: Vec::new(),
+                truncated: false,
+                error: Some(error.to_string()),
+            }];
+        }
+    };
+    let requested = base.map(str::trim).filter(|value| !value.is_empty());
+    let (effective, label) = match requested {
+        Some(picked) => (Some(picked.to_string()), Some(picked.to_string())),
+        None => match (&info.merge_base, &info.upstream) {
+            (Some(merge_base), upstream) => (
+                Some(merge_base.clone()),
+                Some(upstream.clone().unwrap_or_else(|| merge_base.clone())),
+            ),
+            (None, Some(upstream)) => (Some(upstream.clone()), Some(upstream.clone())),
+            (None, None) => (None, None),
+        },
+    };
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut error = None;
+    if let Some(effective) = effective.as_deref() {
+        match rchamber_git::branch_diff(&root, effective) {
+            Ok(diff) => {
+                files = diff.files;
+                truncated = diff.truncated;
+            }
+            Err(failure) => error = Some(failure.to_string()),
+        }
+    }
+    vec![BackendEvent::GitBranchLoaded {
+        workspace: workspace.to_string(),
+        request_id,
+        upstream: info.upstream,
+        merge_base: info.merge_base,
+        branches: info.branches,
+        base: effective,
+        label,
+        files,
+        truncated,
+        error,
+    }]
+}
+
 fn git_blob_events(workspace: &str, request_id: u64, spec: &str) -> Vec<BackendEvent> {
     let result = match rchamber_git::discover(Path::new(workspace)) {
         Some(root) => rchamber_git::blob(&root, spec).map_err(|error| error.to_string()),
@@ -5614,6 +5718,7 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::SearchStatus(_) => "search-status",
         BackendEvent::FileContentSearch { .. } => "file-content-search",
         BackendEvent::FileTreeApplied { .. } => "file-tree-applied",
+        BackendEvent::GitBranchLoaded { .. } => "git-branch-loaded",
     }
 }
 
@@ -5694,6 +5799,88 @@ mod tests {
                 assert!(snapshot.staged.files.is_empty());
             }
             _ => panic!("expected an empty GitLoaded event"),
+        }
+    }
+
+    #[test]
+    fn git_branch_events_detect_bases_and_explain_unavailable_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_cmd(root, &["init", "-q"]);
+        git_cmd(root, &["config", "user.email", "test@example.com"]);
+        git_cmd(root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git_cmd(root, &["add", "-A"]);
+        git_cmd(root, &["commit", "-qm", "init"]);
+        let main_branch = git_cmd(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        git_cmd(root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        git_cmd(root, &["add", "-A"]);
+        git_cmd(root, &["commit", "-qm", "feature"]);
+        let workspace = root.to_string_lossy().to_string();
+
+        // Without an upstream the backend returns the local branch list and no
+        // base so the UI can offer the base picker.
+        let events = git_branch_events(&workspace, 7, None);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            BackendEvent::GitBranchLoaded {
+                request_id,
+                upstream,
+                base,
+                label,
+                branches,
+                files,
+                error,
+                ..
+            } => {
+                assert_eq!(*request_id, 7);
+                assert!(upstream.is_none());
+                assert!(base.is_none());
+                assert!(label.is_none());
+                assert!(error.is_none());
+                assert!(branches.contains(&main_branch));
+                assert!(branches.contains(&"feature".to_string()));
+                assert!(files.is_empty());
+            }
+            _ => panic!("expected GitBranchLoaded"),
+        }
+
+        // Picking a local branch loads the three-dot diff against it.
+        let events = git_branch_events(&workspace, 8, Some(&main_branch));
+        match &events[0] {
+            BackendEvent::GitBranchLoaded {
+                request_id,
+                base,
+                label,
+                files,
+                error,
+                ..
+            } => {
+                assert_eq!(*request_id, 8);
+                assert_eq!(base.as_deref(), Some(main_branch.as_str()));
+                assert_eq!(label.as_deref(), Some(main_branch.as_str()));
+                assert!(error.is_none());
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].file, "b.txt");
+                assert_eq!(files[0].additions, 1);
+            }
+            _ => panic!("expected GitBranchLoaded"),
+        }
+
+        // A non-repository workspace gets an honest, actionable message.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_path = outside.path().to_string_lossy().to_string();
+        let events = git_branch_events(&outside_path, 9, None);
+        match &events[0] {
+            BackendEvent::GitBranchLoaded { error, files, .. } => {
+                let message = error.as_deref().expect("honest error");
+                assert!(message.contains("local Git repositories"), "{message}");
+                assert!(files.is_empty());
+            }
+            _ => panic!("expected GitBranchLoaded"),
         }
     }
 

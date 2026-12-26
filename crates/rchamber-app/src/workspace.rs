@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 pub const WORKSPACE_VERSION: u32 = 4;
 
+/// Shared key format for reviewed files: one set per workspace root and scope
+/// fingerprint, so switching scope or workspace starts from an empty set and
+/// the same key can be reused by future walkthrough progress.
+pub fn reviewed_key(workspace: &str, scope_fingerprint: &str) -> String {
+    format!("v1:{}:{workspace}:{scope_fingerprint}", workspace.len())
+}
+
 fn default_version() -> u32 {
     WORKSPACE_VERSION
 }
@@ -117,6 +124,10 @@ pub struct WorkspaceStore {
     /// Pinned session lists in display order.
     #[serde(default)]
     pub pinned_lists: Vec<PinnedList>,
+    /// Reviewed file paths keyed by [`reviewed_key`], stored sorted for
+    /// deterministic files on disk.
+    #[serde(default)]
+    pub reviewed_files: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for WorkspaceStore {
@@ -135,6 +146,7 @@ impl Default for WorkspaceStore {
             display: DisplayPrefs::default(),
             unread_sessions: HashSet::new(),
             pinned_lists: Vec::new(),
+            reviewed_files: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -626,6 +638,66 @@ impl WorkspaceStore {
         projects
     }
 
+    pub fn is_reviewed(&self, key: &str, path: &str) -> bool {
+        self.reviewed_files.get(key).is_some_and(|paths| {
+            paths
+                .binary_search_by(|probe| probe.as_str().cmp(path))
+                .is_ok()
+        })
+    }
+
+    pub fn reviewed_paths(&self, key: &str) -> &[String] {
+        self.reviewed_files
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn set_reviewed(&mut self, key: &str, path: &str, reviewed: bool) {
+        let paths = self.reviewed_files.entry(key.to_string()).or_default();
+        let existing = paths.binary_search_by(|probe| probe.as_str().cmp(path));
+        match (reviewed, existing) {
+            (true, Err(index)) => paths.insert(index, path.to_string()),
+            (false, Ok(index)) => {
+                paths.remove(index);
+            }
+            _ => return,
+        }
+        if paths.is_empty() {
+            self.reviewed_files.remove(key);
+        }
+    }
+
+    /// Replaces the reviewed set for `key`, keeping it sorted and removing the
+    /// entry when empty.
+    pub fn replace_reviewed(&mut self, key: &str, paths: impl IntoIterator<Item = String>) {
+        let mut next: Vec<String> = paths.into_iter().collect();
+        next.sort();
+        next.dedup();
+        if next.is_empty() {
+            self.reviewed_files.remove(key);
+        } else {
+            self.reviewed_files.insert(key.to_string(), next);
+        }
+    }
+
+    /// Drops reviewed paths that are no longer part of the scope, keeping the
+    /// persisted sets bounded as files change.
+    pub fn retain_reviewed(&mut self, key: &str, present: &HashSet<String>) -> bool {
+        let Some(paths) = self.reviewed_files.get_mut(key) else {
+            return false;
+        };
+        let before = paths.len();
+        paths.retain(|path| present.contains(path));
+        if paths.len() != before {
+            if paths.is_empty() {
+                self.reviewed_files.remove(key);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn mark_active_project(&mut self, id: &str) {
         self.active_project_id = Some(id.to_string());
     }
@@ -877,14 +949,21 @@ fn accept_version(mut store: WorkspaceStore) -> Option<WorkspaceStore> {
 
 /// Explicit schema migrations between workspace versions.
 ///
-/// Version 4 added local unread flags and pinned lists. Older stores have
-/// neither, so they start empty; duplicate list/session ids are dropped so the
-/// in-memory invariants hold for hand-edited or future-merged files too.
+/// Version 4 added local unread flags, pinned lists, and reviewed file sets.
+/// Older stores have none of them, so they start empty; duplicate list/session
+/// ids and unsorted reviewed paths are normalised so the in-memory invariants
+/// hold for hand-edited or future-merged files too.
 fn migrate(store: &mut WorkspaceStore, from_version: u32) {
     if from_version < 4 {
         store.unread_sessions.clear();
         store.pinned_lists.clear();
+        store.reviewed_files.clear();
     }
+    store.reviewed_files.retain(|_, paths| {
+        paths.sort();
+        paths.dedup();
+        !paths.is_empty()
+    });
     store.unread_sessions.retain(|id| !id.trim().is_empty());
     let mut list_ids = HashSet::new();
     store
@@ -1532,6 +1611,7 @@ mod tests {
         assert_eq!(store.display.grouping, SessionGrouping::Time);
         assert!(store.unread_sessions.is_empty());
         assert!(store.pinned_lists.is_empty());
+        assert!(store.reviewed_files.is_empty());
     }
 
     #[test]
@@ -1558,6 +1638,86 @@ mod tests {
         let visible = store.visible_pinned_lists(&known);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].1, vec!["ses_1"]);
+        assert!(store.reviewed_files.is_empty());
+    }
+
+    #[test]
+    fn current_version_fixture_loads_reviewed_files() {
+        let key = reviewed_key("/tmp/a", "changed");
+        let fixture = format!(
+            r#"{{"version":4,"projects":[],"unread_sessions":["ses_1"],"reviewed_files":{{"{key}":["b.rs","a.rs","a.rs"]}}}}"#
+        );
+        let parsed: WorkspaceStore = serde_json::from_str(&fixture).unwrap();
+        let store = accept_version(parsed).expect("current version is accepted");
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert!(store.is_marked_unread("ses_1"));
+        assert_eq!(
+            store.reviewed_paths(&key),
+            ["a.rs".to_string(), "b.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn reviewed_files_persist_per_workspace_and_scope_and_prune_stale_paths() {
+        use crate::workspace::reviewed_key;
+
+        let mut store = WorkspaceStore::default();
+        let changed = reviewed_key("C:/work/app", "changed");
+        let turn = reviewed_key("C:/work/app", "turn:ses_1");
+        let other = reviewed_key("D:/work/other", "changed");
+        assert_ne!(changed, turn);
+        assert_ne!(changed, other);
+
+        store.set_reviewed(&changed, "src/main.rs", true);
+        store.set_reviewed(&changed, "src/lib.rs", true);
+        store.set_reviewed(&changed, "src/main.rs", true);
+        assert!(store.is_reviewed(&changed, "src/main.rs"));
+        assert_eq!(
+            store.reviewed_paths(&changed),
+            ["src/lib.rs".to_string(), "src/main.rs".to_string()]
+        );
+        // Switching scope or workspace starts from an empty set.
+        assert!(!store.is_reviewed(&turn, "src/main.rs"));
+        assert!(!store.is_reviewed(&other, "src/main.rs"));
+
+        let directory = std::env::temp_dir().join(format!(
+            "rchamber-workspace-reviewed-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        let path = directory.join("workspace.json");
+        assert!(store.save_to(&path));
+        let mut restored = WorkspaceStore::load_from(&path);
+        assert!(restored.is_reviewed(&changed, "src/main.rs"));
+        assert!(!restored.is_reviewed(&turn, "src/main.rs"));
+        assert_eq!(restored.version, WORKSPACE_VERSION);
+
+        let present: HashSet<String> = ["src/main.rs".to_string()].into_iter().collect();
+        assert!(restored.retain_reviewed(&changed, &present));
+        assert!(!restored.is_reviewed(&changed, "src/lib.rs"));
+        assert!(restored.is_reviewed(&changed, "src/main.rs"));
+        assert!(!restored.retain_reviewed(&changed, &present));
+
+        restored.set_reviewed(&changed, "src/main.rs", false);
+        assert!(!restored.is_reviewed(&changed, "src/main.rs"));
+        assert!(!restored.reviewed_files.contains_key(&changed));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn older_workspaces_without_reviewed_files_load_empty() {
+        let json = r#"{"version":3,"projects":[],"order":[]}"#;
+        let parsed: WorkspaceStore = serde_json::from_str(json).unwrap();
+        let store = accept_version(parsed).expect("v3 is accepted");
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert!(store.unread_sessions.is_empty());
+        assert!(store.pinned_lists.is_empty());
+        assert!(store.reviewed_files.is_empty());
+        assert!(
+            store
+                .reviewed_paths(&reviewed_key("/tmp/a", "changed"))
+                .is_empty()
+        );
     }
 
     #[test]
