@@ -15,6 +15,8 @@ use crate::action::{
 };
 use crate::attachments::AttachmentItem;
 use crate::connections::{ConnectionKind, ConnectionsStore};
+use crate::files::ContentHit;
+use crate::search::{SearchHit, SearchIndexStatus, SearchScope};
 use crate::snippets::Snippet;
 use crate::workspace::{ProjectEntry, WorkspaceStore, paths_match};
 
@@ -282,6 +284,28 @@ pub enum Startup {
     Failed,
 }
 
+/// Results of a palette content search (`#` mode, contents).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentSearchState {
+    pub request_id: u64,
+    pub query: String,
+    pub hits: Vec<ContentHit>,
+    pub done: bool,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Latest palette message-search results and the request they belong to.
+#[derive(Clone, Debug, Default)]
+pub struct MessageSearchState {
+    pub query: String,
+    pub scope: SearchScope,
+    pub request_id: u64,
+    pub hits: Vec<SearchHit>,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct FilesState {
     pub tree: HashMap<String, Vec<rchamber_api::models::FileEntry>>,
@@ -291,6 +315,12 @@ pub struct FilesState {
     pub search_query: String,
     pub open_tabs: Vec<String>,
     pub active_tab: Option<String>,
+    /// Content-search results for the palette.
+    pub content_search: ContentSearchState,
+    /// "Show gitignored" toggle in the file tree.
+    pub show_ignored: bool,
+    /// Directory paths the tree should reload on the next frame.
+    pub pending_refresh: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -519,6 +549,10 @@ pub struct AppModel {
     pub pending_extension_approval: Option<String>,
     /// Queued per-project capability prompts awaiting a user decision.
     pub capability_prompts: Vec<CapabilityPrompt>,
+    /// Local message index status (counts, size, progress).
+    pub search_status: SearchIndexStatus,
+    /// Latest palette message-search response.
+    pub message_search: MessageSearchState,
 }
 
 impl Default for AppModel {
@@ -568,6 +602,8 @@ impl Default for AppModel {
             pending_extension_panel: None,
             pending_extension_approval: None,
             capability_prompts: Vec::new(),
+            search_status: SearchIndexStatus::default(),
+            message_search: MessageSearchState::default(),
         }
     }
 }
@@ -1047,7 +1083,146 @@ impl AppModel {
                 spec,
                 result,
             } => self.apply_git_blob(workspace, request_id, spec, result),
+            BackendEvent::SearchResults {
+                request_id,
+                query,
+                scope,
+                hits,
+            } => {
+                if request_id >= self.message_search.request_id {
+                    self.message_search = MessageSearchState {
+                        query,
+                        scope,
+                        request_id,
+                        hits,
+                        loaded: true,
+                        error: None,
+                    };
+                }
+            }
+            BackendEvent::SearchStatus(status) => {
+                self.search_status = status;
+            }
+            BackendEvent::FileContentSearch {
+                request_id,
+                query,
+                hits,
+                done,
+                truncated,
+                error,
+            } => {
+                if request_id >= self.files.content_search.request_id {
+                    self.files.content_search = ContentSearchState {
+                        request_id,
+                        query,
+                        hits: if error.is_some() { Vec::new() } else { hits },
+                        done,
+                        truncated,
+                        error,
+                    };
+                }
+            }
+            BackendEvent::FileTreeApplied {
+                workspace,
+                request_id: _,
+                message,
+                path,
+                removed_prefix,
+                renamed_from,
+                refresh,
+                error,
+            } => self.apply_file_tree_applied(
+                &workspace,
+                message,
+                path,
+                removed_prefix,
+                renamed_from,
+                refresh,
+                error,
+            ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_file_tree_applied(
+        &mut self,
+        workspace: &str,
+        message: String,
+        path: Option<String>,
+        removed_prefix: Option<String>,
+        renamed_from: Option<String>,
+        refresh: Vec<String>,
+        error: Option<String>,
+    ) {
+        if let Some(error) = error {
+            self.toast(ToastKind::Error, error);
+            return;
+        }
+        if self
+            .workspace
+            .as_deref()
+            .is_some_and(|open| !paths_match(open, workspace))
+        {
+            return;
+        }
+        if let Some(removed) = removed_prefix.as_deref() {
+            let under = |value: &str| std::path::Path::new(value).starts_with(removed);
+            match (renamed_from.as_deref(), path.as_deref()) {
+                (Some(from), Some(to)) => {
+                    for tab in &mut self.files.open_tabs {
+                        if let Some(rewritten) = rewrite_under(tab, from, to) {
+                            *tab = rewritten;
+                        }
+                    }
+                    if let Some(active) = &mut self.files.active_tab
+                        && let Some(rewritten) = rewrite_under(active, from, to)
+                    {
+                        *active = rewritten;
+                    }
+                    if let Some((preview_path, _)) = &mut self.files.preview
+                        && let Some(rewritten) = rewrite_under(preview_path, from, to)
+                    {
+                        *preview_path = rewritten;
+                    }
+                    if let (Some(from), Some(to)) = (renamed_from.as_deref(), path.as_deref()) {
+                        let rewritten: Vec<String> = self
+                            .files
+                            .expanded
+                            .iter()
+                            .map(|entry| {
+                                rewrite_under(entry, from, to).unwrap_or_else(|| entry.clone())
+                            })
+                            .collect();
+                        self.files.expanded = rewritten.into_iter().collect();
+                    }
+                    self.files.open_tabs.dedup();
+                }
+                _ => {
+                    self.files.open_tabs.retain(|tab| !under(tab));
+                    if self.files.active_tab.as_deref().is_some_and(under) {
+                        self.files.active_tab = self.files.open_tabs.last().cloned();
+                    }
+                    if self
+                        .files
+                        .preview
+                        .as_ref()
+                        .is_some_and(|(preview, _)| under(preview))
+                    {
+                        self.files.preview = None;
+                    }
+                    self.files.expanded.retain(|entry| !under(entry));
+                    self.files.tree.retain(|key, _| !under(key));
+                }
+            }
+            self.files.tree.retain(|key, _| !under(key));
+        }
+        let _ = path;
+        for dir in refresh {
+            if !self.files.pending_refresh.contains(&dir) {
+                self.files.pending_refresh.push(dir);
+            }
+        }
+        self.toast(ToastKind::Success, message);
     }
 
     fn apply_git_loaded(
@@ -2174,6 +2349,20 @@ fn git_apply_failure(operation: &crate::action::GitAppliedOp, file: &str, messag
         GitAppliedOp::File(GitFileOp::Discard) => "discard changes in",
     };
     format!("Could not {action} {file}: {message}")
+}
+
+/// Rewrites `value` when it is `from` or lives under it, replacing the moved
+/// prefix with `to`.
+fn rewrite_under(value: &str, from: &str, to: &str) -> Option<String> {
+    let path = std::path::Path::new(value);
+    let prefix = std::path::Path::new(from);
+    let rest = path.strip_prefix(prefix).ok()?;
+    let target = std::path::Path::new(to);
+    Some(if rest.as_os_str().is_empty() {
+        to.to_string()
+    } else {
+        target.join(rest).to_string_lossy().to_string()
+    })
 }
 
 fn upsert(sessions: &mut Vec<Session>, session: Session) {

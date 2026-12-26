@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rchamber_api::ProbeStatus;
@@ -21,7 +22,9 @@ use crate::connections::{
     apply_connection_save, delete_connection_secret, resolve_connection_password, sync_secrets,
 };
 use crate::extensions::{BridgeMessage, ExtensionHost};
+use crate::files::{self, ContentHit};
 use crate::live;
+use crate::search::{self, IndexedSession, SearchIndexStatus, SearchStore};
 use crate::snippets;
 use crate::workspace::paths_match;
 use rchamber_ext::{HostCall, HostContext, SessionContext, WorkerEvent, WorkerRequest};
@@ -193,6 +196,209 @@ struct Inner {
     next_capability_request: u64,
     pending_capability: HashMap<(String, String, String), u64>,
     last_boot_target: Option<BootTarget>,
+    /// Sessions queued for incremental re-indexing (metadata when known).
+    pending_search_sessions: HashMap<String, Option<IndexedSession>>,
+    pending_search_removals: HashSet<String>,
+    next_search_flush: Option<Instant>,
+    /// Last session metadata seen by the backend, keyed by session id.
+    known_sessions: HashMap<String, IndexedSession>,
+    /// Number of background search-index tasks currently running.
+    search_active: Arc<AtomicUsize>,
+}
+
+/// Decrements the active search task counter when a background task exits.
+struct SearchActivity(Arc<AtomicUsize>);
+
+impl SearchActivity {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for SearchActivity {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn search_store_path() -> Result<PathBuf, String> {
+    search::default_search_path()
+        .ok_or_else(|| "No configuration folder is available on this system.".to_string())
+}
+
+fn session_index_meta(session: &Session, server_key: &str) -> IndexedSession {
+    IndexedSession {
+        id: session.id.clone(),
+        server_key: server_key.to_string(),
+        title: session.title().to_string(),
+        project: session
+            .directory()
+            .map(str::to_string)
+            .or_else(|| {
+                session
+                    .location
+                    .as_ref()
+                    .map(|location| location.directory.clone())
+            })
+            .unwrap_or_default(),
+        archived: session.time.archived.is_some(),
+        updated_at: session.time.updated.round() as i64,
+    }
+}
+
+fn emit_index_event(tx: &UnboundedSender<BackendEvent>, wake: &Wake, event: BackendEvent) {
+    let _ = tx.send(event);
+    wake();
+}
+
+/// Fetches messages for `items`, writes them in bounded chunks, and reports
+/// progress after every chunk. Handles removals first.
+#[allow(clippy::too_many_arguments)]
+async fn run_index_pass(
+    client: Option<Client>,
+    server_key: String,
+    path: PathBuf,
+    items: Vec<(String, Option<IndexedSession>)>,
+    removals: Vec<String>,
+    clear_first: bool,
+    tx: UnboundedSender<BackendEvent>,
+    wake: Wake,
+) {
+    let total = items.len();
+
+    // Initial progress signal so the palette can show "Indexing 0/N" at once.
+    if total > 0 || clear_first || !removals.is_empty() {
+        let path_for_status = path.clone();
+        let base = tokio::task::spawn_blocking(move || search::status_at(&path_for_status))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        emit_index_event(
+            &tx,
+            &wake,
+            BackendEvent::SearchStatus(SearchIndexStatus {
+                indexing: total > 0,
+                done: 0,
+                total,
+                ..base
+            }),
+        );
+    }
+
+    if clear_first || !removals.is_empty() {
+        let path_cleanup = path.clone();
+        let removals_cleanup = removals.clone();
+        let cleaned = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut store = SearchStore::open(&path_cleanup)?;
+            if clear_first {
+                store.clear()?;
+            } else {
+                for id in &removals_cleanup {
+                    store.delete_session(id)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("index cleanup failed: {error}")));
+        if let Err(error) = cleaned {
+            emit_index_event(
+                &tx,
+                &wake,
+                BackendEvent::SearchStatus(SearchIndexStatus {
+                    error: Some(error),
+                    ..SearchIndexStatus::default()
+                }),
+            );
+            return;
+        }
+    }
+
+    let mut done = 0usize;
+    let mut offset = 0usize;
+    // Sessions resolved lazily during the pass (e.g. a turn-end trigger whose
+    // metadata was not cached yet).
+    let mut queue: VecDeque<(String, Option<IndexedSession>)> = items.into_iter().collect();
+    while let Some((session_id, mut meta)) = queue.pop_front() {
+        if meta.is_none()
+            && let Some(client) = client.as_ref()
+            && let Ok(session) = client.get_session(&session_id).await
+        {
+            meta = Some(session_index_meta(&session, &server_key));
+        }
+        offset += 1;
+        done = offset;
+        let meta = meta.unwrap_or_else(|| IndexedSession {
+            id: session_id.clone(),
+            server_key: server_key.clone(),
+            ..IndexedSession::default()
+        });
+        let (messages, fetched) = match client.as_ref() {
+            Some(client) => match client.messages_page(&session_id, 100).await {
+                Ok(page) => (page.data, true),
+                Err(_) => (Vec::new(), false),
+            },
+            None => (Vec::new(), false),
+        };
+        let indexed = search::extract_indexed_messages(&messages);
+        let path_write = path.clone();
+        let write_meta = meta.clone();
+        let write = tokio::task::spawn_blocking(move || -> Result<SearchIndexStatus, String> {
+            let mut store = SearchStore::open(&path_write)?;
+            if fetched {
+                store.replace_session(&write_meta, &indexed)?;
+            } else {
+                store.upsert_session(&write_meta)?;
+            }
+            store.stats()
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("index write failed: {error}")));
+        match write {
+            Ok(mut status) => {
+                status.indexing = done < total;
+                status.done = done;
+                status.total = total;
+                status.error = None;
+                emit_index_event(&tx, &wake, BackendEvent::SearchStatus(status));
+            }
+            Err(error) => {
+                emit_index_event(
+                    &tx,
+                    &wake,
+                    BackendEvent::SearchStatus(SearchIndexStatus {
+                        indexing: false,
+                        done,
+                        total,
+                        error: Some(error),
+                        ..SearchIndexStatus::default()
+                    }),
+                );
+                return;
+            }
+        }
+    }
+
+    let path_final = path.clone();
+    let final_status = tokio::task::spawn_blocking(move || search::status_at(&path_final))
+        .await
+        .unwrap_or_else(|error| Err(format!("index status failed: {error}")));
+    let status = match final_status {
+        Ok(mut status) => {
+            status.indexing = false;
+            status.done = done;
+            status.total = total;
+            status.error = None;
+            status
+        }
+        Err(error) => SearchIndexStatus {
+            error: Some(error),
+            ..SearchIndexStatus::default()
+        },
+    };
+    emit_index_event(&tx, &wake, BackendEvent::SearchStatus(status));
 }
 
 fn local_cli_status(configured: Option<&Path>) -> CliStatus {
@@ -331,6 +537,11 @@ impl Inner {
             next_capability_request: 1,
             pending_capability: HashMap::new(),
             last_boot_target: None,
+            pending_search_sessions: HashMap::new(),
+            pending_search_removals: HashSet::new(),
+            next_search_flush: None,
+            known_sessions: HashMap::new(),
+            search_active: Arc::new(AtomicUsize::new(0)),
         };
         inner
             .extensions
@@ -444,6 +655,10 @@ impl Inner {
                     _ = tokio::time::sleep_until(self.next_extension_watch.unwrap_or_else(Instant::now)), if self.next_extension_watch.is_some() => {
                         self.watch_extensions();
                     }
+                    _ = tokio::time::sleep_until(self.next_search_flush.unwrap_or_else(Instant::now)), if self.next_search_flush.is_some() => {
+                        self.next_search_flush = None;
+                        self.flush_search_sync();
+                    }
                 }
             }
             if let Some(sub) = sub.take() {
@@ -510,6 +725,7 @@ impl Inner {
             self.subscription = Some(client.subscribe(None));
         }
         self.bootstrap().await;
+        self.start_search_sync();
     }
 
     async fn connect(&mut self) {
@@ -982,6 +1198,9 @@ impl Inner {
         if let Some(control) = self.handle_git_action(&action) {
             return control;
         }
+        if let Some(control) = self.handle_search_action(&action).await {
+            return control;
+        }
         let Some(client) = self.client.clone() else {
             match action {
                 Action::Reconnect => return Control::Reconnect,
@@ -1106,6 +1325,12 @@ impl Inner {
             },
             Action::RenameSession { id, title } => match client.rename_session(&id, &title).await {
                 Ok(()) => {
+                    if let Some(meta) = self.known_sessions.get_mut(&id) {
+                        meta.title = title.clone();
+                        let meta = meta.clone();
+                        self.pending_search_sessions.insert(id.clone(), Some(meta));
+                        self.arm_search_flush(Duration::from_millis(300));
+                    }
                     self.emit(BackendEvent::Live(LiveEvent::SessionRenamed {
                         session_id: id,
                         title,
@@ -1116,6 +1341,12 @@ impl Inner {
             Action::ArchiveSession { id, archived } => {
                 match client.archive_session(&id, archived).await {
                     Ok(()) => {
+                        if let Some(meta) = self.known_sessions.get_mut(&id) {
+                            meta.archived = archived;
+                            let meta = meta.clone();
+                            self.pending_search_sessions.insert(id.clone(), Some(meta));
+                            self.arm_search_flush(Duration::from_millis(300));
+                        }
                         self.schedule_sessions();
                         if archived {
                             self.emit(BackendEvent::SessionRemoved(id));
@@ -1126,6 +1357,8 @@ impl Inner {
             }
             Action::DeleteSession(id) => match client.delete_session(&id).await {
                 Ok(()) => {
+                    self.known_sessions.remove(&id);
+                    self.schedule_search_removal(&id);
                     self.emit(BackendEvent::SessionRemoved(id));
                     self.schedule_sessions();
                 }
@@ -1225,7 +1458,11 @@ impl Inner {
                 let mut failed = 0usize;
                 for id in ids {
                     match client.delete_session(&id).await {
-                        Ok(()) => self.emit(BackendEvent::SessionRemoved(id)),
+                        Ok(()) => {
+                            self.known_sessions.remove(&id);
+                            self.schedule_search_removal(&id);
+                            self.emit(BackendEvent::SessionRemoved(id));
+                        }
                         Err(_) => failed += 1,
                     }
                 }
@@ -1401,6 +1638,12 @@ impl Inner {
             | Action::GitApplyPatch { .. }
             | Action::GitFileAction { .. }
             | Action::GitBlob { .. } => {}
+            Action::SearchMessages { .. }
+            | Action::RefreshSearchStatus
+            | Action::ReindexSearch
+            | Action::ClearSearchIndex
+            | Action::SearchFileContents { .. }
+            | Action::FileTreeOp { .. } => {}
             Action::Reconnect => return Control::Reconnect,
             Action::Shutdown => return Control::Exit,
         }
@@ -1615,6 +1858,429 @@ impl Inner {
             }
             wake();
         });
+    }
+
+    fn current_server_key(&self) -> String {
+        self.connections
+            .active_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::connections::LOCAL_SERVER_KEY.to_string())
+    }
+
+    fn remember_and_schedule_sessions(&mut self, sessions: &[Session]) {
+        let server_key = self.current_server_key();
+        for session in sessions {
+            let meta = session_index_meta(session, &server_key);
+            let changed = self.known_sessions.get(&meta.id) != Some(&meta);
+            self.known_sessions.insert(meta.id.clone(), meta.clone());
+            if changed {
+                self.pending_search_sessions
+                    .insert(meta.id.clone(), Some(meta));
+            }
+        }
+        if !self.pending_search_sessions.is_empty() {
+            self.arm_search_flush(Duration::from_millis(450));
+        }
+    }
+
+    fn schedule_search_removal(&mut self, session_id: &str) {
+        self.pending_search_sessions.remove(session_id);
+        self.pending_search_removals.insert(session_id.to_string());
+        self.arm_search_flush(Duration::from_millis(200));
+    }
+
+    fn arm_search_flush(&mut self, delay: Duration) {
+        let due = Instant::now() + delay;
+        self.next_search_flush = Some(match self.next_search_flush {
+            Some(current) => current.min(due),
+            None => due,
+        });
+    }
+
+    /// Starts a background pass covering every session RustChamber knows about
+    /// (plus the server's session list when available).
+    fn start_search_sync(&mut self) {
+        let items: Vec<(String, Option<IndexedSession>)> = self
+            .known_sessions
+            .values()
+            .cloned()
+            .map(|meta| (meta.id.clone(), Some(meta)))
+            .collect();
+        self.spawn_index_task(
+            self.client.clone(),
+            self.current_server_key(),
+            items,
+            Vec::new(),
+            false,
+            true,
+        );
+    }
+
+    fn flush_search_sync(&mut self) {
+        let removals: Vec<String> = self.pending_search_removals.drain().collect();
+        let items: Vec<(String, Option<IndexedSession>)> =
+            self.pending_search_sessions.drain().collect();
+        if items.is_empty() && removals.is_empty() {
+            return;
+        }
+        self.spawn_index_task(
+            self.client.clone(),
+            self.current_server_key(),
+            items,
+            removals,
+            false,
+            false,
+        );
+    }
+
+    fn spawn_index_task(
+        &self,
+        client: Option<Client>,
+        server_key: String,
+        items: Vec<(String, Option<IndexedSession>)>,
+        removals: Vec<String>,
+        clear_first: bool,
+        discover_all: bool,
+    ) {
+        let Ok(path) = search_store_path() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let guard = SearchActivity::enter(self.search_active.clone());
+        tokio::spawn(async move {
+            let _guard = guard;
+            let mut items = items;
+            if discover_all && let Some(client) = client.as_ref() {
+                let listed =
+                    tokio::time::timeout(Duration::from_secs(8), client.list_sessions(200))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                if let Some(sessions) = listed {
+                    let mut seen: HashSet<String> =
+                        items.iter().map(|(id, _)| id.clone()).collect();
+                    for session in &sessions {
+                        if seen.insert(session.id.clone()) {
+                            items.push((
+                                session.id.clone(),
+                                Some(session_index_meta(session, &server_key)),
+                            ));
+                        }
+                    }
+                }
+            }
+            run_index_pass(
+                client,
+                server_key,
+                path,
+                items,
+                removals,
+                clear_first,
+                tx,
+                wake,
+            )
+            .await;
+        });
+    }
+
+    fn spawn_search_status_refresh(&self) {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let active = self.search_active.load(Ordering::SeqCst) > 0;
+        tokio::spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || -> Result<SearchIndexStatus, String> {
+                    let path = search_store_path()?;
+                    let mut status = search::status_at(&path)?;
+                    status.indexing = active;
+                    Ok(status)
+                })
+                .await
+                .unwrap_or_else(|error| Err(format!("index status task failed: {error}")));
+            match result {
+                Ok(status) => emit_index_event(&tx, &wake, BackendEvent::SearchStatus(status)),
+                Err(error) => emit_index_event(
+                    &tx,
+                    &wake,
+                    BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message: format!("Search index: {error}"),
+                    },
+                ),
+            }
+        });
+    }
+
+    fn is_remote_workspace(&self) -> bool {
+        self.config.ssh.is_some()
+            || self
+                .connections
+                .active_connection()
+                .is_some_and(|connection| connection.is_ssh())
+    }
+
+    async fn handle_search_action(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::SearchMessages {
+                query,
+                scope,
+                request_id,
+            } => {
+                let query = query.clone();
+                let scope = *scope;
+                let request_id = *request_id;
+                let search_query = query.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(
+                        move || -> Result<Vec<search::SearchHit>, String> {
+                            let path = search_store_path()?;
+                            search::search_at(
+                                &path,
+                                &search_query,
+                                scope,
+                                search::default_search_limit(),
+                            )
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| Err(format!("search task failed: {error}")));
+                    match result {
+                        Ok(hits) => emit_index_event(
+                            &tx,
+                            &wake,
+                            BackendEvent::SearchResults {
+                                request_id,
+                                query,
+                                scope,
+                                hits,
+                            },
+                        ),
+                        Err(error) => {
+                            emit_index_event(
+                                &tx,
+                                &wake,
+                                BackendEvent::SearchResults {
+                                    request_id,
+                                    query: query.clone(),
+                                    scope,
+                                    hits: Vec::new(),
+                                },
+                            );
+                            emit_index_event(
+                                &tx,
+                                &wake,
+                                BackendEvent::Toast {
+                                    kind: ToastKind::Warning,
+                                    message: format!("Message search: {error}"),
+                                },
+                            );
+                        }
+                    }
+                });
+                Some(Control::Continue)
+            }
+            Action::RefreshSearchStatus => {
+                self.spawn_search_status_refresh();
+                Some(Control::Continue)
+            }
+            Action::ReindexSearch => {
+                self.pending_search_sessions.clear();
+                self.pending_search_removals.clear();
+                let items: Vec<(String, Option<IndexedSession>)> = self
+                    .known_sessions
+                    .values()
+                    .cloned()
+                    .map(|meta| (meta.id.clone(), Some(meta)))
+                    .collect();
+                self.spawn_index_task(
+                    self.client.clone(),
+                    self.current_server_key(),
+                    items,
+                    Vec::new(),
+                    true,
+                    true,
+                );
+                Some(Control::Continue)
+            }
+            Action::ClearSearchIndex => {
+                self.pending_search_sessions.clear();
+                self.pending_search_removals.clear();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let guard = SearchActivity::enter(self.search_active.clone());
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let result =
+                        tokio::task::spawn_blocking(|| -> Result<SearchIndexStatus, String> {
+                            let path = search_store_path()?;
+                            search::clear_at(&path)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(format!("index clear task failed: {error}")));
+                    match result {
+                        Ok(mut status) => {
+                            status.indexing = false;
+                            emit_index_event(&tx, &wake, BackendEvent::SearchStatus(status));
+                        }
+                        Err(error) => emit_index_event(
+                            &tx,
+                            &wake,
+                            BackendEvent::Toast {
+                                kind: ToastKind::Error,
+                                message: format!("Could not clear the search index: {error}"),
+                            },
+                        ),
+                    }
+                });
+                Some(Control::Continue)
+            }
+            Action::SearchFileContents {
+                root,
+                query,
+                include_hidden,
+                include_ignored,
+                request_id,
+            } => {
+                let request_id = *request_id;
+                let query = query.clone();
+                if self.is_remote_workspace() {
+                    emit_index_event(
+                        &self.tx,
+                        &self.wake,
+                        BackendEvent::FileContentSearch {
+                            request_id,
+                            query,
+                            hits: Vec::new(),
+                            done: true,
+                            truncated: false,
+                            error: Some(
+                                "Content search is only available for local workspaces.".into(),
+                            ),
+                        },
+                    );
+                    return Some(Control::Continue);
+                }
+                let mut options =
+                    files::ContentSearchOptions::new(PathBuf::from(root), query.clone());
+                options.include_hidden = *include_hidden;
+                options.include_ignored = *include_ignored;
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let progress_tx = self.tx.clone();
+                let progress_wake = self.wake.clone();
+                let progress_query = query.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut emit = |hits: &[ContentHit], done: bool, truncated: bool| {
+                            emit_index_event(
+                                &progress_tx,
+                                &progress_wake,
+                                BackendEvent::FileContentSearch {
+                                    request_id,
+                                    query: progress_query.clone(),
+                                    hits: hits.to_vec(),
+                                    done,
+                                    truncated,
+                                    error: None,
+                                },
+                            );
+                        };
+                        files::search_contents(&options, &mut emit)
+                    })
+                    .await;
+                    if let Err(error) = result {
+                        emit_index_event(
+                            &tx,
+                            &wake,
+                            BackendEvent::FileContentSearch {
+                                request_id,
+                                query,
+                                hits: Vec::new(),
+                                done: true,
+                                truncated: false,
+                                error: Some(format!("Content search could not run: {error}")),
+                            },
+                        );
+                    }
+                });
+                Some(Control::Continue)
+            }
+            Action::FileTreeOp {
+                workspace,
+                op,
+                request_id,
+            } => {
+                let request_id = *request_id;
+                let workspace = workspace.clone();
+                let op = op.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let ack_workspace = workspace.clone();
+                if self.is_remote_workspace() {
+                    emit_index_event(
+                        &self.tx,
+                        &self.wake,
+                        BackendEvent::FileTreeApplied {
+                            workspace: ack_workspace,
+                            request_id,
+                            message: String::new(),
+                            path: None,
+                            removed_prefix: None,
+                            renamed_from: None,
+                            refresh: Vec::new(),
+                            error: Some(
+                                "File changes are only available for local workspaces.".into(),
+                            ),
+                        },
+                    );
+                    return Some(Control::Continue);
+                }
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        files::apply_file_op(Path::new(&workspace), &op)
+                    })
+                    .await;
+                    let event = match result {
+                        Ok(Ok(done)) => BackendEvent::FileTreeApplied {
+                            workspace: ack_workspace,
+                            request_id,
+                            message: done.message,
+                            path: done.path,
+                            removed_prefix: done.removed_prefix,
+                            renamed_from: done.renamed_from,
+                            refresh: done.refresh,
+                            error: None,
+                        },
+                        Ok(Err(error)) => BackendEvent::FileTreeApplied {
+                            workspace: ack_workspace,
+                            request_id,
+                            message: String::new(),
+                            path: None,
+                            removed_prefix: None,
+                            renamed_from: None,
+                            refresh: Vec::new(),
+                            error: Some(error),
+                        },
+                        Err(error) => BackendEvent::FileTreeApplied {
+                            workspace: ack_workspace,
+                            request_id,
+                            message: String::new(),
+                            path: None,
+                            removed_prefix: None,
+                            renamed_from: None,
+                            refresh: Vec::new(),
+                            error: Some(format!("The file operation could not finish: {error}")),
+                        },
+                    };
+                    emit_index_event(&tx, &wake, event);
+                });
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
     }
 
     async fn handle_extension_action(&mut self, action: &Action) -> Option<Control> {
@@ -2981,7 +3647,12 @@ impl Inner {
                     reason.clone(),
                 )));
             }
-            LiveEvent::SessionsDirty | LiveEvent::SessionDeleted { .. } => {
+            LiveEvent::SessionsDirty => {
+                self.schedule_sessions();
+            }
+            LiveEvent::SessionDeleted { session_id } => {
+                self.known_sessions.remove(session_id);
+                self.schedule_search_removal(session_id);
                 self.schedule_sessions();
             }
             LiveEvent::MessagesDirty { session_id } | LiveEvent::InboxDelivered { session_id } => {
@@ -3048,6 +3719,17 @@ impl Inner {
                 );
             }
             _ => {}
+        }
+        if let LiveEvent::Execution {
+            session_id, state, ..
+        } = &event
+            && *state != ExecutionState::Started
+        {
+            // Turn end: re-index just this session after the flush settles.
+            let meta = self.known_sessions.get(session_id).cloned();
+            self.pending_search_sessions
+                .insert(session_id.clone(), meta);
+            self.arm_search_flush(Duration::from_millis(700));
         }
         self.emit(BackendEvent::Live(event));
     }
@@ -3127,7 +3809,10 @@ impl Inner {
             })
             .await;
             match result {
-                Ok(sessions) => self.emit(BackendEvent::Sessions(sessions)),
+                Ok(sessions) => {
+                    self.remember_and_schedule_sessions(&sessions);
+                    self.emit(BackendEvent::Sessions(sessions));
+                }
                 Err(err) => {
                     let directory = self.ssh_directory.clone().unwrap_or_else(|| ".".into());
                     self.error(
@@ -3186,6 +3871,7 @@ impl Inner {
                 message: format!("Could not refresh {failures} project(s)"),
             });
         }
+        self.remember_and_schedule_sessions(&sessions);
         self.emit(BackendEvent::Sessions(sessions));
     }
 
@@ -4868,6 +5554,10 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::GitLoaded { .. } => "git-loaded",
         BackendEvent::GitApplied { .. } => "git-applied",
         BackendEvent::GitBlobLoaded { .. } => "git-blob-loaded",
+        BackendEvent::SearchResults { .. } => "search-results",
+        BackendEvent::SearchStatus(_) => "search-status",
+        BackendEvent::FileContentSearch { .. } => "file-content-search",
+        BackendEvent::FileTreeApplied { .. } => "file-tree-applied",
     }
 }
 

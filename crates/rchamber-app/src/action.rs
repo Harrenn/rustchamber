@@ -7,6 +7,8 @@ use rchamber_api::models::{
 use serde_json::Value;
 
 use crate::connections::{ConnectionDraft, ConnectionKind, SavedConnection};
+use crate::files::{ContentHit, FileTreeOp};
+use crate::search::{SearchHit, SearchIndexStatus, SearchScope};
 
 /// What a boot resolution is trying to connect to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +321,32 @@ pub enum Action {
         request_id: u64,
         spec: String,
     },
+    /// Query the local message index.
+    SearchMessages {
+        query: String,
+        scope: SearchScope,
+        request_id: u64,
+    },
+    /// Refresh the indexing status shown in Settings.
+    RefreshSearchStatus,
+    /// Clear the message index and index every known session again.
+    ReindexSearch,
+    /// Remove all indexed sessions and messages.
+    ClearSearchIndex,
+    /// Bounded local content search for the palette `#` mode.
+    SearchFileContents {
+        root: String,
+        query: String,
+        include_hidden: bool,
+        include_ignored: bool,
+        request_id: u64,
+    },
+    /// One local file-tree mutation (create, rename, delete).
+    FileTreeOp {
+        workspace: String,
+        op: FileTreeOp,
+        request_id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,6 +543,31 @@ pub enum BackendEvent {
         request_id: u64,
         spec: String,
         result: Result<Vec<u8>, String>,
+    },
+    SearchResults {
+        request_id: u64,
+        query: String,
+        scope: SearchScope,
+        hits: Vec<SearchHit>,
+    },
+    SearchStatus(SearchIndexStatus),
+    FileContentSearch {
+        request_id: u64,
+        query: String,
+        hits: Vec<ContentHit>,
+        done: bool,
+        truncated: bool,
+        error: Option<String>,
+    },
+    FileTreeApplied {
+        workspace: String,
+        request_id: u64,
+        message: String,
+        path: Option<String>,
+        removed_prefix: Option<String>,
+        renamed_from: Option<String>,
+        refresh: Vec<String>,
+        error: Option<String>,
     },
 }
 

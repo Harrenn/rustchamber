@@ -10,6 +10,44 @@ pub const ONBOARDING_VERSION: u32 = 1;
 /// Version of the built-in product tour.
 pub const TOUR_VERSION: u32 = 1;
 
+/// Custom notification copy. Empty fields fall back to built-in per-event text.
+/// Only `{session}`, `{project}`, and `{app}` are interpolated; message text is
+/// never available to templates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationTemplates {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// Per-event desktop notification switches plus optional templates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationSettings {
+    #[serde(default = "default_true")]
+    pub turns: bool,
+    #[serde(default = "default_true")]
+    pub permissions: bool,
+    #[serde(default = "default_true")]
+    pub errors: bool,
+    #[serde(default = "default_true")]
+    pub connection: bool,
+    #[serde(default)]
+    pub templates: NotificationTemplates,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            turns: true,
+            permissions: true,
+            errors: true,
+            connection: true,
+            templates: NotificationTemplates::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_theme")]
@@ -61,6 +99,8 @@ pub struct Settings {
     pub summon_hotkey: Option<String>,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    #[serde(default)]
+    pub notifications: NotificationSettings,
     #[serde(default)]
     pub vault_enabled: bool,
     #[serde(default = "default_true")]
@@ -132,6 +172,7 @@ impl Default for Settings {
             close_to_tray: false,
             summon_hotkey: None,
             desktop_notifications: true,
+            notifications: NotificationSettings::default(),
             vault_enabled: false,
             audit_enabled: true,
             onboarding_done: false,

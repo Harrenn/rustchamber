@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align, Id, Layout, Margin, RichText, Stroke, Ui, Vec2};
 
+use rchamber_app::Action;
+
 use crate::app::RustChamber;
 use crate::icons::Icon;
 use crate::settings::{page_column, page_header};
@@ -24,6 +26,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         .unwrap_or_default();
     if !state.loaded {
         state.loaded = true;
+        app.backend.send(Action::RefreshSearchStatus);
         for key in editor_format::FORMATTER_LANGUAGES {
             let command = editor_format::configured_formatter(&app.settings.editor_formatters, key)
                 .unwrap_or_default()
@@ -38,7 +41,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             ui,
             p,
             "Editor",
-            "Tree-sitter highlighting, offline diagnostics, go-to-definition, and format on save. No language server is required.",
+            "Tree-sitter highlighting, offline diagnostics, go-to-definition, format on save, and the local search index. No language server is required.",
         );
 
         card(ui, p, "Editing", |ui| {
@@ -69,6 +72,84 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 app.settings.editor_format_on_save = format_on_save;
                 app.settings.save();
             }
+        });
+
+        card(ui, p, "Search index", |ui| {
+            muted(
+                ui,
+                p,
+                "Message search and the palette index are stored in search.sqlite in the config folder. It is a local, rebuildable cache with private permissions: never sealed by the vault, never included in export bundles, and safe to clear at any time. Clearing or rebuilding never deletes sessions.",
+            );
+            ui.add_space(theme::SPACE_3);
+            let status = app.model.search_status.clone();
+            let size = if status.size_bytes < 1024 {
+                format!("{} B", status.size_bytes)
+            } else if status.size_bytes < 1024 * 1024 {
+                format!("{:.1} KB", status.size_bytes as f64 / 1024.0)
+            } else {
+                format!("{:.1} MB", status.size_bytes as f64 / (1024.0 * 1024.0))
+            };
+            let state_label = if status.indexing {
+                format!("Indexing {}/{}", status.done, status.total)
+            } else if status.error.is_some() {
+                "Index error".to_string()
+            } else {
+                "Up to date".to_string()
+            };
+            let (pill_fg, pill_bg) = if status.error.is_some() {
+                (p.error_text, p.error_soft)
+            } else if status.indexing {
+                (p.info_text, p.info_soft)
+            } else {
+                (p.success_text, p.success_soft)
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                widgets::pill(ui, &state_label, pill_fg, pill_bg, None);
+            });
+            ui.add_space(theme::SPACE_2);
+            muted(
+                ui,
+                p,
+                &format!(
+                    "{} {} · {} {} · {}",
+                    status.sessions,
+                    if status.sessions == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    },
+                    status.messages,
+                    if status.messages == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    },
+                    size
+                ),
+            );
+            if let Some(error) = status.error.as_deref() {
+                ui.add_space(theme::SPACE_2);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(error)
+                            .font(theme::font(theme::TEXT_META))
+                            .color(p.error_text),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(theme::SPACE_3);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                if widgets::secondary_button(ui, "Rebuild index", Some(Icon::Refresh), p).clicked()
+                {
+                    app.backend.send(Action::ReindexSearch);
+                }
+                if widgets::ghost_button(ui, "Clear index", Some(Icon::Trash), p).clicked() {
+                    app.backend.send(Action::ClearSearchIndex);
+                }
+            });
         });
 
         card(ui, p, "Built-in editor services", |ui| {
