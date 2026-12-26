@@ -154,6 +154,92 @@ pub fn worktree_diff(repo: &Path, path: Option<&str>) -> Result<DiffResult, GitE
     Ok(result)
 }
 
+/// Read-only branch comparison metadata: the upstream of the checked-out
+/// branch (when one is configured), its merge-base with `HEAD`, and the list
+/// of local branches that can be picked as a base.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchBaseInfo {
+    pub upstream: Option<String>,
+    pub merge_base: Option<String>,
+    pub branches: Vec<String>,
+}
+
+fn valid_revision(revision: &str) -> Result<&str, GitError> {
+    let revision = revision.trim();
+    if revision.is_empty() {
+        return Err(GitError::Failed("branch base is empty".into()));
+    }
+    if revision.starts_with('-')
+        || revision
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(GitError::Failed("branch base is invalid".into()));
+    }
+    Ok(revision)
+}
+
+/// Computes the merge-base of two revisions. Returns `None` when the history
+/// is unrelated or either revision is missing.
+pub fn merge_base(repo: &Path, left: &str, right: &str) -> Result<Option<String>, GitError> {
+    let left = valid_revision(left)?;
+    let right = valid_revision(right)?;
+    let args = vec![
+        "merge-base".to_string(),
+        left.to_string(),
+        right.to_string(),
+    ];
+    match run_args(repo, &args, None, DEFAULT_CAPTURE_BYTES) {
+        Ok(captured) => {
+            let text = String::from_utf8_lossy(&captured.stdout).trim().to_string();
+            Ok((!text.is_empty()).then_some(text))
+        }
+        Err(GitError::Failed(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Detects the checked-out branch's upstream and lists local branches.
+pub fn branch_base_info(repo: &Path) -> Result<BranchBaseInfo, GitError> {
+    let branches = crate::repo::branches(repo)?;
+    let upstream = {
+        let args = vec![
+            "rev-parse".to_string(),
+            "--abbrev-ref".into(),
+            "--symbolic-full-name".into(),
+            "@{upstream}".into(),
+        ];
+        match run_args(repo, &args, None, DEFAULT_CAPTURE_BYTES) {
+            Ok(captured) => {
+                let name = String::from_utf8_lossy(&captured.stdout).trim().to_string();
+                (!name.is_empty()).then_some(name)
+            }
+            Err(_) => None,
+        }
+    };
+    let merge_base = match upstream.as_deref() {
+        Some(upstream) => merge_base(repo, upstream, "HEAD")?,
+        None => None,
+    };
+    Ok(BranchBaseInfo {
+        upstream,
+        merge_base,
+        branches,
+    })
+}
+
+/// Read-only diff of the current branch against the merge-base with `base`:
+/// equivalent to `git diff <base>...HEAD`.
+pub fn branch_diff(repo: &Path, base: &str) -> Result<DiffResult, GitError> {
+    let base = valid_revision(base)?;
+    let mut args = diff_command(false, None)?;
+    // Drop the empty `--`-less command shape: replace the staged flag with the
+    // three-dot range. `diff_command(false, None)` never adds `--cached`.
+    args.push(format!("{base}...HEAD"));
+    let captured = run_args(repo, &args, None, DIFF_BYTE_LIMIT)?;
+    Ok(parse_diff_output(&captured))
+}
+
 /// Staged changes (index against `HEAD`). Works on an unborn branch.
 pub fn cached_diff(repo: &Path, path: Option<&str>) -> Result<DiffResult, GitError> {
     let args = diff_command(true, path)?;

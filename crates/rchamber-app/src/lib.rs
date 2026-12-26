@@ -25,8 +25,8 @@ pub use connections::{
     sync_secrets,
 };
 pub use state::{
-    AppModel, BinaryCheckState, BootState, Chat, GitBlob, GitView, PendingPermission, ProbeState,
-    Startup, Toast, now_ms,
+    AppModel, BinaryCheckState, BootState, Chat, GitBlob, GitBranchView, GitView,
+    PendingPermission, ProbeState, Startup, Toast, now_ms,
 };
 pub use workspace::{
     DisplayPrefs, ProjectEntry, ProjectSort, SessionGrouping, WORKSPACE_VERSION, WorkspaceStore,

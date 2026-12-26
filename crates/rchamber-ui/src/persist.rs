@@ -77,6 +77,13 @@ pub struct Settings {
     pub tour_seen_version: Option<u32>,
     #[serde(default)]
     pub opencode_binary: Option<String>,
+    /// Explicit shell path for new terminal tabs; `None` uses the platform
+    /// default. Validated against the available shells before use.
+    #[serde(default)]
+    pub terminal_shell: Option<String>,
+    /// Start new terminal shells as login shells (`-l`, macOS/Linux only).
+    #[serde(default)]
+    pub terminal_login_shell: bool,
     #[serde(skip)]
     pub theme_migrated: bool,
 }
@@ -140,6 +147,8 @@ impl Default for Settings {
             onboarding_last_step: None,
             tour_seen_version: None,
             opencode_binary: None,
+            terminal_shell: None,
+            terminal_login_shell: false,
             theme_migrated: false,
         }
     }
@@ -688,6 +697,26 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert_eq!(std::fs::read(&moved[0]).unwrap(), sealed);
         let _ = rchamber_app::vault::take_notices();
+    }
+
+    #[test]
+    fn terminal_shell_settings_default_off_and_round_trip() {
+        let fresh = Settings::default();
+        assert_eq!(fresh.terminal_shell, None);
+        assert!(!fresh.terminal_login_shell);
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.terminal_shell, None);
+        assert!(!legacy.terminal_login_shell);
+
+        let settings = Settings {
+            terminal_shell: Some("/bin/zsh".into()),
+            terminal_login_shell: true,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.terminal_shell.as_deref(), Some("/bin/zsh"));
+        assert!(back.terminal_login_shell);
     }
 
     #[test]

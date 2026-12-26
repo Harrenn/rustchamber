@@ -3,17 +3,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Id, Key, Modifiers, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Id, Key, Layout,
+    Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+use rchamber_app::attachments::{self, AttachmentItem};
+use rchamber_term::TerminalOptions;
 use rchamber_term::{Cell, Color};
 
 use crate::app::RustChamber;
 use crate::icons::Icon;
 use crate::surfaces;
 use crate::theme::{self, Palette};
+use crate::widgets;
 const FONT_SIZE: f32 = 12.0;
 const TAB_LABEL_MAX_CHARS: usize = 24;
+const ATTACH_NAME: &str = "terminal-output.txt";
+const ATTACH_PROVENANCE: &str = "Terminal output";
+const TRUNCATED_NOTICE: &str = "\n… truncated (terminal selection exceeded 48 KB)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Selection {
@@ -29,10 +35,17 @@ struct Tab {
     selection: Option<Selection>,
     focus: bool,
     paste_pending: bool,
+    /// Launch options captured when the tab was created; changes in Settings
+    /// apply to new tabs only.
+    options: TerminalOptions,
+    /// Dev-server URLs detected in this tab's output.
+    urls: Vec<String>,
+    /// Set by the header button, context menu or keyboard shortcut.
+    pending_attach: bool,
 }
 
 impl Tab {
-    fn new(id: u64, title: String) -> Self {
+    fn new(id: u64, title: String, options: TerminalOptions) -> Self {
         Self {
             id,
             title,
@@ -41,6 +54,9 @@ impl Tab {
             selection: None,
             focus: false,
             paste_pending: false,
+            options,
+            urls: Vec::new(),
+            pending_attach: false,
         }
     }
 
@@ -83,6 +99,9 @@ struct TerminalState {
     rename_focus: bool,
     cwd: String,
     close_panel: bool,
+    /// Latest settings snapshot; read by `new_tab` so only new tabs change.
+    options: TerminalOptions,
+    notice: Option<String>,
 }
 
 impl Default for TerminalState {
@@ -95,6 +114,8 @@ impl Default for TerminalState {
             rename_focus: false,
             cwd: String::new(),
             close_panel: false,
+            options: TerminalOptions::default(),
+            notice: None,
         }
     }
 }
@@ -112,8 +133,11 @@ impl TerminalState {
     fn new_tab(&mut self) {
         let number = self.next_id;
         self.next_id += 1;
-        self.tabs
-            .push(Tab::new(number, format!("Terminal {number}")));
+        self.tabs.push(Tab::new(
+            number,
+            format!("Terminal {number}"),
+            self.options.clone(),
+        ));
         self.active = self.tabs.len() - 1;
         self.tabs[self.active].focus = true;
     }
@@ -157,6 +181,7 @@ impl TerminalState {
             tab.terminal = None;
             tab.error = None;
             tab.selection = None;
+            tab.urls.clear();
             tab.focus = true;
         }
     }
@@ -192,6 +217,7 @@ impl TerminalState {
             };
             let before = terminal.emulator.history_len();
             let changed = terminal.pump();
+            tab.urls = terminal.detected_urls().to_vec();
             let after = terminal.emulator.history_len();
             if after > before {
                 let shift = after - before;
@@ -341,6 +367,125 @@ impl TerminalState {
         toggle_expanded
     }
 
+    /// Slim chip strip under the panel header: attaches the terminal selection
+    /// to the chat composer and offers dev-server URL actions detected in the
+    /// active tab's output.
+    fn action_bar(&mut self, ui: &mut Ui, p: &Palette, remote: bool) {
+        let index = self.active.min(self.tabs.len().saturating_sub(1));
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let has_selection = tab.selected_text().is_some();
+        let latest_url = tab.urls.last().cloned();
+        let height = if latest_url.is_some() { 60.0 } else { 32.0 };
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, p.bg_soft);
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - theme::HAIRLINE * 0.5,
+            Stroke::new(theme::HAIRLINE, p.border),
+        );
+        let mut attach_clicked = false;
+        let mut copy_url: Option<String> = None;
+        let mut open_url: Option<String> = None;
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
+                    Pos2::new(rect.right() - 8.0, rect.bottom() - 2.0),
+                ))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+        child.horizontal(|ui| {
+            let attach_tip = if has_selection {
+                "Attach the selected terminal output to the chat composer"
+            } else {
+                "Select terminal output first"
+            };
+            let attach = widgets::button_ex(
+                ui,
+                "Attach selection to chat",
+                Some(Icon::MessageSquare),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Xs,
+                has_selection,
+                p,
+            )
+            .on_hover_text(attach_tip);
+            if attach.clicked() && has_selection {
+                attach_clicked = true;
+            }
+        });
+        if let Some(url) = &latest_url {
+            child.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let copy_tip = if remote {
+                        "Remote session: copy the URL and open it on your own machine"
+                    } else {
+                        "Copy URL to clipboard"
+                    };
+                    if widgets::button_ex(
+                        ui,
+                        "Copy URL",
+                        Some(Icon::Copy),
+                        widgets::ButtonVariant::Outline,
+                        widgets::ButtonSize::Xs,
+                        true,
+                        p,
+                    )
+                    .on_hover_text(copy_tip)
+                    .clicked()
+                    {
+                        copy_url = Some(url.clone());
+                    }
+                    if !remote
+                        && widgets::button_ex(
+                            ui,
+                            "Open in browser",
+                            Some(Icon::ArrowUpRight),
+                            widgets::ButtonVariant::Primary,
+                            widgets::ButtonSize::Xs,
+                            true,
+                            p,
+                        )
+                        .on_hover_text(format!("Open in browser: {url}"))
+                        .clicked()
+                    {
+                        open_url = Some(url.clone());
+                    }
+                    if remote {
+                        widgets::truncated(
+                            ui,
+                            "Remote session · copy only",
+                            theme::font(11.0),
+                            p.fg_muted,
+                            140.0,
+                        );
+                    }
+                    let remaining = ui.available_width().max(24.0);
+                    widgets::truncated(ui, url, theme::font_mono(11.0), p.fg_muted, remaining);
+                });
+            });
+        }
+        if attach_clicked && let Some(tab) = self.tabs.get_mut(index) {
+            tab.focus = true;
+            tab.pending_attach = true;
+        }
+        if let Some(url) = copy_url {
+            ui.ctx().copy_text(url);
+        }
+        if let Some(url) = open_url {
+            match open::that_detached(&url) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.notice = Some(format!("Could not open the browser: {error}"));
+                }
+            }
+        }
+    }
+
     fn rename_row(&mut self, ui: &mut Ui, p: &Palette) {
         let Some((id, mut name)) = self.rename.take() else {
             return;
@@ -440,6 +585,15 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let palette = app.palette.clone();
     let cwd = app.workspace_directory();
     let ctx = ui.ctx().clone();
+    let options = TerminalOptions {
+        shell: app.settings.terminal_shell.clone(),
+        login: app.settings.terminal_login_shell,
+    };
+    let remote = app
+        .model
+        .connections
+        .active_connection()
+        .is_some_and(|connection| connection.is_ssh());
     ctx.data_mut(|data| data.insert_temp(Id::unique("terminal-current-directory"), cwd.clone()));
     let handle = TerminalState::handle(&ctx, &cwd);
     let mut state = handle.lock().unwrap_or_else(|error| error.into_inner());
@@ -449,6 +603,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         state.active = 0;
         state.rename = None;
     }
+    state.options = options;
     if state.tabs.is_empty() {
         state.ensure_tab();
     }
@@ -461,8 +616,74 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         app.ui.context_open = false;
         return;
     }
+    state.action_bar(ui, &palette, remote);
     state.pump(&ctx);
+    if let Some(notice) = state.notice.take() {
+        app.model.toast(rchamber_app::ToastKind::Warning, notice);
+    }
     state.view(ui, &palette, &ctx);
+    attach_pending_selection(&mut state, app);
+}
+
+/// Attaches a pending terminal selection request to the active composer. The
+/// selection is capped, labelled with its provenance and never sent on its own.
+fn attach_pending_selection(state: &mut TerminalState, app: &mut RustChamber) {
+    let Some(tab) = state.tabs.get_mut(state.active) else {
+        return;
+    };
+    if !std::mem::take(&mut tab.pending_attach) {
+        return;
+    }
+    let Some(text) = tab.selected_text() else {
+        app.model.toast(
+            rchamber_app::ToastKind::Info,
+            "Select terminal output first.",
+        );
+        return;
+    };
+    let title = tab.title.clone();
+    let key = app.model.active_id().unwrap_or("home").to_string();
+    match terminal_context_attachment(&text, &title) {
+        Ok(item) => {
+            let label = item
+                .file
+                .name
+                .clone()
+                .unwrap_or_else(|| ATTACH_NAME.to_string());
+            app.model.add_attachment(&key, item);
+            app.model.toast(
+                rchamber_app::ToastKind::Success,
+                format!("Attached {label} ({ATTACH_PROVENANCE}) to chat context. It is not sent until you send."),
+            );
+        }
+        Err(error) => app.model.toast(
+            rchamber_app::ToastKind::Error,
+            format!("Could not attach terminal selection: {error}"),
+        ),
+    }
+}
+
+/// Builds a bounded, provenance-labelled attachment from terminal output.
+/// Selections over `MAX_CONTEXT_BYTES` are truncated rather than rejected.
+fn terminal_context_attachment(text: &str, tab_title: &str) -> Result<AttachmentItem, String> {
+    let body = text.trim_end();
+    if body.trim().is_empty() {
+        return Err("the selection is empty".into());
+    }
+    let mut capped = String::new();
+    if body.len() > attachments::MAX_CONTEXT_BYTES {
+        let budget = attachments::MAX_CONTEXT_BYTES.saturating_sub(TRUNCATED_NOTICE.len());
+        let mut end = budget.min(body.len());
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        capped.push_str(&body[..end]);
+        capped.push_str(TRUNCATED_NOTICE);
+    } else {
+        capped.push_str(body);
+    }
+    let description = format!("{ATTACH_PROVENANCE} — {tab_title} (not sent automatically)");
+    attachments::context_attachment(&capped, ATTACH_NAME, &description)
 }
 
 fn render_tab(tab: &mut Tab, ui: &mut Ui, p: &Palette, ctx: &egui::Context, cwd: &str) {
@@ -491,12 +712,13 @@ fn render_tab(tab: &mut Tab, ui: &mut Ui, p: &Palette, ctx: &egui::Context, cwd:
         let wake_ctx = ctx.clone();
         let wake: rchamber_term::Wake =
             Arc::new(move || wake_ctx.request_repaint_after(Duration::from_millis(33)));
-        match rchamber_term::Terminal::spawn_with(
+        match rchamber_term::Terminal::spawn_with_options(
             Path::new(cwd),
             tab.title.clone(),
             columns,
             rows,
             wake,
+            &tab.options,
         ) {
             Ok(terminal) => {
                 tab.terminal = Some(terminal);
@@ -511,6 +733,54 @@ fn render_tab(tab: &mut Tab, ui: &mut Ui, p: &Palette, ctx: &egui::Context, cwd:
 
     let focus_id = Id::unique(("terminal-input", tab.id));
     let response = ui.interact(inner, focus_id, Sense::click_and_drag());
+    {
+        let can_attach = tab.selected_text().is_some();
+        let mut menu_attach = false;
+        let mut menu_copy = false;
+        let mut menu_paste = false;
+        response.context_menu(|ui| {
+            ui.set_min_width(210.0);
+            let shortcut = if cfg!(target_os = "macos") {
+                "⌘⇧A"
+            } else {
+                "Ctrl+Shift+A"
+            };
+            if widgets::menu_item_ex(
+                ui,
+                "Attach selection to chat",
+                Some(Icon::MessageSquare),
+                Some(shortcut),
+                false,
+                can_attach,
+                p,
+            )
+            .clicked()
+            {
+                menu_attach = true;
+                ui.close();
+            }
+            if widgets::menu_item(ui, "Copy", Some(Icon::Copy), None, p).clicked() {
+                menu_copy = true;
+                ui.close();
+            }
+            if widgets::menu_item(ui, "Paste", Some(Icon::Paperclip), None, p).clicked() {
+                menu_paste = true;
+                ui.close();
+            }
+        });
+        if menu_attach {
+            tab.pending_attach = true;
+            tab.focus = true;
+        }
+        if menu_copy && let Some(text) = tab.copy_text() {
+            ctx.copy_text(text);
+        }
+        if menu_paste {
+            tab.paste_pending = true;
+            tab.focus = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+    }
     if tab.focus {
         response.request_focus();
         tab.focus = false;
@@ -891,6 +1161,10 @@ fn handle_input(ui: &mut Ui, tab: &mut Tab, focused: bool) {
                 ..
             } => {
                 if !focused {
+                    continue;
+                }
+                if *key == Key::A && modifiers.command && modifiers.shift {
+                    tab.pending_attach = true;
                     continue;
                 }
                 if let Some(encoded) =
@@ -1347,6 +1621,110 @@ mod tests {
     }
 
     #[test]
+    fn terminal_selection_attachment_is_capped_labelled_and_never_empty() {
+        assert!(terminal_context_attachment("   \n", "Terminal 1").is_err());
+        let small =
+            terminal_context_attachment("server listening on 3000\n", "Terminal 1").unwrap();
+        assert_eq!(small.size, "server listening on 3000".len() as u64);
+        assert_eq!(small.file.name.as_deref(), Some(ATTACH_NAME));
+        let description = small.file.description.clone().unwrap_or_default();
+        assert!(description.contains("Terminal output"), "{description}");
+        assert!(description.contains("Terminal 1"), "{description}");
+        assert!(
+            description.contains("not sent automatically"),
+            "{description}"
+        );
+
+        let huge = format!(
+            "{}é{}",
+            "a".repeat(attachments::MAX_CONTEXT_BYTES - 10),
+            "b".repeat(2000)
+        );
+        let capped = terminal_context_attachment(&huge, "Terminal 2").unwrap();
+        assert!(capped.size as usize <= attachments::MAX_CONTEXT_BYTES);
+        assert!(capped.size as usize > attachments::MAX_CONTEXT_BYTES - 128);
+        let detail = capped.file.description.clone().unwrap_or_default();
+        assert!(detail.contains("Terminal output"));
+    }
+
+    #[test]
+    fn action_bar_renders_url_chips_and_limits_remote_to_copy() {
+        fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect_text(item, out);
+                    }
+                }
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                _ => {}
+            }
+        }
+        let p = Palette::dark();
+        for remote in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut state = TerminalState::default();
+            state.ensure_tab();
+            state.tabs[0].urls = vec!["http://localhost:5173/".into()];
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 200.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(340.0);
+                state.action_bar(ui, &p, remote);
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            assert!(
+                texts.iter().any(|text| text == "Attach selection to chat"),
+                "attach chip missing: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text == "Copy URL"),
+                "copy chip missing: {texts:?}"
+            );
+            if remote {
+                assert!(
+                    !texts.iter().any(|text| text == "Open in browser"),
+                    "remote sessions must not offer Open in browser: {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|text| text.contains("Remote session")),
+                    "remote note missing: {texts:?}"
+                );
+            } else {
+                assert!(
+                    texts.iter().any(|text| text == "Open in browser"),
+                    "open chip missing: {texts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_tabs_keep_the_options_they_were_created_with() {
+        let mut state = TerminalState {
+            options: TerminalOptions {
+                shell: Some("/bin/zsh".into()),
+                login: true,
+            },
+            ..TerminalState::default()
+        };
+        state.ensure_tab();
+        assert_eq!(state.tabs[0].options.shell.as_deref(), Some("/bin/zsh"));
+        state.options = TerminalOptions::default();
+        state.new_tab();
+        assert_eq!(state.tabs[1].options.shell, None);
+        assert!(!state.tabs[1].options.login);
+        assert_eq!(state.tabs[0].options.shell.as_deref(), Some("/bin/zsh"));
+    }
+
+    #[test]
     fn single_terminal_tab_uses_the_standard_panel_header() {
         let mut state = TerminalState::default();
         state.ensure_tab();
@@ -1374,7 +1752,7 @@ mod tests {
         terminal
             .emulator
             .feed(b"\x1b[31mhello\x1b[0m\r\n\x1b[?1049halternate\x1b[?1049l");
-        let mut tab = Tab::new(1, "test".into());
+        let mut tab = Tab::new(1, "test".into(), TerminalOptions::default());
         tab.terminal = Some(terminal);
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);

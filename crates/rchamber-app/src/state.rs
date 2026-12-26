@@ -448,10 +448,31 @@ impl BootState {
     }
 }
 
+/// Read-only branch comparison view (`git diff <base>...HEAD`).
+#[derive(Clone, Debug, Default)]
+pub struct GitBranchView {
+    /// Upstream of the checked-out branch, when configured.
+    pub upstream: Option<String>,
+    pub merge_base: Option<String>,
+    /// Base revision used for the loaded diff (also used for blob specs).
+    pub base: Option<String>,
+    /// Human label for the base ("origin/main" or the picked branch).
+    pub label: Option<String>,
+    pub branches: Vec<String>,
+    pub files: Vec<rchamber_git::NativeFileDiff>,
+    pub truncated: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    request_id: u64,
+    applied_request: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GitView {
     pub workspace: String,
     pub root: Option<String>,
+    pub branch: GitBranchView,
     pub status: Option<rchamber_git::Status>,
     pub unstaged: Vec<rchamber_git::NativeFileDiff>,
     pub staged: Vec<rchamber_git::NativeFileDiff>,
@@ -1047,7 +1068,78 @@ impl AppModel {
                 spec,
                 result,
             } => self.apply_git_blob(workspace, request_id, spec, result),
+            BackendEvent::GitBranchLoaded {
+                workspace,
+                request_id,
+                upstream,
+                merge_base,
+                branches,
+                base,
+                label,
+                files,
+                truncated,
+                error,
+            } => self.apply_git_branch_loaded(
+                workspace, request_id, upstream, merge_base, branches, base, label, files,
+                truncated, error,
+            ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_git_branch_loaded(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        upstream: Option<String>,
+        merge_base: Option<String>,
+        branches: Vec<String>,
+        base: Option<String>,
+        label: Option<String>,
+        files: Vec<rchamber_git::NativeFileDiff>,
+        truncated: bool,
+        error: Option<String>,
+    ) {
+        if workspace != self.git.workspace || request_id != self.git.branch.request_id {
+            return;
+        }
+        let previous_base = self.git.branch.base.clone();
+        self.git.branch.applied_request = request_id;
+        self.git.branch.upstream = upstream;
+        self.git.branch.merge_base = merge_base;
+        self.git.branch.branches = branches;
+        self.git.branch.base = base;
+        self.git.branch.label = label;
+        self.git.branch.files = files;
+        self.git.branch.truncated = truncated;
+        self.git.branch.error = error;
+        self.git.branch.loaded = true;
+        self.git.branch.loading = false;
+        if self.git.branch.base != previous_base {
+            // A different base changes the meaning of cached blobs and line
+            // selections for branch entries.
+            self.git.blobs.clear();
+            self.git.revision = self.git.revision.wrapping_add(1);
+        }
+    }
+
+    /// Allocates the request stamp for a read-only branch comparison.
+    pub fn git_request_branch(&mut self, workspace: &str, base: Option<&str>) -> u64 {
+        self.git_sync_workspace(workspace);
+        self.git.branch.request_id = self
+            .git
+            .branch
+            .request_id
+            .max(self.git.branch.applied_request)
+            + 1;
+        let request_id = self.git.branch.request_id;
+        self.git.branch.loading = true;
+        self.git.branch.loaded = false;
+        // Remember which base is in flight so the UI can show it as selected.
+        if let Some(base) = base {
+            self.git.branch.label = Some(base.to_string());
+        }
+        request_id
     }
 
     fn apply_git_loaded(
@@ -2677,6 +2769,115 @@ mod tests {
             },
             staged: rchamber_git::DiffResult::default(),
         }
+    }
+
+    #[test]
+    fn branch_events_are_stamped_and_a_new_base_resets_cached_blobs() {
+        let mut model = AppModel::default();
+        let request = model.git_request_branch("/repo", None);
+        assert!(model.git.branch.loading);
+        assert!(!model.git.branch.loaded);
+        let file = native_diff("src/b.txt", 1);
+
+        // A response for another workspace or an older request is discarded.
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/other".into(),
+            request_id: request,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into()],
+            base: Some("abc".into()),
+            label: Some("origin/main".into()),
+            files: vec![file.clone()],
+            truncated: false,
+            error: None,
+        });
+        assert!(model.git.branch.loading);
+        assert!(model.git.branch.files.is_empty());
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: request + 99,
+            upstream: None,
+            merge_base: None,
+            branches: Vec::new(),
+            base: None,
+            label: None,
+            files: Vec::new(),
+            truncated: false,
+            error: None,
+        });
+        assert!(model.git.branch.loading);
+
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: request,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into(), "feature".into()],
+            base: Some("abc".into()),
+            label: Some("origin/main".into()),
+            files: vec![file.clone()],
+            truncated: false,
+            error: None,
+        });
+        assert!(model.git.branch.loaded);
+        assert!(!model.git.branch.loading);
+        assert_eq!(model.git.branch.base.as_deref(), Some("abc"));
+        assert_eq!(model.git.branch.label.as_deref(), Some("origin/main"));
+        assert_eq!(model.git.branch.files.len(), 1);
+        let revision = model.git.revision;
+
+        // Picking a different base invalidates cached blobs and revisions.
+        model
+            .git
+            .blobs
+            .insert("abc:src/b.txt".into(), GitBlob::Ready(vec![1, 2]));
+        let picked = model.git_request_branch("/repo", Some("main"));
+        assert_eq!(model.git.branch.label.as_deref(), Some("main"));
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: picked,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into(), "feature".into()],
+            base: Some("main".into()),
+            label: Some("main".into()),
+            files: vec![file],
+            truncated: false,
+            error: None,
+        });
+        assert_eq!(model.git.branch.base.as_deref(), Some("main"));
+        assert!(model.git.blobs.is_empty());
+        assert_eq!(model.git.revision, revision.wrapping_add(1));
+
+        // Reloading the same base keeps blobs.
+        model
+            .git
+            .blobs
+            .insert("main:src/b.txt".into(), GitBlob::Ready(vec![3]));
+        let again = model.git_request_branch("/repo", Some("main"));
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: again,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into()],
+            base: Some("main".into()),
+            label: Some("main".into()),
+            files: Vec::new(),
+            truncated: false,
+            error: Some("base is missing".into()),
+        });
+        assert!(model.git.blobs.contains_key("main:src/b.txt"));
+        assert_eq!(model.git.branch.error.as_deref(), Some("base is missing"));
+        assert!(model.git.branch.loaded);
+
+        // Switching workspace resets the branch view.
+        model.git_sync_workspace("/elsewhere");
+        assert!(!model.git.branch.loaded);
+        assert!(model.git.branch.files.is_empty());
+        assert_eq!(model.git.branch.base, None);
+        assert_eq!(model.git.branch.request_id, 0);
     }
 
     #[test]
