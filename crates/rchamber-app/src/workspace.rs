@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const WORKSPACE_VERSION: u32 = 4;
+pub const WORKSPACE_VERSION: u32 = 5;
 
 /// Shared key format for reviewed files: one set per workspace root and scope
 /// fingerprint, so switching scope or workspace starts from an empty set and
@@ -128,6 +128,9 @@ pub struct WorkspaceStore {
     /// deterministic files on disk.
     #[serde(default)]
     pub reviewed_files: std::collections::BTreeMap<String, Vec<String>>,
+    /// Git identity profile id assigned to each repository root path.
+    #[serde(default)]
+    pub git_identities: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for WorkspaceStore {
@@ -147,11 +150,28 @@ impl Default for WorkspaceStore {
             unread_sessions: HashSet::new(),
             pinned_lists: Vec::new(),
             reviewed_files: std::collections::BTreeMap::new(),
+            git_identities: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl WorkspaceStore {
+    /// Returns the assigned Git identity profile id for a repository root.
+    pub fn git_identity_for(&self, root: &str) -> Option<&str> {
+        self.git_identities.get(root).map(String::as_str)
+    }
+
+    pub fn set_git_identity(&mut self, root: &str, profile_id: Option<&str>) {
+        match profile_id.filter(|value| !value.trim().is_empty()) {
+            Some(id) => {
+                self.git_identities.insert(root.to_string(), id.to_string());
+            }
+            None => {
+                self.git_identities.remove(root);
+            }
+        }
+    }
+
     fn config_dir() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("RCHAMBER_CONFIG_DIR").filter(|value| !value.is_empty())
         {
@@ -959,6 +979,9 @@ fn migrate(store: &mut WorkspaceStore, from_version: u32) {
         store.pinned_lists.clear();
         store.reviewed_files.clear();
     }
+    if from_version < 5 {
+        store.git_identities.clear();
+    }
     store.reviewed_files.retain(|_, paths| {
         paths.sort();
         paths.dedup();
@@ -1629,7 +1652,7 @@ mod tests {
         }"#;
         std::fs::write(&path, fixture).unwrap();
         let store = WorkspaceStore::load_from(&path);
-        assert_eq!(store.version, 4);
+        assert_eq!(store.version, WORKSPACE_VERSION);
         assert!(store.is_marked_unread("ses_9"));
         assert_eq!(store.pinned_lists.len(), 2);
         assert_eq!(store.pinned_lists[0].name, "Focus");
@@ -1639,6 +1662,21 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].1, vec!["ses_1"]);
         assert!(store.reviewed_files.is_empty());
+    }
+
+    #[test]
+    fn git_identity_assignments_roundtrip_and_clear() {
+        let mut store = WorkspaceStore::default();
+        store.set_git_identity("/tmp/repo", Some("identity-1"));
+        assert_eq!(store.git_identity_for("/tmp/repo"), Some("identity-1"));
+        let text = serde_json::to_string(&store).unwrap();
+        let restored: WorkspaceStore = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.git_identity_for("/tmp/repo"), Some("identity-1"));
+        store.set_git_identity("/tmp/repo", None);
+        assert_eq!(store.git_identity_for("/tmp/repo"), None);
+        let legacy = r#"{"version":4,"projects":[]}"#;
+        let parsed: WorkspaceStore = serde_json::from_str(legacy).unwrap();
+        assert!(accept_version(parsed).is_some());
     }
 
     #[test]

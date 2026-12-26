@@ -521,6 +521,36 @@ pub struct GitView {
     blob_seq: u64,
 }
 
+/// Latest one-shot commit message draft result, keyed by request id.
+#[derive(Clone, Debug, Default)]
+pub struct CommitDraftView {
+    pub workspace: String,
+    pub request_id: u64,
+    pub pending: bool,
+    pub model: Option<ModelRef>,
+    pub truncated: bool,
+    pub result: Option<Result<crate::commit_message::CommitDraft, String>>,
+}
+
+/// GitHub pull-request card state for the Git panel. The last successful
+/// result stays visible when a refresh fails so the card can show
+/// "Unknown / last checked" instead of dropping data.
+#[derive(Clone, Debug, Default)]
+pub struct GitHubView {
+    pub workspace: String,
+    pub branch: String,
+    pub pull: Option<crate::github::PullStatus>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub checked_at_ms: Option<i64>,
+    pub request_id: u64,
+    pub applied_request: u64,
+    pub test_request_id: u64,
+    pub test_result: Option<Result<String, String>>,
+    pub create_result: Option<(u64, Result<crate::github::PullStatus, String>)>,
+}
+
 pub struct AppModel {
     pub connection: Connection,
     pub connection_detail: Option<String>,
@@ -544,6 +574,8 @@ pub struct AppModel {
     pub attachments: HashMap<String, Vec<AttachmentItem>>,
     pub vcs: Option<VcsInfo>,
     pub git: GitView,
+    pub commit_draft: CommitDraftView,
+    pub github: GitHubView,
     pub workspace: Option<String>,
     pub active: Option<Chat>,
     /// Pending permission requests keyed by request id across every session.
@@ -601,6 +633,8 @@ impl Default for AppModel {
             attachments: HashMap::new(),
             vcs: None,
             git: GitView::default(),
+            commit_draft: CommitDraftView::default(),
+            github: GitHubView::default(),
             workspace: None,
             active: None,
             pending_permissions: BTreeMap::new(),
@@ -1178,6 +1212,80 @@ impl AppModel {
                 workspace, request_id, upstream, merge_base, branches, base, label, files,
                 truncated, error,
             ),
+            BackendEvent::CommitMessageDrafted {
+                workspace,
+                request_id,
+                result,
+                model,
+                truncated,
+            } => {
+                self.commit_draft = CommitDraftView {
+                    workspace,
+                    request_id,
+                    pending: false,
+                    model,
+                    truncated,
+                    result: Some(result),
+                };
+            }
+            BackendEvent::GitHubConnectionTested { request_id, result } => {
+                self.github.test_request_id = request_id;
+                self.github.test_result = Some(result);
+            }
+            BackendEvent::GitHubPrLoaded {
+                workspace,
+                request_id,
+                branch,
+                result,
+                checked_at_ms,
+            } => {
+                if request_id >= self.github.applied_request {
+                    self.github.applied_request = request_id;
+                    self.github.loading = false;
+                    self.github.workspace = workspace;
+                    self.github.branch = branch;
+                    self.github.checked_at_ms = Some(checked_at_ms);
+                    match result {
+                        Ok(pull) => {
+                            self.github.pull = pull;
+                            self.github.error = None;
+                            self.github.loaded = true;
+                        }
+                        Err(error) => {
+                            // Keep the last-known pull request so the card can
+                            // show "Unknown / last checked" while offline.
+                            self.github.error = Some(error);
+                            self.github.loaded = true;
+                        }
+                    }
+                }
+            }
+            BackendEvent::GitHubPrCreated {
+                workspace,
+                request_id,
+                branch,
+                result,
+            } => match result {
+                Ok(pull) => {
+                    self.github.workspace = workspace;
+                    self.github.branch = branch;
+                    self.github.pull = Some(pull.clone());
+                    self.github.loaded = true;
+                    self.github.loading = false;
+                    self.github.error = None;
+                    self.github.checked_at_ms = Some(now_ms() as i64);
+                    self.github.applied_request = self.github.applied_request.max(request_id);
+                    let number = pull.number;
+                    self.github.create_result = Some((request_id, Ok(pull)));
+                    self.toast(
+                        ToastKind::Success,
+                        format!("Created pull request #{number}"),
+                    );
+                }
+                Err(error) => {
+                    self.github.create_result = Some((request_id, Err(error)));
+                }
+            },
         }
     }
 
@@ -2478,6 +2586,33 @@ impl AppModel {
                     ToastKind::Error,
                     format!("Could not attach extension context: {message}."),
                 );
+            }
+        }
+    }
+
+    /// Attaches bounded context text (Git conflicts, failed checks, review
+    /// comments) to the active session composer, or the home composer when no
+    /// session is open. Uses the same 48 KiB / provenance rules as viewer
+    /// selections and never sends the message automatically.
+    pub fn attach_context(&mut self, text: &str, name: &str, description: &str) -> bool {
+        match crate::attachments::context_attachment(text, name, description) {
+            Ok(item) => {
+                let key = self.active_id().unwrap_or("home").to_string();
+                let label = item.file.name.clone().unwrap_or_else(|| name.to_string());
+                self.add_attachment(&key, item);
+                self.toast(
+                    ToastKind::Info,
+                    format!("Attached {label} to chat context."),
+                );
+                true
+            }
+            Err(error) => {
+                let message = error.trim_end_matches('.').to_string();
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not attach context: {message}."),
+                );
+                false
             }
         }
     }

@@ -4434,6 +4434,8 @@ dependencies = [
 name = "rchamber-git"
 version = "0.4.0"
 dependencies = [
+ "directories",
+ "rusqlite",
  "serde",
  "sha2",
  "tempfile",

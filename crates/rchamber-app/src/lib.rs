@@ -1,10 +1,12 @@
 pub mod action;
 pub mod attachments;
 pub mod backend;
+pub mod commit_message;
 pub mod connections;
 pub mod extensions;
 pub mod files;
 pub mod format;
+pub mod github;
 pub mod live;
 pub mod oneshot;
 pub mod search;
@@ -19,6 +21,10 @@ pub use action::{
     TrackedProject,
 };
 pub use backend::{ActionSink, Backend, Wake};
+pub use commit_message::{
+    CommitDraft, MAX_STAGED_DIFF_BYTES, ModelSource, ResolvedModel, parse_commit_draft,
+    resolve_helper_model,
+};
 pub use connections::{
     CONNECTIONS_VERSION, ConnectionDraft, ConnectionKind, ConnectionSecrets, ConnectionsStore,
     LEGACY_SETTINGS_SECRET_ACCOUNT, LOCAL_SERVER_KEY, LegacySettingsSecretOutcome, SavedConnection,
@@ -31,13 +37,18 @@ pub use files::{
     ContentHit, ContentSearchOptions, ContentSearchOutcome, FileOpDone, FileTreeOp, IgnoreRules,
     apply_file_op, resolve_in_root, search_contents, validate_entry_name,
 };
+pub use github::{
+    ChecksSummary, ContextText, CreatePullRequest, GitHubClient, GitHubError, GitHubRepo,
+    HttpTransport, PullStatus, ReviewComment, build_failed_checks_context,
+    build_review_comments_context, parse_github_remote,
+};
 pub use search::{
     IndexedMessage, IndexedSession, SearchHit, SearchIndexStatus, SearchScope, SearchStore,
     default_search_path, extract_indexed_messages, snippet_around,
 };
 pub use state::{
-    AppModel, BinaryCheckState, BootState, Chat, GitBlob, GitBranchView, GitView,
-    PendingPermission, ProbeState, Startup, Toast, now_ms,
+    AppModel, BinaryCheckState, BootState, Chat, CommitDraftView, GitBlob, GitBranchView,
+    GitHubView, GitView, PendingPermission, ProbeState, Startup, Toast, now_ms,
 };
 pub use workspace::{
     DisplayPrefs, PinnedList, ProjectEntry, ProjectSort, SessionGrouping, WORKSPACE_VERSION,

@@ -101,6 +101,7 @@ enum Section {
     Desktop,
     Transfer,
     Editor,
+    Git,
 }
 
 impl Section {
@@ -122,6 +123,7 @@ impl Section {
             Section::Desktop => Icon::MessageSquare,
             Section::Transfer => Icon::FolderInput,
             Section::Editor => Icon::Pencil,
+            Section::Git => Icon::Branch,
         }
     }
 }
@@ -139,6 +141,7 @@ fn nav_title(section: Section) -> &'static str {
         Section::Desktop => "Desktop Integration",
         Section::Transfer => "Import & Export",
         Section::Editor => "Editor",
+        Section::Git => "Git & GitHub",
         _ => "",
     }
 }
@@ -170,7 +173,7 @@ pub struct Page {
     keywords: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 16] = [
+pub static PAGES: [Page; 17] = [
     Page {
         section: Section::General,
         label: "General",
@@ -446,6 +449,36 @@ pub static PAGES: [Page; 16] = [
             "rebuild",
         ],
     },
+    Page {
+        section: Section::Git,
+        label: "Git & GitHub",
+        description: "Identity profiles, commit signing, gitmoji, helper model and GitHub tokens.",
+        group: Group::Workspace,
+        keywords: &[
+            "git",
+            "github",
+            "identity",
+            "identities",
+            "profile",
+            "name",
+            "email",
+            "signing",
+            "gpgsign",
+            "commit",
+            "gitmoji",
+            "emoji",
+            "housekeeping",
+            "helper",
+            "model",
+            "token",
+            "pat",
+            "credential",
+            "credential helper",
+            "pull request",
+            "pr",
+            "remote",
+        ],
+    },
 ];
 
 pub fn open_page(ctx: &egui::Context, index: usize) {
@@ -493,6 +526,7 @@ fn nav_rank(section: Section) -> u8 {
         Section::Desktop => 13,
         Section::Transfer => 5,
         Section::Editor => 7,
+        Section::Git => 8,
     }
 }
 
@@ -865,6 +899,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Desktop => crate::settings_desktop::show(ui, app, &p),
                         Section::Transfer => crate::settings_transfer::show(ui, app, &p),
                         Section::Editor => crate::settings_editor::show(ui, app, &p),
+                        Section::Git => crate::settings_git::show(ui, app, &p),
                     });
                 });
 
@@ -5265,7 +5300,7 @@ mod tests {
 
     #[test]
     fn compute_lands_after_appearance_without_shifting_extensions() {
-        assert_eq!(PAGES.len(), 16);
+        assert_eq!(PAGES.len(), 17);
         assert_eq!(PAGES[5].section, Section::Extensions);
         assert!(PAGES.iter().any(|page| page.section == Section::Compute));
         let order: Vec<Section> = nav_pages(Group::General)

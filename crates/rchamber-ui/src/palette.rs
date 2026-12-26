@@ -2016,6 +2016,10 @@ fn validate_checkout(
     Ok(())
 }
 
+pub(crate) fn invalidate_branch_cache(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_temp::<BranchCache>(Id::unique("palette/branch-cache")));
+}
+
 fn checkout_branch(app: &mut RustChamber, ctx: &egui::Context, root: &Path, branch: &str) {
     let status = match rchamber_git::status(root) {
         Ok(status) => status,
@@ -2027,23 +2031,25 @@ fn checkout_branch(app: &mut RustChamber, ctx: &egui::Context, root: &Path, bran
     };
     let known = rchamber_git::branches(root).unwrap_or_default();
     match validate_checkout(&status, &known, branch) {
-        Ok(()) => match rchamber_git::checkout(root, branch) {
-            Ok(()) => {
-                ctx.data_mut(|data| {
-                    data.remove_temp::<BranchCache>(Id::unique("palette/branch-cache"))
-                });
-                crate::surfaces::git::mark_hidden(ctx);
+        Ok(()) => match crate::surfaces::git::request_switch(ctx, root, branch, None) {
+            Ok(crate::surfaces::git::SwitchResult::Switched) => {
+                invalidate_branch_cache(ctx);
                 app.model
                     .toast(ToastKind::Success, format!("Checked out {branch}"));
             }
+            Ok(crate::surfaces::git::SwitchResult::NeedsPrompt) => {}
             Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
         },
         Err(CheckoutBlock::AlreadyCurrent) => app
             .model
             .toast(ToastKind::Info, format!("Already on branch {branch}")),
-        Err(CheckoutBlock::Dirty) => app
-            .model
-            .toast(ToastKind::Warning, CheckoutBlock::Dirty.message()),
+        Err(CheckoutBlock::Dirty) => {
+            // The dirty-switch modal offers Commit and switch / Stash and
+            // switch / Cancel instead of silently refusing.
+            if let Err(error) = crate::surfaces::git::request_switch(ctx, root, branch, None) {
+                app.model.toast(ToastKind::Error, format!("Git: {error}"));
+            }
+        }
         Err(block) => app.model.toast(ToastKind::Error, block.message()),
     }
     ctx.request_repaint();

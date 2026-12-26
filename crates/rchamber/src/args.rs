@@ -5,6 +5,7 @@ use rchamber_ext::{parse_install_link, parse_session_link};
 pub const IMPORT_USAGE: &str = "usage: rchamber import <path> [--apply] [--replace] [--merge] [--include-drafts] [--copy-snippets] [--keep-missing] [--json]";
 pub const EXPORT_USAGE: &str = "usage: rchamber export <dir> [--json]";
 pub const AUDIT_USAGE: &str = "usage: rchamber audit <verify [--json] | path>";
+pub const CREDENTIAL_HELPER_USAGE: &str = "usage: rchamber credential-helper <get|store|erase>";
 
 pub const HELP: &str = "\
 RustChamber - native workspace for OpenCode agents
@@ -16,6 +17,7 @@ Usage:
   rchamber export <dir> [--json]
   rchamber audit verify [--json]
   rchamber audit path
+  rchamber credential-helper <get|store|erase>
   rchamber --version
   rchamber --help
 
@@ -44,6 +46,9 @@ Audit options (no window is opened):
   verify                Check audit hashes, sequence continuity and head checkpoint
   path                  Print the audit log directory
   --json                Print the verify result as JSON on stdout
+
+Credential helper (no window is opened; repo-local opt-in only):
+  get | store | erase   Git credential-helper protocol for the GitHub token in the OS keychain
 
 Links:
   rchamber://session/<id>                      Open a session
@@ -116,6 +121,7 @@ pub enum Command {
     Import(ImportArgs),
     Export(ExportArgs),
     Audit(AuditCommand),
+    CredentialHelper(String),
     Launch(LaunchArgs),
 }
 
@@ -128,6 +134,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "import" => return parse_import(&args[1..]),
             "export" => return parse_export(&args[1..]),
             "audit" => return parse_audit(&args[1..]),
+            "credential-helper" => return parse_credential_helper(&args[1..]),
             "ext" => {
                 if args.get(1).is_some_and(|arg| arg == "check") {
                     let Some(path) = args.get(2) else {
@@ -370,6 +377,28 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
             Ok(Command::Audit(AuditCommand::Path))
         }
         other => Err(format!("Unknown audit command \"{other}\". {AUDIT_USAGE}")),
+    }
+}
+
+fn parse_credential_helper(args: &[String]) -> Result<Command, String> {
+    let Some(action) = args.first() else {
+        return Err(CREDENTIAL_HELPER_USAGE.to_string());
+    };
+    match action.as_str() {
+        "--help" | "-h" => Ok(Command::Help),
+        "--version" | "-V" => Ok(Command::Version),
+        "get" | "store" | "erase" => {
+            if args.len() > 1 {
+                return Err(format!(
+                    "Unknown argument \"{}\" for 'rchamber credential-helper'. {CREDENTIAL_HELPER_USAGE}",
+                    args[1]
+                ));
+            }
+            Ok(Command::CredentialHelper(action.clone()))
+        }
+        other => Err(format!(
+            "Unknown credential helper action \"{other}\". {CREDENTIAL_HELPER_USAGE}"
+        )),
     }
 }
 
@@ -665,5 +694,26 @@ mod tests {
         assert!(HELP.contains("rchamber export <dir>"));
         assert!(HELP.contains("--copy-snippets"));
         assert!(HELP.contains("--replace"));
+    }
+
+    #[test]
+    fn parses_credential_helper_actions() {
+        for action in ["get", "store", "erase"] {
+            assert_eq!(
+                parse_args(&["credential-helper", action]),
+                Ok(Command::CredentialHelper(action.to_string()))
+            );
+        }
+        assert_eq!(
+            parse_args(&["credential-helper", "--help"]),
+            Ok(Command::Help)
+        );
+        assert_eq!(
+            parse_args(&["credential-helper"]),
+            Err(CREDENTIAL_HELPER_USAGE.to_string())
+        );
+        assert!(parse_args(&["credential-helper", "bogus"]).is_err());
+        assert!(parse_args(&["credential-helper", "get", "extra"]).is_err());
+        assert!(HELP.contains("rchamber credential-helper <get|store|erase>"));
     }
 }
