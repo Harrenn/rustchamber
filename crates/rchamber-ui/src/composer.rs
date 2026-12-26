@@ -1092,6 +1092,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                     .history
                     .iter()
                     .rev()
+                    .filter(|v| !v.contains(" · Tool #"))
                     .take(5)
                     .map(|v| v.chars().take(200).collect::<String>())
                     .collect::<Vec<_>>();
@@ -1828,7 +1829,7 @@ fn mode_row(ui: &mut Ui, p: &Palette, name: &str, hint: &str, value: &mut bool) 
     }
 }
 
-fn activity_strip(
+pub(crate) fn activity_strip(
     ui: &mut Ui,
     model: &mut rchamber_app::AppModel,
     p: &Palette,
@@ -1855,126 +1856,68 @@ fn activity_strip(
     }
     let mut dismiss = false;
     let mut approved = false;
-    let mut toggle_view=false;
-    let mut toggle_steer=false;
-    egui::Frame::new().inner_margin(8).show(ui, |ui| {
+    let mut toggle_view = false;
+    let mut toggle_steer = false;
+    egui::Frame::new().inner_margin(6).show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.horizontal_wrapped(|ui| {
-            if let Some(id) = run {
-                ui.strong("Squad");
-                if footer_chip(ui, p, "Stop", None).clicked() {
-                    actions.push(Action::SwarmCancel { run_id: id.clone() });
+            if let Some(a) = activity {
+                let stage = if a.stage.is_empty() {"Squad"} else {a.stage.as_str()};
+                let mut hint = a.model_name.clone();
+                if let Some(g) = &goal {
+                    hint.push_str(&format!("\nGoal · {:?} · recoveries {}/{}",g.status,g.recoveries,g.lifetime));
                 }
-            }
-            if let Some(start) = activity.and_then(|a| a.started) {
-                let seconds = start.elapsed().as_secs();
-                ui.monospace(format!("{:02}:{:02}", seconds / 60, seconds % 60));
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs(1));
-            }
-            if let Some(g) = &goal {
-                let title = if g.persistent {
-                    format!(
-                        "Persist · {:?} · recoveries {}/{}",
-                        g.status, g.recoveries, g.lifetime
-                    )
-                } else {
-                    format!("Goal · {:?}", g.status)
-                };
-                ui.label(title).on_hover_text(format!(
-                    "{} · {} of {} total recoveries",
-                    g.audit_model, g.recoveries, g.lifetime
-                ));
-                if run.is_none()
-                    && g.status == rchamber_app::swarm::GoalStatus::Active
-                    && footer_chip(ui, p, "Pause", None).clicked()
-                {
-                    actions.push(Action::GoalSetStatus {
-                        session_id: sid.to_owned(),
-                        goal_id: g.id.clone(),
-                        status: Some(rchamber_app::swarm::GoalStatus::Paused),
-                    });
+                if a.started.is_none() && let Some(last) = a.history.last() {
+                    hint.push_str(&format!("\n{}", last.chars().take(240).collect::<String>()));
                 }
-            }
-            if run.is_none() && activity.is_some_and(|a| !a.auditing) {
-                dismiss = footer_chip(ui, p, "Dismiss", None).clicked();
-            }
-        });
-        if let Some(a) = activity {
-            if run.is_some() {
-                let mut active = Vec::new();
-                for line in &a.history {
-                    let Some((stage, task)) = line.split_once(" · ") else {
-                        continue;
-                    };
-                    match stage {
-                        "Running" => active.push(task),
-                        "Finished" | "Failed" => active.retain(|item| {
-                            !item
-                                .strip_prefix(task)
-                                .is_some_and(|suffix| suffix.starts_with(" · "))
-                        }),
-                        _ => {}
-                    }
+                ui.strong(stage).on_hover_text(hint);
+                if let Some(start) = a.started {
+                    let seconds = start.elapsed().as_secs();
+                    ui.monospace(format!("{:02}:{:02}",seconds/60,seconds%60));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                 }
-                for task in active.into_iter().take(2) {
-                    ui.add(egui::Label::new(format!("Running · {task}")).truncate());
-                }
-            }
-            if let Some(last) = a
-                .history
-                .last()
-                .filter(|line| !line.starts_with("Running · "))
-            {
-                ui.add(egui::Label::new(last.as_str()).truncate())
-                    .on_hover_text(last);
-            }
-            ui.horizontal_wrapped(|ui| {
-                if let Some(id) = run
-                    && let Some((pending, plan)) = &model.swarm_approval
-                    && pending == id
-                    && !plan.trim_start().starts_with("QUESTION:")
-                {
+                if let Some(id) = run && let Some((pending, plan)) = &model.swarm_approval
+                    && pending == id && !plan.trim_start().starts_with("QUESTION:") {
                     let response = ui.button("Approve & execute");
                     approval_rect = Some(response.rect);
                     if response.clicked() {
                         approved = true;
-                        actions.push(Action::SwarmApprove { run_id: id.clone(), approved: true });
+                        actions.push(Action::SwarmApprove {run_id:id.clone(),approved:true});
                     }
                 }
-                toggle_view = footer_chip(
-                    ui,
-                    p,
-                    if a.open {
-                        "Hide activity"
-                    } else if run.is_some() {
-                        "View live"
-                    } else {
-                        "View history"
-                    },
-                    None,
-                )
-                .clicked();
-                if run.is_some() && a.background {
-                    toggle_steer = footer_chip(
-                        ui,
-                        p,
-                        if a.steer {
-                            "Steer worker ▾"
-                        } else {
-                            "Ask Lead ▾"
-                        },
-                        None,
-                    )
-                    .on_hover_text("Switch between asking a question and interrupting work with a revision")
-                    .clicked();
+                let label = if model.worker_open {"Hide"} else if a.started.is_some() {"View live"} else {"History"};
+                if model.swarm_approval.is_none() {
+                    toggle_view = ui.button(label).on_hover_text("Show or hide worker output without interrupting the task").clicked();
                 }
-            });
-        }
+                if let Some(id) = run {
+                    if a.background {
+                        toggle_steer = ui.button(if a.steer {"Steer worker"} else {"Ask Lead"})
+                            .on_hover_text("Switch between a question and a revision that interrupts the worker").clicked();
+                    }
+                    if footer_chip(ui,p,"Stop",None).clicked() {
+                        actions.push(Action::SwarmCancel {run_id:id.clone()});
+                    }
+                } else if !a.auditing {
+                    dismiss = footer_chip(ui,p,"Dismiss",None).clicked();
+                }
+            }
+            if run.is_none() && let Some(g)=&goal && g.status==rchamber_app::swarm::GoalStatus::Active {
+                ui.label(if g.persistent {"Persist active"}else{"Goal active"});
+                if footer_chip(ui,p,"Pause goal",None).clicked() {
+                    actions.push(Action::GoalSetStatus {session_id:sid.into(),goal_id:g.id.clone(),status:Some(rchamber_app::swarm::GoalStatus::Paused)});
+                }
+            }
+        });
     });
-    if approved { model.swarm_approval = None; }
-    if let Some(a)=model.squad_activity.get_mut(sid) {
-        a.open ^= toggle_view;
+    if approved {
+        model.swarm_approval = None;
+    }
+    if let Some(a) = model.squad_activity.get_mut(sid) {
+        if toggle_view {
+            model.worker_open = !model.worker_open;
+            a.expanded = false;
+            a.resume_view();
+        }
         a.steer ^= toggle_steer;
     }
     if dismiss {
@@ -1989,17 +1932,24 @@ fn squad_bar_approval_click_targets_only_current_plan() {
     let mut model = rchamber_app::AppModel::default();
     model.swarm_run = Some("run".into());
     model.squad_session = Some("chat".into());
-    model.squad_activity.entry("chat".into()).or_default().history.push("Plan ready · approve or send changes".into());
+    model
+        .squad_activity
+        .entry("chat".into())
+        .or_default()
+        .history
+        .push("Plan ready · approve or send changes".into());
     let mut actions = Vec::new();
     let mut frame = |model: &mut rchamber_app::AppModel, events| {
         let mut rect = None;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 360.0))),
-            events, ..Default::default()
+            events,
+            ..Default::default()
         };
         ctx.run_ui(input, |ui| {
             rect = activity_strip(ui, model, &Palette::light(), "chat", &mut actions);
-        }).drop_without_applying_deltas();
+        })
+        .drop_without_applying_deltas();
         rect
     };
     for (id, text) in [("old", "Plan"), ("run", "QUESTION: Which target?")] {
@@ -2010,12 +1960,20 @@ fn squad_bar_approval_click_targets_only_current_plan() {
     let pos = frame(&mut model, vec![]).unwrap().center();
     frame(&mut model, vec![egui::Event::PointerMoved(pos)]);
     for pressed in [true, false] {
-        frame(&mut model, vec![egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-        }]);
+        frame(
+            &mut model,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }],
+        );
     }
     assert!(frame(&mut model, vec![]).is_none());
-    assert!(matches!(actions.as_slice(), [Action::SwarmApprove {run_id, approved:true}] if run_id=="run"));
+    assert!(
+        matches!(actions.as_slice(), [Action::SwarmApprove {run_id, approved:true}] if run_id=="run")
+    );
 }
 
 fn mode_label(lead: bool, goal: bool, persist: bool) -> &'static str {

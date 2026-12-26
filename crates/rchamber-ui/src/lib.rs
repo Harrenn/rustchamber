@@ -44,3 +44,5 @@ pub mod transfer;
 pub mod update;
 pub mod widgets;
 pub use app::RustChamber;
+
+mod worker_view;

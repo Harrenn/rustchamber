@@ -22,6 +22,10 @@ pub struct Settings {
     #[serde(default)]
     pub compact_density: bool,
     #[serde(default)]
+    pub worker_open: bool,
+    #[serde(default)]
+    pub worker_summary: bool,
+    #[serde(default)]
     pub reduce_motion: bool,
     #[serde(default)]
     pub accent: Option<String>,
@@ -114,6 +118,8 @@ impl Default for Settings {
             password: None,
             ui_scale: 1.0,
             compact_density: false,
+            worker_open: false,
+            worker_summary: false,
             reduce_motion: false,
             accent: None,
             sidebar_width: 248.0,

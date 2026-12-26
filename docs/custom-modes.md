@@ -9,7 +9,9 @@ Choose **Modes** by Attach. All toggles start off. Plan and Lead work independen
 
 The primary Lead uses the existing session. Its messages, investigation, questions and revisions appear in chat. Approve or cancel inline. Lead fallback models run separately and return their plan for approval. The previous agent is restored on normal exit. The backend stores the prompt instructions alongside each request; chat renders the user portion and folds final evidence. Lead and Plan still accept text only.
 
-During implementation, **Ask Lead** sends a question with recent worker events without redirecting the worker. Switch to **Steer worker** before sending a revision. **Stop** cancels execution and cannot undo earlier edits. **View live** opens a resizable transcript with role filters and **Latest**. **View history** retains up to 300 recent entries in memory until dismissed, replaced or the application exits. Background OpenCode roles report outcomes; streaming intermediate steps requires a streaming AGY bridge.
+During implementation, **Ask Lead** sends a question with recent worker events without redirecting the worker. Switch to **Steer worker** before sending a revision. **Stop** cancels execution and cannot undo earlier edits. **View live** opens a resizable read-only panel. It starts hidden. The last visibility and Terminal/Activity choice are saved locally. **Hide** or **Back to chat** leaves work running. **Pause view** freezes a snapshot while the worker continues; **Latest** resumes following. Roles filter both the view and **Copy log**. History retains 300 recent events in memory per session until dismissed, replaced or the application exits. Pending approvals take priority over an expanded viewer. Background OpenCode roles report outcomes; intermediate AGY steps require the streaming bridge.
+
+Terminal renders public events from the same AGY invocation, including selected command names, file paths and reported test counts. It has no interactive shell or raw process output. Activity folds long entries. The composer only shows the stage and controls; model and recovery details are in the status tooltip.
 
 ## Settings → Squad & Goal
 

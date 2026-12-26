@@ -422,7 +422,6 @@ pub struct GitView {
 
 #[derive(Default)]
 pub struct SquadActivity {
-    pub open: bool,
     pub steer: bool,
     pub background: bool,
     pub filter: String,
@@ -431,35 +430,108 @@ pub struct SquadActivity {
     pub pending: Option<String>,
     pub history: Vec<String>,
     pub auditing: bool,
+    pub stage: String,
+    pub model_name: String,
+    pub expanded: bool,
+    pub paused: Option<Vec<String>>,
+    pub unseen: usize,
+    pub elapsed: u64,
+    pub dropped: usize,
+    pub jump: bool,
+    pub repeats: usize,
 }
 
 impl SquadActivity {
+    pub fn pause_view(&mut self) {
+        if self.paused.is_none() {
+            self.paused = Some(self.history.clone());
+            self.unseen = 0;
+        }
+    }
+    pub fn resume_view(&mut self) {
+        self.paused = None;
+        self.unseen = 0;
+        self.jump = true;
+    }
+    pub fn visible(&self) -> &[String] {
+        self.paused.as_ref().unwrap_or(&self.history)
+    }
     fn record(&mut self, message: String) {
+        let message: String = message.chars().take(4096).collect();
         self.last_event = Some(std::time::Instant::now());
-        if message.starts_with("Started · Lead ·") {
+        let mut parts = message.splitn(3, " · ");
+        let first = parts.next().unwrap_or_default();
+        let second = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default();
+        if matches!(first, "Started" | "Retry" | "Fallback") {
+            self.background = second != "Lead";
+            self.steer = false;
+            self.stage = match (first, second) {
+                ("Started", "Lead") => "Planning".into(),
+                ("Started", "Implementer") => "Implementing".into(),
+                ("Started", role) => format!("Review · {role}"),
+                _ => format!("{first} · {second}"),
+            };
+            self.model_name = rest.into();
+        } else if first == "Plan ready" || second.starts_with("answer the question") {
             self.background = false;
+            self.stage = if first == "Plan ready" {
+                "Review plan"
+            } else {
+                "Reply needed"
+            }
+            .into();
+        } else if first == "Squad finished" {
+            self.stage = "Sent to Lead".into();
         }
-        if message.starts_with("Started · Implementer ·") {
-            self.background = true;
+        // Only compare updates within this invocation: step numbers restart on retries.
+        if second.starts_with("Text #") || second.starts_with("Tool #") || second == "Response" {
+            let prefix = format!("{first} · {second} · ");
+            for line in self.history.iter_mut().rev() {
+                if line.starts_with("Started · ")
+                    || line.starts_with("Retry · ")
+                    || line.starts_with("Fallback · ")
+                {
+                    break;
+                }
+                if second == "Response"
+                    && line.starts_with(&format!("{first} · Text #"))
+                    && line
+                        .splitn(3, " · ")
+                        .nth(2)
+                        .is_some_and(|v| v.trim() == rest.trim())
+                {
+                    return;
+                }
+                if line.starts_with(&prefix) && second != "Response" {
+                    if *line != message {
+                        *line = message;
+                        if self.paused.is_some() {
+                            self.unseen += 1;
+                        }
+                    }
+                    return;
+                }
+            }
         }
-        if let Some((prefix, _)) = message.split_once(" · ")
-            && let Some((step, _)) = message
-                .split_once(" · Text #")
-                .and_then(|(_, tail)| tail.split_once(" · "))
-            && self
-                .history
-                .last()
-                .is_some_and(|line| line.starts_with(&format!("{prefix} · Text #{step} · ")))
-        {
-            self.history.pop();
+        if self.history.last() == Some(&message) {
+            self.repeats += 1;
+            return;
         }
+        self.repeats = 0;
         if self.history.len() >= 300 {
             self.history.remove(0);
+            self.dropped += 1;
         }
-        self.history.push(message.chars().take(4096).collect());
+        if self.paused.is_some() {
+            self.unseen += 1;
+        }
+        self.history.push(message);
     }
 }
+
 pub struct AppModel {
+    pub worker_open: bool,
     pub squad_activity: HashMap<String, SquadActivity>,
     pub squad_session: Option<String>,
     pub connection: Connection,
@@ -574,6 +646,7 @@ impl Default for AppModel {
             goal_mode: false,
             persist_mode: false,
             swarm_approval: None,
+            worker_open: false,
             squad_activity: HashMap::new(),
             squad_session: None,
             swarm_run: None,
@@ -997,6 +1070,7 @@ impl AppModel {
                 let activity = self.squad_activity.entry(session_id).or_default();
                 if let Some(active) = auditing {
                     activity.auditing = active;
+                    activity.stage = if active {"Checking goal"} else {"Goal review"}.into();
                     activity.started = active.then(std::time::Instant::now);
                 }
                 activity.record(message);
@@ -1016,7 +1090,12 @@ impl AppModel {
                 if self.swarm_run.as_deref() == Some(run_id.as_str()) {
                     if let Some(sid) = self.squad_session.take()
                         && let Some(activity) = self.squad_activity.get_mut(&sid) {
-                        if !activity.auditing { activity.started = None; }
+                        if !activity.auditing && let Some(start) = activity.started.take() {
+                            activity.elapsed = start.elapsed().as_secs();
+                        }
+                        if !delivered {
+                            activity.stage = if activity.history.last().is_some_and(|s|s.starts_with("Stopped")) {"Stopped"} else {"Needs attention"}.into();
+                        }
                         if delivered {
                             activity.pending = None;
                         }

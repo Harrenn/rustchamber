@@ -520,6 +520,7 @@ impl RustChamber {
 
         rchamber_app::vault::set_enabled(settings.vault_enabled);
         let mut model = AppModel::default();
+        model.worker_open = settings.worker_open;
         crate::perf::startup_checkpoint("model_ready");
         model.drafts = crate::persist::load_drafts();
         if model
@@ -2274,87 +2275,26 @@ impl eframe::App for RustChamber {
                 });
         }
 
-        if let Some(sid) = self.model.active_id().map(str::to_owned)
-            && let Some(activity) = self.model.squad_activity.get_mut(&sid)
-            && activity.open
+        let mut terminal = !self.settings.worker_summary;
+        let space = root.available_width() - layout.zone;
+        let (worker_full, worker_action) = if !expanded {
+            crate::worker_view::show(root, &mut self.model, &mut terminal, space)
+        } else {
+            (false, None)
+        };
+        if let Some(action) = worker_action {
+            self.backend.send(action);
+        }
+        if self.settings.worker_open != self.model.worker_open
+            || self.settings.worker_summary == terminal
         {
-            let width = root.available_width();
-            let run = self
-                .model
-                .swarm_run
-                .clone()
-                .filter(|_| self.model.squad_session.as_ref() == Some(&sid));
-            egui::Panel::right("live-worker")
-                .resizable(true)
-                .default_size(370.0)
-                .min_size(160.0)
-                .max_size((width - 220.0).max(160.0))
-                .show(root, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.heading(if activity.started.is_some() {
-                            "Live activity"
-                        } else {
-                            "Run history"
-                        });
-                        if ui.button("Close").clicked() {
-                            activity.open = false;
-                        }
-                        if let Some(run_id) = run
-                            && ui.button("Stop").clicked()
-                        {
-                            self.backend
-                                .send(rchamber_app::Action::SwarmCancel { run_id });
-                        }
-                    });
-                    if let Some(last) = activity.last_event
-                        && activity.started.is_some()
-                    {
-                        ui.label(format!("Last event {}s ago", last.elapsed().as_secs()));
-                    }
-                    let mut jump = false;
-                    ui.horizontal_wrapped(|ui| {
-                        for name in ["All", "Implementer", "Goal", "Persist"] {
-                            let key = if name == "All" { "" } else { name };
-                            ui.selectable_value(&mut activity.filter, key.to_owned(), name);
-                        }
-                        jump = ui.button("Latest").clicked();
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt((&sid, &activity.filter))
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for (index, line) in activity.history.iter().enumerate() {
-                                if !activity.filter.is_empty()
-                                    && !line.split(" · ").take(2).any(|v| v == activity.filter)
-                                {
-                                    continue;
-                                }
-                                if let Some((_, text)) = line
-                                    .split_once(" · Text #")
-                                    .and_then(|(_, v)| v.split_once(" · "))
-                                {
-                                    ui.label(text);
-                                } else if let Some((title, detail)) = line.split_once('\n') {
-                                    ui.push_id((index, title), |ui| {
-                                        ui.collapsing(title, |ui| {
-                                            ui.monospace(detail);
-                                        });
-                                    });
-                                } else {
-                                    ui.label(line);
-                                }
-                                ui.separator();
-                            }
-                            if jump {
-                                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                            }
-                        });
-                });
+            self.settings.worker_open = self.model.worker_open;
+            self.settings.worker_summary = !terminal;
+            self.settings.save();
         }
         let mut git_shown = false;
 
-        if layout.zone > 0.01 {
+        if !worker_full && layout.zone > 0.01 {
             egui::Panel::right("context-panel")
                 .resizable(false)
                 .exact_size(layout.zone)
@@ -2387,54 +2327,56 @@ impl eframe::App for RustChamber {
                 });
         }
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg))
-            .show(root, |ui| {
-                if bottom > 1.0 {
-                    egui::Panel::bottom("zone-bottom")
-                        .resizable(false)
-                        .exact_size(bottom)
-                        .show_separator_line(false)
-                        .frame(egui::Frame::new().fill(p.bg))
-                        .show(ui, |ui| {
-                            let card = ui.max_rect();
-                            ui.painter().hline(
-                                card.x_range(),
-                                card.top() + theme::BORDER,
-                                Stroke::new(theme::BORDER, fade(p.border, bottom_exposure)),
-                            );
-                            ui.set_opacity(bottom_exposure);
-                            if self.ui.zone == PanelZone::Bottom {
-                                surfaces::set_panel_zone(ui.ctx(), PanelZone::Bottom);
-                                match self.ui.surface {
-                                    Surface::Session => context_panel::show(ui, self),
-                                    Surface::Context => crate::context_dialog::show_panel(ui, self),
-                                    Surface::Changes => changes::show(ui, self),
-                                    Surface::Git => {
-                                        git_shown = true;
-                                        surfaces::git::show(ui, self);
+        if !worker_full {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p.bg))
+                .show(root, |ui| {
+                    if bottom > 1.0 {
+                        egui::Panel::bottom("zone-bottom")
+                            .resizable(false)
+                            .exact_size(bottom)
+                            .show_separator_line(false)
+                            .frame(egui::Frame::new().fill(p.bg))
+                            .show(ui, |ui| {
+                                let card = ui.max_rect();
+                                ui.painter().hline(
+                                    card.x_range(),
+                                    card.top() + theme::BORDER,
+                                    Stroke::new(theme::BORDER, fade(p.border, bottom_exposure)),
+                                );
+                                ui.set_opacity(bottom_exposure);
+                                if self.ui.zone == PanelZone::Bottom {
+                                    surfaces::set_panel_zone(ui.ctx(), PanelZone::Bottom);
+                                    match self.ui.surface {
+                                        Surface::Session => context_panel::show(ui, self),
+                                        Surface::Context => crate::context_dialog::show_panel(ui, self),
+                                        Surface::Changes => changes::show(ui, self),
+                                        Surface::Git => {
+                                            git_shown = true;
+                                            surfaces::git::show(ui, self);
+                                        }
+                                        Surface::Files => surfaces::files::show(ui, self),
+                                        Surface::Terminal => surfaces::terminal::show(ui, self),
+                                        Surface::Extension => crate::extension_panel::show(ui, self),
                                     }
-                                    Surface::Files => surfaces::files::show(ui, self),
-                                    Surface::Terminal => surfaces::terminal::show(ui, self),
-                                    Surface::Extension => crate::extension_panel::show(ui, self),
                                 }
-                            }
-                        });
-                }
-                let remaining = ui.available_rect_before_wrap();
-                if remaining.height() > 1.0 && !expanded {
-                    let mut body = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(remaining)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    if self.model.active.is_some() {
-                        chat::show(&mut body, self);
-                    } else {
-                        home::show(&mut body, self);
+                            });
                     }
-                }
-            });
+                    let remaining = ui.available_rect_before_wrap();
+                    if remaining.height() > 1.0 && !expanded {
+                        let mut body = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(remaining)
+                                .layout(Layout::top_down(Align::Min)),
+                        );
+                        if self.model.active.is_some() {
+                            chat::show(&mut body, self);
+                        } else {
+                            home::show(&mut body, self);
+                        }
+                    }
+                });
+        }
 
         if !git_shown {
             surfaces::git::mark_hidden(&ctx);
@@ -2478,7 +2420,7 @@ impl eframe::App for RustChamber {
             self.ui.sidebar_dragging = false;
         }
 
-        if layout.zone > 0.5 && zone_exposure > 0.99 && !expanded {
+        if !worker_full && layout.zone > 0.5 && zone_exposure > 0.99 && !expanded {
             let zone_left = ctx.content_rect().right() - layout.rail - layout.zone;
             let border = zone_left + theme::BORDER * 0.5;
             let handle = egui::Rect::from_min_max(
@@ -2521,7 +2463,7 @@ impl eframe::App for RustChamber {
             self.ui.zone_dragging = false;
         }
 
-        if bottom_exposure > 0.99 && !expanded {
+        if !worker_full && bottom_exposure > 0.99 && !expanded {
             let border = ctx.content_rect().bottom() - bottom + theme::BORDER * 0.5;
             let handle = egui::Rect::from_min_max(
                 egui::pos2(layout.sidebar, border - BOTTOM_HANDLE * 0.5),

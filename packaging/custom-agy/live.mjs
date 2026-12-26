@@ -2,7 +2,12 @@
 export async function readLive(stream, limit, scrub, send = text => console.error('RCH_EVENT ' + JSON.stringify(text))) {
   let pending = '', result, dropping = false, index, response = '', last = 0;
   const decoder = new TextDecoder();
-  const emit = value => send(scrub(value.slice(0, 3800)));
+  let previous;
+  const emit = value => {
+    const event = scrub(value.slice(0, 3800)).replace(/[\x00-\x09\x0b-\x1f\x7f]/g, ' ');
+    if (event !== previous) send(event);
+    previous = event;
+  };
   function consume(line) {
     let event;
     try { event = JSON.parse(line); } catch { return; }
@@ -20,13 +25,29 @@ export async function readLive(stream, limit, scrub, send = text => console.erro
       }
     } else if (step.step_type === 'tool') {
       const info = step.tool_info || {};
-      const name = step.tool_name || info.name || 'Tool';
-      // Never forward raw environment, file contents, subagent logs or arbitrary tool arguments.
-      const args = info.parameters || {};
-      const path = args.TargetFile || args.AbsolutePath || args.path || args.file_path;
-      const detail = typeof path === 'string' ? `\n${path}` : '';
-      emit(`${state} · ${name}${detail}`);
-    } else if (step.step_type === 'checkpoint') emit(`Checkpoint · ${state}`);
+      const name = String(step.tool_name || info.name || 'Tool').replace(/[^a-z0-9_.-]/gi, '').slice(0, 80);
+      let args = info.parameters || {};
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args) || {}; } catch { args = {}; }
+      }
+      const path = args.TargetFile || args.AbsolutePath || args.path || args.file_path || args.SearchPath;
+      const details = [];
+      if (typeof path === 'string' && !/[:?\r\n]|(?:secret|token|password|credential|\.env)/i.test(path)) details.push(path.slice(-320));
+      // Preserve useful terminal signals without copying arbitrary shell arguments or file contents.
+      const command = args.CommandLine ?? args.command;
+      if (typeof command === 'string') {
+        const safe = command.trim().match(/^(?:cargo (?:test|check|build|fmt|clippy)|(?:npm|bun|pnpm|yarn) (?:run )?(?:test|build|lint)|git (?:status|diff|log)|go test|pytest|python3? -m pytest)(?=\s|$)/)?.[0];
+        if (safe) details.push(`$ ${safe}${safe === command.trim() ? '' : ' …'}`);
+        if (typeof info.output === 'string') {
+          const summary = info.output.match(/\b\d+ passed[,;] \d+ failed\b|\b\d+ passed in \d+(?:\.\d+)?s\b/i);
+          if (summary) details.push(summary[0]);
+        }
+      }
+      if (Number.isInteger(info.exit_code)) details.push(`Exit ${info.exit_code}`);
+      const duration = Number.isFinite(step.duration_seconds) ? ` · ${step.duration_seconds.toFixed(1)}s` : '';
+      const id = Number.isSafeInteger(step.step_index) ? `Tool #${step.step_index} · ` : '';
+      emit([`${id}${state} · ${name}${duration}`, ...details].join('\n'));
+    }
   }
   for await (const chunk of stream) {
     const lines = decoder.decode(chunk, {stream:true}).split('\n');
