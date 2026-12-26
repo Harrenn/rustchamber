@@ -767,6 +767,7 @@ fn permission_reply_action(
         session_id: permission.session_id.clone(),
         request_id: permission.request_id.clone(),
         decision: reply.decision.to_string(),
+        message: None,
     })
 }
 
@@ -1722,6 +1723,7 @@ mod tests {
                 session_id,
                 request_id,
                 decision,
+                message: _,
             }) => Some((session_id, request_id, decision)),
             None => None,
             other => panic!("unexpected action: {other:?}"),

@@ -421,6 +421,27 @@ pub struct UiState {
     pub extension_store_requested: bool,
     pub first_run: crate::first_run::State,
     pub tour: crate::tour::State,
+    /// Cross-session triage overview and its cleanup confirmation.
+    pub overview_open: bool,
+    pub overview_selected: HashSet<String>,
+    pub overview_confirm: Option<crate::overview::CleanupConfirm>,
+    /// Index into the cross-session pending-ask dock.
+    pub pending_dock_index: usize,
+    /// Message timeline dialog state (open flag and selected row index).
+    pub timeline_open: bool,
+    pub timeline_index: usize,
+    /// Message id the transcript should scroll to on the next frame.
+    pub timeline_target: Option<String>,
+    /// Export dialog: session being exported and the reasoning toggle.
+    pub export_dialog: Option<String>,
+    pub export_include_reasoning: bool,
+    /// Pinned list dialogs: new list for a session, rename, and open menu.
+    pub new_pinned_list: Option<String>,
+    pub new_pinned_list_name: String,
+    pub pinned_list_rename: Option<(String, String)>,
+    pub pinned_list_menu: Option<String>,
+    /// Revert confirmation in the timeline dialog.
+    pub revert_confirm: Option<crate::chat::RevertConfirm>,
 }
 
 impl UiState {
@@ -1442,6 +1463,13 @@ impl RustChamber {
             || !self.model.capability_prompts.is_empty()
             || self.ui.first_run.open
             || self.ui.tour.open
+            || self.ui.overview_open
+            || self.ui.overview_confirm.is_some()
+            || self.ui.timeline_open
+            || self.ui.revert_confirm.is_some()
+            || self.ui.export_dialog.is_some()
+            || self.ui.new_pinned_list.is_some()
+            || self.ui.pinned_list_rename.is_some()
     }
 
     fn open_palette(&mut self, prefix: Option<&str>) {
@@ -1506,15 +1534,53 @@ impl RustChamber {
                 } else {
                     "reject"
                 };
-                if let Some(chat) = &self.model.active
-                    && let Some(request) = chat.pending.first()
-                {
+                let asks = self.model.pending_asks();
+                let target = if asks.is_empty() {
+                    self.model
+                        .active
+                        .as_ref()
+                        .and_then(|chat| chat.pending.first())
+                        .map(|request| (request.session_id.clone(), request.id.clone()))
+                } else {
+                    let index = rchamber_app::state::clamp_dock_index(
+                        self.ui.pending_dock_index,
+                        asks.len(),
+                    );
+                    Some((
+                        asks[index].session_id.clone(),
+                        asks[index].request_id.clone(),
+                    ))
+                };
+                if let Some((session_id, request_id)) = target {
                     self.backend.send(Action::ReplyPermission {
-                        session_id: request.session_id.clone(),
-                        request_id: request.id.clone(),
+                        session_id,
+                        request_id,
                         decision: decision.to_string(),
+                        message: None,
                     });
                 }
+            }
+            Command::PendingNext | Command::PendingPrevious => {
+                let len = self.model.pending_asks().len();
+                let delta = if matches!(command, Command::PendingNext) {
+                    1
+                } else {
+                    -1
+                };
+                self.ui.pending_dock_index =
+                    rchamber_app::state::step_dock_index(self.ui.pending_dock_index, len, delta);
+            }
+            Command::CycleModelForward => crate::composer::cycle_model(self, false),
+            Command::CycleModelBackward => crate::composer::cycle_model(self, true),
+            Command::Timeline => {
+                if self.model.active.is_some() {
+                    self.ui.timeline_open = true;
+                    self.ui.timeline_index = 0;
+                }
+            }
+            Command::Overview => {
+                self.ui.overview_open = true;
+                self.ui.overview_selected.clear();
             }
             Command::ReplayTour => {
                 self.ui.show_settings = false;
@@ -2533,6 +2599,8 @@ impl eframe::App for RustChamber {
         self.capability_dialog(&ctx);
         crate::first_run::show(&ctx, self);
         crate::tour::show(&ctx, self);
+        crate::overview::show(&ctx, self);
+        crate::export::dialog(&ctx, self);
         if self.ui.show_settings {
             settings::show(&ctx, self);
         } else {

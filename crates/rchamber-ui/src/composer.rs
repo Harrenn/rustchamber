@@ -7,7 +7,7 @@ use eframe::egui::{
     Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use rchamber_api::PromptFile;
-use rchamber_api::models::{Agent, Model, ModelRef, PermissionRequest};
+use rchamber_api::models::{Agent, Model, ModelRef};
 use rchamber_app::Action;
 use rchamber_app::attachments::{self, AttachmentItem};
 
@@ -155,12 +155,7 @@ pub fn floating(
         .model
         .attachment_items_for(session_id.as_deref().unwrap_or("home"))
         .is_empty();
-    let dock = if app
-        .model
-        .active
-        .as_ref()
-        .is_some_and(|chat| !chat.pending.is_empty())
-    {
+    let dock = if !app.model.pending_permissions.is_empty() {
         ctx.memory(|memory| {
             memory
                 .data
@@ -636,12 +631,11 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             _ => draft,
         };
     }
-    let pending = app
-        .model
-        .active
-        .as_ref()
-        .map(|chat| chat.pending.clone())
-        .unwrap_or_default();
+    let pending: Vec<rchamber_app::PendingPermission> =
+        app.model.pending_asks().into_iter().cloned().collect();
+    let pending_index =
+        rchamber_app::state::clamp_dock_index(app.ui.pending_dock_index, pending.len());
+    app.ui.pending_dock_index = pending_index;
     let busy = app
         .model
         .active
@@ -729,32 +723,29 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         }
     }
 
-    if let Some(request) = pending.first()
+    if let Some(ask) = pending.get(pending_index)
         && !composing
         && picker.is_none()
     {
-        let (always, once, reject) = ui.input_mut(|input| {
+        let request = ask.request();
+        let (once, reject) = ui.input_mut(|input| {
             (
-                input.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::Enter),
                 input.consume_key(Modifiers::ALT, Key::Enter),
                 input.consume_key(Modifiers::ALT, Key::Backspace),
             )
         });
         let empty = draft.trim().is_empty();
-        let (plain, command, escape) = if empty && focused {
+        let (plain, escape) = if empty && focused {
             ui.input_mut(|input| {
                 (
                     input.consume_key(Modifiers::NONE, Key::Enter),
-                    input.consume_key(Modifiers::COMMAND, Key::Enter),
                     input.consume_key(Modifiers::NONE, Key::Escape),
                 )
             })
         } else {
-            (false, false, false)
+            (false, false)
         };
-        let decision = if always || command {
-            Some("always")
-        } else if once || plain {
+        let decision = if once || plain {
             Some("once")
         } else if reject || escape {
             Some("reject")
@@ -766,6 +757,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 session_id: request.session_id.clone(),
                 request_id: request.id.clone(),
                 decision: decision.into(),
+                message: None,
             });
         }
     }
@@ -794,8 +786,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         picker = None;
     }
 
-    let dock = if let Some(request) = pending.first() {
-        let height = permission_dock(ui, &p, &pending, request, &mut actions);
+    let dock = if pending.get(pending_index).is_some() {
+        let height = permission_dock(ui, app, &p, &pending, pending_index, &mut actions);
         ui.add_space(DOCK_GAP);
         height
     } else {
@@ -2136,23 +2128,21 @@ fn model_control(
                 .max_height(400.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let query = app.ui.model_query.to_lowercase();
-                    let models: Vec<Model> = app
+                    let provider_labels: Vec<(String, String)> = app
                         .model
-                        .enabled_models()
-                        .into_iter()
-                        .filter(|candidate| {
-                            query.is_empty()
-                                || candidate.display_name().to_lowercase().contains(&query)
-                                || candidate.provider_id.to_lowercase().contains(&query)
-                                || candidate
-                                    .family
-                                    .as_deref()
-                                    .map(|family| family.to_lowercase().contains(&query))
-                                    .unwrap_or(false)
-                        })
-                        .cloned()
+                        .providers
+                        .iter()
+                        .map(|provider| (provider.id.clone(), provider.name.clone()))
                         .collect();
+                    let models: Vec<Model> =
+                        app.model.enabled_models().into_iter().cloned().collect();
+                    let rows = picker_rows(
+                        &models,
+                        &app.settings.favorite_models,
+                        &app.settings.recent_models,
+                        &app.ui.model_query,
+                        &provider_labels,
+                    );
                     let previous = ui
                         .ctx()
                         .data(|data| data.get_temp::<String>(id.with("nav-query")));
@@ -2162,20 +2152,11 @@ fn model_control(
                             data.insert_temp(id.with("nav-query"), app.ui.model_query.clone())
                         });
                     }
-                    let nav = menu_nav(ui.ctx(), id, app.ui.model_menu, models.len(), true);
-                    let mut last_provider = String::new();
-                    for (row, candidate) in models.iter().enumerate() {
-                        if candidate.provider_id != last_provider {
-                            last_provider = candidate.provider_id.clone();
+                    let nav = menu_nav(ui.ctx(), id, app.ui.model_menu, rows.len(), true);
+                    for (row, (header, candidate)) in rows.iter().enumerate() {
+                        if let Some(name) = header {
                             ui.add_space(4.0);
-                            let name = app
-                                .model
-                                .providers
-                                .iter()
-                                .find(|provider| provider.id == candidate.provider_id)
-                                .map(|provider| provider.name.clone())
-                                .unwrap_or_else(|| candidate.provider_id.clone());
-                            menu_section(ui, &name, p);
+                            menu_section(ui, name, p);
                         }
                         let row_rect = Rect::from_min_size(
                             ui.cursor().min,
@@ -2204,7 +2185,7 @@ fn model_control(
                     }
                     if let Some(index) = nav.index
                         && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                        && let Some(candidate) = models.get(index)
+                        && let Some((_, candidate)) = rows.get(index)
                     {
                         activate_model(app, candidate, home, actions);
                     }
@@ -2214,7 +2195,7 @@ fn model_control(
                         ui.ctx()
                             .data_mut(|data| data.remove::<usize>(id.with("nav-index")));
                     }
-                    if models.is_empty() {
+                    if rows.is_empty() {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -2535,24 +2516,188 @@ fn favorite_key(provider: &str, id: &str) -> String {
     format!("{provider}/{id}")
 }
 
-fn is_favorite(ctx: &egui::Context, key: &str) -> bool {
-    ctx.data(|data| {
-        data.get_temp::<std::collections::BTreeSet<String>>(Id::unique("composer-model-favorites"))
-    })
-    .is_some_and(|favorites| favorites.contains(key))
+pub(crate) fn remembered_variant(
+    settings: &crate::persist::Settings,
+    key: &str,
+    model: &Model,
+) -> Option<String> {
+    let stored = settings.effort_by_model.get(key)?.trim();
+    if stored.is_empty() || stored == "default" {
+        return None;
+    }
+    model
+        .variants
+        .iter()
+        .any(|variant| variant.id == stored)
+        .then(|| stored.to_string())
 }
 
-fn toggle_favorite(ctx: &egui::Context, key: &str) {
-    ctx.data_mut(|data| {
-        let id = Id::unique("composer-model-favorites");
-        let mut favorites = data
-            .get_temp::<std::collections::BTreeSet<String>>(id)
-            .unwrap_or_default();
-        if !favorites.remove(key) {
-            favorites.insert(key.to_string());
+fn record_recent(settings: &mut crate::persist::Settings, key: &str) {
+    settings.recent_models.retain(|entry| entry != key);
+    settings.recent_models.insert(0, key.to_string());
+    settings.recent_models.truncate(8);
+}
+
+fn record_effort(settings: &mut crate::persist::Settings, key: &str, variant: Option<&str>) {
+    match variant
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "default")
+    {
+        Some(variant) => {
+            settings
+                .effort_by_model
+                .insert(key.to_string(), variant.to_string());
         }
-        data.insert_temp(id, favorites);
-    });
+        None => {
+            settings.effort_by_model.remove(key);
+        }
+    }
+}
+
+fn push_named_section(
+    title: &str,
+    keys: &[String],
+    filtered: &[&Model],
+    used: &mut std::collections::HashSet<String>,
+    rows: &mut Vec<(Option<String>, Model)>,
+) {
+    let mut section: Vec<Model> = Vec::new();
+    for key in keys {
+        if used.contains(key) {
+            continue;
+        }
+        if let Some(model) = filtered
+            .iter()
+            .find(|model| favorite_key(&model.provider_id, &model.id) == *key)
+        {
+            used.insert(key.clone());
+            section.push((*model).clone());
+        }
+    }
+    for (index, model) in section.into_iter().enumerate() {
+        rows.push(((index == 0).then(|| title.to_string()), model));
+    }
+}
+
+/// Orders the model picker rows into Favorites, Recent, then per-provider
+/// sections. Models appear at most once; empty sections are omitted.
+pub fn picker_rows(
+    models: &[Model],
+    favorites: &[String],
+    recent: &[String],
+    query: &str,
+    provider_labels: &[(String, String)],
+) -> Vec<(Option<String>, Model)> {
+    let query = query.trim().to_lowercase();
+    let filtered: Vec<&Model> = models
+        .iter()
+        .filter(|model| {
+            query.is_empty()
+                || model.display_name().to_lowercase().contains(&query)
+                || model.provider_id.to_lowercase().contains(&query)
+                || model
+                    .family
+                    .as_deref()
+                    .map(|family| family.to_lowercase().contains(&query))
+                    .unwrap_or(false)
+        })
+        .collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rows: Vec<(Option<String>, Model)> = Vec::new();
+    push_named_section("Favorites", favorites, &filtered, &mut used, &mut rows);
+    push_named_section("Recent", recent, &filtered, &mut used, &mut rows);
+    let mut last_provider: Option<&str> = None;
+    for model in filtered {
+        let key = favorite_key(&model.provider_id, &model.id);
+        if !used.insert(key) {
+            continue;
+        }
+        let header = if last_provider != Some(model.provider_id.as_str()) {
+            last_provider = Some(model.provider_id.as_str());
+            Some(
+                provider_labels
+                    .iter()
+                    .find(|(id, _)| id == &model.provider_id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| model.provider_id.clone()),
+            )
+        } else {
+            None
+        };
+        rows.push((header, model.clone()));
+    }
+    rows
+}
+
+/// Cycle order: favourites first, then recent, then every other enabled model.
+pub fn cycle_order(models: &[Model], favorites: &[String], recent: &[String]) -> Vec<String> {
+    let available: std::collections::HashSet<String> = models
+        .iter()
+        .map(|model| favorite_key(&model.provider_id, &model.id))
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    for key in favorites.iter().chain(recent.iter()) {
+        if available.contains(key) && !order.contains(key) {
+            order.push(key.clone());
+        }
+    }
+    for model in models {
+        let key = favorite_key(&model.provider_id, &model.id);
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order
+}
+
+pub fn step_cycle(order: &[String], current: Option<&str>, backwards: bool) -> Option<String> {
+    if order.is_empty() {
+        return None;
+    }
+    let index = current.and_then(|current| order.iter().position(|key| key == current));
+    let next = match (index, backwards) {
+        (Some(index), false) => (index + 1) % order.len(),
+        (Some(index), true) => (index + order.len() - 1) % order.len(),
+        (None, false) => 0,
+        (None, true) => order.len() - 1,
+    };
+    Some(order[next].clone())
+}
+
+/// Switches to the next/previous model in the cycle order, preserving the
+/// remembered thinking effort for the target model.
+pub(crate) fn cycle_model(app: &mut RustChamber, backwards: bool) {
+    let models: Vec<Model> = app.model.enabled_models().into_iter().cloned().collect();
+    let order = cycle_order(
+        &models,
+        &app.settings.favorite_models,
+        &app.settings.recent_models,
+    );
+    let current =
+        current_model(app).map(|reference| favorite_key(&reference.provider_id, &reference.id));
+    let Some(target) = step_cycle(&order, current.as_deref(), backwards) else {
+        app.model
+            .toast(rchamber_app::ToastKind::Info, "No enabled models to cycle");
+        return;
+    };
+    let Some(model) = models
+        .iter()
+        .find(|model| favorite_key(&model.provider_id, &model.id) == target)
+    else {
+        return;
+    };
+    let variant = remembered_variant(&app.settings, &target, model);
+    let reference = ModelRef {
+        id: model.id.clone(),
+        provider_id: model.provider_id.clone(),
+        variant,
+    };
+    let home = app.model.active.is_none();
+    let mut actions = Vec::new();
+    select_model(app, reference, home, &mut actions);
+    for action in actions {
+        app.backend.send(action);
+    }
 }
 
 fn paint_star(ui: &Ui, center: Pos2, radius: f32, fill: Option<Color32>, outline: Color32) {
@@ -2626,10 +2771,11 @@ fn model_row(
         p.fg,
     );
     if (highlighted || is_selected) && !candidate.variants.is_empty() {
+        let key = favorite_key(&candidate.provider_id, &candidate.id);
         let effort = if is_selected {
             display_effort(selected.as_ref().and_then(|model| model.variant.as_deref()))
         } else {
-            "Default".to_string()
+            display_effort(remembered_variant(&app.settings, &key, candidate).as_deref())
         };
         let thinking = format!("Thinking: {effort}");
         let thinking_galley = row_galley(
@@ -2684,7 +2830,11 @@ fn model_row(
         );
     }
     let key = favorite_key(&candidate.provider_id, &candidate.id);
-    let favorite = is_favorite(ui.ctx(), &key);
+    let favorite = app
+        .settings
+        .favorite_models
+        .iter()
+        .any(|entry| entry == &key);
     let star_rect = Rect::from_center_size(
         Pos2::new(
             rect.right() - MODEL_ROW_PAD - MODEL_ROW_STAR / 2.0,
@@ -2716,7 +2866,17 @@ fn model_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if star.clicked() {
-        toggle_favorite(ui.ctx(), &key);
+        if let Some(index) = app
+            .settings
+            .favorite_models
+            .iter()
+            .position(|entry| entry == &key)
+        {
+            app.settings.favorite_models.remove(index);
+        } else {
+            app.settings.favorite_models.push(key);
+        }
+        app.settings.save();
         return;
     }
     if response.hovered() {
@@ -2729,16 +2889,21 @@ fn model_row(
 }
 
 fn activate_model(app: &mut RustChamber, candidate: &Model, home: bool, actions: &mut Vec<Action>) {
+    let key = favorite_key(&candidate.provider_id, &candidate.id);
+    let variant = remembered_variant(&app.settings, &key, candidate);
     let reference = ModelRef {
         id: candidate.id.clone(),
         provider_id: candidate.provider_id.clone(),
-        variant: None,
+        variant,
     };
     select_model(app, reference, home, actions);
     app.ui.model_menu = false;
 }
 
 fn select_model(app: &mut RustChamber, reference: ModelRef, home: bool, actions: &mut Vec<Action>) {
+    let key = favorite_key(&reference.provider_id, &reference.id);
+    record_recent(&mut app.settings, &key);
+    app.settings.save();
     if home {
         app.ui.home_model = Some(reference);
     } else if let Some(chat) = &app.model.active {
@@ -2790,6 +2955,8 @@ fn thinking_menu(
                     widgets::menu_item_ex(ui, "Default", None, None, is_default, true, p);
                 if default_item.clicked() {
                     if let Some(reference) = current_model(app) {
+                        let key = favorite_key(&reference.provider_id, &reference.id);
+                        record_effort(&mut app.settings, &key, None);
                         select_model(
                             app,
                             ModelRef {
@@ -2812,6 +2979,8 @@ fn thinking_menu(
                     let item = widgets::menu_item_ex(ui, &label, None, None, selected, true, p);
                     if item.clicked() {
                         if let Some(reference) = current_model(app) {
+                            let key = favorite_key(&reference.provider_id, &reference.id);
+                            record_effort(&mut app.settings, &key, Some(variant));
                             select_model(
                                 app,
                                 ModelRef {
@@ -3631,23 +3800,57 @@ fn format_size(bytes: u64) -> String {
 
 fn permission_dock(
     ui: &mut Ui,
+    app: &mut RustChamber,
     p: &Palette,
-    requests: &[PermissionRequest],
-    request: &PermissionRequest,
+    asks: &[rchamber_app::PendingPermission],
+    index: usize,
     actions: &mut Vec<Action>,
 ) -> f32 {
-    let index = requests
-        .iter()
-        .position(|entry| entry.id == request.id)
-        .unwrap_or(0);
+    let Some(ask) = asks.get(index) else {
+        return 0.0;
+    };
+    let request = ask.request().clone();
+    let session_id = ask.session_id.clone();
+    let session_title = app
+        .model
+        .session_title(&session_id)
+        .unwrap_or("Untitled session")
+        .to_string();
+    let total = asks.len();
+    let mut open_owner = false;
     let response = composer_floating_panel(
         ui,
         p,
-        Id::unique(("composer-dock-motion", request.id.as_str())),
+        Id::unique(("composer-dock-motion", ask.request_id.as_str())),
         |ui| {
-            crate::chat::approval_card(ui, p, request, index, requests.len(), actions);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                icons::paint(ui, Icon::Shield, icon, p.warning_text);
+                ui.label(
+                    RichText::new(format!(
+                        "Request {} of {} · {}",
+                        index + 1,
+                        total,
+                        shorten(&session_title, 42)
+                    ))
+                    .font(theme::font_semibold(theme::TEXT_META))
+                    .color(p.fg_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::widgets::ghost_button(ui, "Open session", Some(Icon::ArrowUpRight), p)
+                        .clicked()
+                    {
+                        open_owner = true;
+                    }
+                });
+            });
+            crate::chat::approval_card(ui, p, &request, index, total, actions);
         },
     );
+    if open_owner {
+        app.open_session(session_id);
+    }
     response.response.rect.height()
 }
 
@@ -4788,5 +4991,176 @@ mod tests {
             "/new-extensionish"
         );
         assert_eq!(expand_extension_command("hello").0, "hello");
+    }
+
+    fn test_model(provider: &str, id: &str, name: &str) -> Model {
+        Model {
+            id: id.into(),
+            model_id: id.into(),
+            provider_id: provider.into(),
+            name: name.into(),
+            family: None,
+            kind: None,
+            variants: vec![
+                rchamber_api::models::ModelVariant {
+                    id: "low".into(),
+                    settings: Default::default(),
+                },
+                rchamber_api::models::ModelVariant {
+                    id: "high".into(),
+                    settings: Default::default(),
+                },
+            ],
+            cost: Vec::new(),
+            status: None,
+            enabled: true,
+            limit: None,
+            time: None,
+            capabilities: None,
+        }
+    }
+
+    #[test]
+    fn model_picker_orders_favorites_then_recent_then_providers() {
+        let models = vec![
+            test_model("anthropic", "a1", "Alpha"),
+            test_model("anthropic", "a2", "Beta"),
+            test_model("openai", "o1", "Gamma"),
+        ];
+        let labels = vec![
+            ("anthropic".to_string(), "Anthropic".to_string()),
+            ("openai".to_string(), "OpenAI".to_string()),
+        ];
+        let rows = picker_rows(
+            &models,
+            &["openai/o1".to_string()],
+            &["anthropic/a2".to_string(), "openai/o1".to_string()],
+            "",
+            &labels,
+        );
+        let headers: Vec<&str> = rows
+            .iter()
+            .filter_map(|(header, _)| header.as_deref())
+            .collect();
+        assert_eq!(headers, vec!["Favorites", "Recent", "Anthropic"]);
+        let ids: Vec<&str> = rows.iter().map(|(_, model)| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["o1", "a2", "a1"]);
+        assert_eq!(rows[0].0.as_deref(), Some("Favorites"));
+        assert_eq!(rows[1].0.as_deref(), Some("Recent"));
+        assert_eq!(rows[2].0.as_deref(), Some("Anthropic"));
+    }
+
+    #[test]
+    fn model_picker_query_filters_and_skips_empty_sections() {
+        let models = vec![
+            test_model("anthropic", "a1", "Alpha"),
+            test_model("openai", "o1", "Gamma"),
+        ];
+        let rows = picker_rows(
+            &models,
+            &["anthropic/a1".to_string()],
+            &[],
+            "gam",
+            &[("openai".to_string(), "OpenAI".to_string())],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some("OpenAI"));
+        assert_eq!(rows[0].1.id, "o1");
+    }
+
+    #[test]
+    fn model_cycle_wraps_favorites_then_recent_then_the_rest() {
+        let models = vec![
+            test_model("anthropic", "a1", "Alpha"),
+            test_model("openai", "o1", "Gamma"),
+            test_model("google", "g1", "Delta"),
+        ];
+        let order = cycle_order(
+            &models,
+            &["google/g1".to_string()],
+            &["openai/o1".to_string()],
+        );
+        assert_eq!(order, vec!["google/g1", "openai/o1", "anthropic/a1"]);
+        assert_eq!(
+            step_cycle(&order, Some("google/g1"), false).as_deref(),
+            Some("openai/o1")
+        );
+        assert_eq!(
+            step_cycle(&order, Some("google/g1"), true).as_deref(),
+            Some("anthropic/a1"),
+            "backwards wraps from the first entry"
+        );
+        assert_eq!(
+            step_cycle(&order, Some("missing"), false).as_deref(),
+            Some("google/g1")
+        );
+        assert_eq!(
+            step_cycle(&order, Some("anthropic/a1"), false).as_deref(),
+            Some("google/g1")
+        );
+        assert_eq!(step_cycle(&[], None, false), None);
+    }
+
+    #[test]
+    fn effort_memory_roundtrips_per_model_and_ignores_defaults() {
+        let mut settings = crate::persist::Settings::default();
+        let model = test_model("anthropic", "a1", "Alpha");
+        let key = favorite_key("anthropic", "a1");
+        assert_eq!(remembered_variant(&settings, &key, &model), None);
+        record_effort(&mut settings, &key, Some("high"));
+        assert_eq!(
+            remembered_variant(&settings, &key, &model).as_deref(),
+            Some("high")
+        );
+        record_effort(&mut settings, &key, Some("default"));
+        assert_eq!(remembered_variant(&settings, &key, &model), None);
+        settings
+            .effort_by_model
+            .insert(key.clone(), "unknown".into());
+        assert_eq!(
+            remembered_variant(&settings, &key, &model),
+            None,
+            "variants the model does not offer are ignored"
+        );
+    }
+
+    #[test]
+    fn recent_models_move_to_front_deduplicated_and_capped() {
+        let mut settings = crate::persist::Settings::default();
+        for index in 0..10 {
+            record_recent(&mut settings, &format!("p/m{index}"));
+        }
+        assert_eq!(settings.recent_models.len(), 8);
+        assert_eq!(settings.recent_models[0], "p/m9");
+        record_recent(&mut settings, "p/m3");
+        assert_eq!(settings.recent_models[0], "p/m3");
+        assert_eq!(
+            settings
+                .recent_models
+                .iter()
+                .filter(|key| *key == "p/m3")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn model_picker_settings_default_when_missing_from_json() {
+        let settings: crate::persist::Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.favorite_models.is_empty());
+        assert!(settings.recent_models.is_empty());
+        assert!(settings.effort_by_model.is_empty());
+        let mut settings = crate::persist::Settings::default();
+        settings.favorite_models.push("a/b".into());
+        settings.recent_models.push("a/b".into());
+        settings.effort_by_model.insert("a/b".into(), "high".into());
+        let text = serde_json::to_string(&settings).unwrap();
+        let restored: crate::persist::Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.favorite_models, vec!["a/b"]);
+        assert_eq!(restored.recent_models, vec!["a/b"]);
+        assert_eq!(
+            restored.effort_by_model.get("a/b").map(String::as_str),
+            Some("high")
+        );
     }
 }

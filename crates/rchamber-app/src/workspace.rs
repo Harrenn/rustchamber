@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const WORKSPACE_VERSION: u32 = 3;
+pub const WORKSPACE_VERSION: u32 = 4;
 
 fn default_version() -> u32 {
     WORKSPACE_VERSION
@@ -77,6 +77,15 @@ pub struct SessionFolder {
     pub collapsed: bool,
 }
 
+/// A user-named list of pinned sessions shown above projects in the sidebar.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedList {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceStore {
     #[serde(default = "default_version")]
@@ -101,6 +110,13 @@ pub struct WorkspaceStore {
     pub hidden_sections: Vec<String>,
     #[serde(default)]
     pub display: DisplayPrefs,
+    /// Sessions explicitly marked unread by the user. Cleared when a session
+    /// is opened or marked read, and persisted across restarts.
+    #[serde(default)]
+    pub unread_sessions: HashSet<String>,
+    /// Pinned session lists in display order.
+    #[serde(default)]
+    pub pinned_lists: Vec<PinnedList>,
 }
 
 impl Default for WorkspaceStore {
@@ -117,6 +133,8 @@ impl Default for WorkspaceStore {
             collapsed_sections: HashSet::new(),
             hidden_sections: Vec::new(),
             display: DisplayPrefs::default(),
+            unread_sessions: HashSet::new(),
+            pinned_lists: Vec::new(),
         }
     }
 }
@@ -632,6 +650,154 @@ impl WorkspaceStore {
         let directory = session.directory()?;
         self.project_for_directory(directory)
     }
+
+    // ----- Local unread flags ------------------------------------------------
+
+    pub fn is_marked_unread(&self, id: &str) -> bool {
+        self.unread_sessions.contains(id)
+    }
+
+    pub fn mark_unread(&mut self, id: &str) {
+        if !id.trim().is_empty() {
+            self.unread_sessions.insert(id.to_string());
+        }
+    }
+
+    pub fn mark_read(&mut self, id: &str) -> bool {
+        self.unread_sessions.remove(id)
+    }
+
+    /// Clears every explicit unread flag and returns the ids that were set.
+    pub fn mark_all_read(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self.unread_sessions.drain().collect();
+        ids.sort();
+        ids
+    }
+
+    // ----- Pinned lists ------------------------------------------------------
+
+    pub fn create_pinned_list(&mut self, name: &str) -> String {
+        let stamp = now_ms() as u64;
+        let mut seq = 0u64;
+        let id = loop {
+            let candidate = format!("list:{stamp}:{seq}");
+            if !self.pinned_lists.iter().any(|list| list.id == candidate) {
+                break candidate;
+            }
+            seq += 1;
+        };
+        let name = name.trim();
+        self.pinned_lists.push(PinnedList {
+            id: id.clone(),
+            name: if name.is_empty() {
+                "New list".into()
+            } else {
+                name.to_string()
+            },
+            session_ids: Vec::new(),
+        });
+        id
+    }
+
+    /// Creates a list containing `session_id` (used by "Pin to → New list…").
+    pub fn create_pinned_list_with_session(&mut self, name: &str, session_id: &str) -> String {
+        let id = self.create_pinned_list(name);
+        self.pin_session_to_list(&id, session_id);
+        id
+    }
+
+    pub fn rename_pinned_list(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        match self.pinned_lists.iter_mut().find(|list| list.id == id) {
+            Some(list) => {
+                list.name = name.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove_pinned_list(&mut self, id: &str) -> bool {
+        let before = self.pinned_lists.len();
+        self.pinned_lists.retain(|list| list.id != id);
+        self.pinned_lists.len() != before
+    }
+
+    pub fn pin_session_to_list(&mut self, list_id: &str, session_id: &str) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let Some(list) = self.pinned_lists.iter_mut().find(|list| list.id == list_id) else {
+            return false;
+        };
+        if list.session_ids.iter().any(|id| id == session_id) {
+            return false;
+        }
+        list.session_ids.push(session_id.to_string());
+        true
+    }
+
+    pub fn unpin_session_from_list(&mut self, list_id: &str, session_id: &str) -> bool {
+        let Some(list) = self.pinned_lists.iter_mut().find(|list| list.id == list_id) else {
+            return false;
+        };
+        let before = list.session_ids.len();
+        list.session_ids.retain(|id| id != session_id);
+        list.session_ids.len() != before
+    }
+
+    pub fn is_session_in_list(&self, list_id: &str, session_id: &str) -> bool {
+        self.pinned_lists
+            .iter()
+            .find(|list| list.id == list_id)
+            .is_some_and(|list| list.session_ids.iter().any(|id| id == session_id))
+    }
+
+    /// Removes a session from every pinned list (used when a session is deleted).
+    pub fn forget_pinned_session(&mut self, session_id: &str) {
+        for list in &mut self.pinned_lists {
+            list.session_ids.retain(|id| id != session_id);
+        }
+    }
+
+    /// Moves a pinned list up (`delta < 0`) or down (`delta > 0`), clamped to
+    /// the ends. Returns true when the order changed.
+    pub fn move_pinned_list(&mut self, id: &str, delta: i32) -> bool {
+        let Some(index) = self.pinned_lists.iter().position(|list| list.id == id) else {
+            return false;
+        };
+        let target = index as i64 + delta as i64;
+        let target = target.clamp(0, self.pinned_lists.len().saturating_sub(1) as i64) as usize;
+        if target == index {
+            return false;
+        }
+        let list = self.pinned_lists.remove(index);
+        self.pinned_lists.insert(target, list);
+        true
+    }
+
+    /// Visible pinned lists after dropping unknown session ids and empty
+    /// lists. Each entry carries the resolved session ids in stored order.
+    pub fn visible_pinned_lists<'a>(
+        &'a self,
+        known_sessions: &HashSet<String>,
+    ) -> Vec<(&'a PinnedList, Vec<&'a str>)> {
+        self.pinned_lists
+            .iter()
+            .filter_map(|list| {
+                let sessions: Vec<&str> = list
+                    .session_ids
+                    .iter()
+                    .filter(|id| known_sessions.contains(*id))
+                    .map(String::as_str)
+                    .collect();
+                (!sessions.is_empty()).then_some((list, sessions))
+            })
+            .collect()
+    }
 }
 
 /// Removes the `\\?\` verbatim prefix that `canonicalize` adds on Windows.
@@ -703,8 +869,32 @@ fn accept_version(mut store: WorkspaceStore) -> Option<WorkspaceStore> {
     if store.version > WORKSPACE_VERSION {
         return None;
     }
+    let from_version = store.version;
+    migrate(&mut store, from_version);
     store.version = WORKSPACE_VERSION;
     Some(store)
+}
+
+/// Explicit schema migrations between workspace versions.
+///
+/// Version 4 added local unread flags and pinned lists. Older stores have
+/// neither, so they start empty; duplicate list/session ids are dropped so the
+/// in-memory invariants hold for hand-edited or future-merged files too.
+fn migrate(store: &mut WorkspaceStore, from_version: u32) {
+    if from_version < 4 {
+        store.unread_sessions.clear();
+        store.pinned_lists.clear();
+    }
+    store.unread_sessions.retain(|id| !id.trim().is_empty());
+    let mut list_ids = HashSet::new();
+    store
+        .pinned_lists
+        .retain(|list| !list.id.is_empty() && list_ids.insert(list.id.clone()));
+    for list in &mut store.pinned_lists {
+        let mut session_ids = HashSet::new();
+        list.session_ids
+            .retain(|id| !id.trim().is_empty() && session_ids.insert(id.clone()));
+    }
 }
 
 fn now_ms() -> f64 {
@@ -1243,6 +1433,131 @@ mod tests {
                     && notice.contains("Saving is blocked")),
             "expected unreadable notice, got {notices:?}"
         );
+    }
+
+    #[test]
+    fn unread_flags_roundtrip_and_mark_all_read_clears_them() {
+        let mut store = WorkspaceStore::default();
+        store.mark_unread("ses_1");
+        store.mark_unread("ses_2");
+        store.mark_unread("ses_1");
+        assert_eq!(store.unread_sessions.len(), 2);
+        assert!(store.is_marked_unread("ses_1"));
+
+        let text = serde_json::to_string(&store).unwrap();
+        let mut restored: WorkspaceStore = serde_json::from_str(&text).unwrap();
+        assert!(restored.is_marked_unread("ses_2"));
+        assert!(restored.mark_read("ses_1"));
+        assert!(!restored.is_marked_unread("ses_1"));
+        assert_eq!(restored.mark_all_read(), vec!["ses_2"]);
+        assert!(restored.unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn pinned_lists_create_rename_reorder_remove_and_resolve() {
+        let mut store = WorkspaceStore::default();
+        let first = store.create_pinned_list("Focus");
+        let second = store.create_pinned_list_with_session("Review", "ses_2");
+        let third = store.create_pinned_list("   ");
+        assert_eq!(store.pinned_lists[0].name, "Focus");
+        assert_eq!(store.pinned_lists[2].name, "New list");
+        assert!(store.is_session_in_list(&second, "ses_2"));
+        assert!(store.pin_session_to_list(&first, "ses_1"));
+        assert!(!store.pin_session_to_list(&first, "ses_1"));
+        assert_eq!(store.pinned_lists[0].session_ids, vec!["ses_1"]);
+
+        assert!(store.rename_pinned_list(&first, "  Today  "));
+        assert!(!store.rename_pinned_list(&first, "   "));
+        assert_eq!(store.pinned_lists[0].name, "Today");
+
+        assert!(store.move_pinned_list(&third, -1));
+        let order: Vec<&str> = store
+            .pinned_lists
+            .iter()
+            .map(|list| list.id.as_str())
+            .collect();
+        assert_eq!(order, vec![first.as_str(), third.as_str(), second.as_str()]);
+        assert!(!store.move_pinned_list(&first, -1), "clamped at the top");
+
+        let known: HashSet<String> = ["ses_1".to_string(), "ses_3".to_string()].into();
+        let visible = store.visible_pinned_lists(&known);
+        assert_eq!(visible.len(), 1, "empty lists and unknown ids are hidden");
+        assert_eq!(visible[0].0.id, first);
+        assert_eq!(visible[0].1, vec!["ses_1"]);
+
+        store.forget_pinned_session("ses_1");
+        assert!(store.visible_pinned_lists(&known).is_empty());
+        assert!(store.remove_pinned_list(&first));
+        assert!(!store.remove_pinned_list(&first));
+    }
+
+    #[test]
+    fn pinned_lists_and_unread_flags_persist_through_save_and_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/a", "A", 1.0));
+        let list = store.create_pinned_list_with_session("Focus", "ses_1");
+        store.mark_unread("ses_1");
+        assert!(store.save_to(&path));
+
+        let restored = WorkspaceStore::load_from(&path);
+        assert_eq!(restored.version, WORKSPACE_VERSION);
+        assert!(restored.is_marked_unread("ses_1"));
+        assert_eq!(restored.pinned_lists.len(), 1);
+        assert_eq!(restored.pinned_lists[0].id, list);
+        assert_eq!(restored.pinned_lists[0].name, "Focus");
+        assert_eq!(restored.pinned_lists[0].session_ids, vec!["ses_1"]);
+    }
+
+    #[test]
+    fn version_three_fixture_migrates_to_current_workspace_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let fixture = r#"{
+            "version": 3,
+            "projects": [{"id":"p1","canonical":"/tmp/alpha","name":"Alpha","name_override":null,"color":null,"hidden":false,"added_at":10.0,"server":null}],
+            "order": ["p1"],
+            "active_project_id": "p1",
+            "collapsed_sections": ["chats"],
+            "display": {"grouping":"Time"}
+        }"#;
+        std::fs::write(&path, fixture).unwrap();
+        let store = WorkspaceStore::load_from(&path);
+
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert_eq!(store.projects.len(), 1);
+        assert_eq!(store.active_project_id.as_deref(), Some("p1"));
+        assert!(store.collapsed_sections.contains("chats"));
+        assert_eq!(store.display.grouping, SessionGrouping::Time);
+        assert!(store.unread_sessions.is_empty());
+        assert!(store.pinned_lists.is_empty());
+    }
+
+    #[test]
+    fn current_version_fixture_loads_unread_and_pinned_lists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let fixture = r#"{
+            "version": 4,
+            "projects": [],
+            "unread_sessions": ["ses_9"],
+            "pinned_lists": [
+                {"id":"list:1","name":"Focus","session_ids":["ses_1","ses_2"]},
+                {"id":"list:2","name":"Later","session_ids":[]}
+            ]
+        }"#;
+        std::fs::write(&path, fixture).unwrap();
+        let store = WorkspaceStore::load_from(&path);
+        assert_eq!(store.version, 4);
+        assert!(store.is_marked_unread("ses_9"));
+        assert_eq!(store.pinned_lists.len(), 2);
+        assert_eq!(store.pinned_lists[0].name, "Focus");
+
+        let known: HashSet<String> = ["ses_1".to_string()].into();
+        let visible = store.visible_pinned_lists(&known);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].1, vec!["ses_1"]);
     }
 
     #[test]

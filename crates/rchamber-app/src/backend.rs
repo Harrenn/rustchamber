@@ -1263,14 +1263,19 @@ impl Inner {
                 session_id,
                 request_id,
                 decision,
+                message,
             } => {
                 let decision_label = match decision.as_str() {
                     "once" | "always" => "approved",
                     "reject" => "denied",
                     _ => "answered",
                 };
+                let reason = message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
                 match client
-                    .reply_permission(&session_id, &request_id, &decision, None)
+                    .reply_permission(&session_id, &request_id, &decision, reason)
                     .await
                 {
                     Ok(()) => {
@@ -1302,6 +1307,50 @@ impl Inner {
                     }
                 }
             }
+            Action::ForkSession { session_id, before } => {
+                match client
+                    .fork_session(&session_id, Some(before.as_str()))
+                    .await
+                {
+                    Ok(session) => {
+                        let id = session.id.clone();
+                        self.emit(BackendEvent::SessionUpsert(Box::new(session)));
+                        self.activate(client.clone(), id).await;
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Success,
+                            message: "Forked into a new session".into(),
+                        });
+                    }
+                    Err(err) => self.error("Could not fork session", err),
+                }
+            }
+            Action::RevertSession {
+                session_id,
+                message_id,
+                files,
+            } => match client.revert_stage(&session_id, &message_id, files).await {
+                Ok(_) => {
+                    self.refresh_session(&client, &session_id).await;
+                    self.refresh_messages(&client, &session_id).await;
+                    self.emit(BackendEvent::Live(LiveEvent::MessagesDirty { session_id }));
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Info,
+                        message: "Conversation reverted. Use Undo to restore it.".into(),
+                    });
+                }
+                Err(err) => self.error("Could not revert conversation", err),
+            },
+            Action::ClearRevert { session_id } => match client.revert_clear(&session_id).await {
+                Ok(()) => {
+                    self.refresh_session(&client, &session_id).await;
+                    self.refresh_messages(&client, &session_id).await;
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Success,
+                        message: "Revert undone".into(),
+                    });
+                }
+                Err(err) => self.error("Could not undo revert", err),
+            },
             Action::SetWorkspace(directory) => {
                 if self.config.ssh.is_some() {
                     self.emit(BackendEvent::Toast {
@@ -2786,6 +2835,13 @@ impl Inner {
             Err(err) => self.error("Could not load changes", err),
         }
         self.refresh_inbox(&client, &id).await;
+    }
+
+    async fn refresh_session(&mut self, client: &Client, id: &str) {
+        match client.get_session(id).await {
+            Ok(session) => self.emit(BackendEvent::SessionUpsert(Box::new(session))),
+            Err(err) => self.error("Could not reload session", err),
+        }
     }
 
     async fn set_session_metadata_flag(
