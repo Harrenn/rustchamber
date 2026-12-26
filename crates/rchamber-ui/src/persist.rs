@@ -131,6 +131,10 @@ pub struct Settings {
     /// default. Validated against the available shells before use.
     #[serde(default)]
     pub terminal_shell: Option<String>,
+    /// Small model used for housekeeping calls such as walkthrough generation
+    /// when the user has not picked a model explicitly.
+    #[serde(default)]
+    pub housekeeping_model: Option<rchamber_api::models::ModelRef>,
     /// Start new terminal shells as login shells (`-l`, macOS/Linux only).
     #[serde(default)]
     pub terminal_login_shell: bool,
@@ -211,6 +215,7 @@ impl Default for Settings {
             recent_models: Vec::new(),
             effort_by_model: std::collections::BTreeMap::new(),
             terminal_shell: None,
+            housekeeping_model: None,
             terminal_login_shell: false,
             theme_migrated: false,
         }
@@ -624,6 +629,26 @@ mod tests {
         assert_eq!(restored.draft_starters, settings.draft_starters);
         let legacy: Settings = serde_json::from_str("{}").unwrap();
         assert!(legacy.draft_starters.is_empty());
+    }
+
+    #[test]
+    fn housekeeping_model_defaults_to_none_and_round_trips() {
+        let fresh = Settings::default();
+        assert!(fresh.housekeeping_model.is_none());
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.housekeeping_model.is_none());
+
+        let mut settings = Settings::default();
+        let model = rchamber_api::models::ModelRef {
+            id: "small".into(),
+            provider_id: "prov".into(),
+            variant: Some("low".into()),
+        };
+        settings.housekeeping_model = Some(model.clone());
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains("\"housekeeping_model\""));
+        let restored: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.housekeeping_model, Some(model));
     }
 
     #[test]

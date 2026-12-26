@@ -521,6 +521,73 @@ pub struct GitView {
     blob_seq: u64,
 }
 
+/// Phase of the walkthrough request currently shown in the Changes view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkthroughPhase {
+    #[default]
+    Idle,
+    Loading,
+    Generating,
+}
+
+/// Walkthrough state shared between the backend events and the Changes view.
+#[derive(Clone, Debug, Default)]
+pub struct WalkthroughState {
+    pub workspace: String,
+    pub phase: WalkthroughPhase,
+    pub request_seq: u64,
+    /// Newest request id the UI is waiting for; older results are ignored.
+    pub pending_request: u64,
+    /// Last displayed walkthrough (kept across edits so staleness can show).
+    pub entry: Option<crate::walkthrough::StoredWalkthrough>,
+    /// Key (target/model/language/content hash) of the newest lookup sent.
+    pub lookup_key: Option<String>,
+    /// Last blocked state, cleared on the next request or cancel.
+    pub error: Option<crate::walkthrough::WalkthroughError>,
+}
+
+impl WalkthroughState {
+    fn sync_workspace(&mut self, workspace: &str) {
+        if self.workspace != workspace {
+            *self = Self {
+                workspace: workspace.to_string(),
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Starts tracking a cache lookup and returns its request id.
+    pub fn begin_lookup(&mut self, workspace: &str, lookup_key: String) -> u64 {
+        self.sync_workspace(workspace);
+        self.request_seq = self.request_seq.max(self.pending_request) + 1;
+        self.pending_request = self.request_seq;
+        self.phase = WalkthroughPhase::Loading;
+        self.lookup_key = Some(lookup_key);
+        self.request_seq
+    }
+
+    /// Starts tracking a generation request and returns its request id.
+    pub fn begin_generate(&mut self, workspace: &str, lookup_key: String) -> u64 {
+        self.sync_workspace(workspace);
+        self.request_seq = self.request_seq.max(self.pending_request) + 1;
+        self.pending_request = self.request_seq;
+        self.phase = WalkthroughPhase::Generating;
+        self.lookup_key = Some(lookup_key);
+        self.error = None;
+        self.request_seq
+    }
+
+    /// Cancels locally and returns the request id the backend should stop.
+    pub fn cancel(&mut self) -> Option<u64> {
+        let former = (self.phase != WalkthroughPhase::Idle).then_some(self.pending_request);
+        self.request_seq = self.request_seq.max(self.pending_request) + 1;
+        self.pending_request = self.request_seq;
+        self.phase = WalkthroughPhase::Idle;
+        self.error = None;
+        former
+    }
+}
+
 pub struct AppModel {
     pub connection: Connection,
     pub connection_detail: Option<String>,
@@ -544,6 +611,7 @@ pub struct AppModel {
     pub attachments: HashMap<String, Vec<AttachmentItem>>,
     pub vcs: Option<VcsInfo>,
     pub git: GitView,
+    pub walkthrough: WalkthroughState,
     pub workspace: Option<String>,
     pub active: Option<Chat>,
     /// Pending permission requests keyed by request id across every session.
@@ -601,6 +669,7 @@ impl Default for AppModel {
             attachments: HashMap::new(),
             vcs: None,
             git: GitView::default(),
+            walkthrough: WalkthroughState::default(),
             workspace: None,
             active: None,
             pending_permissions: BTreeMap::new(),
@@ -858,6 +927,7 @@ impl AppModel {
                 self.workspace_store.save();
                 self.files = FilesState::default();
                 self.git = GitView::default();
+                self.walkthrough = WalkthroughState::default();
                 self.clear_pending_permissions();
             }
             BackendEvent::PromptQueued { session_id } => {
@@ -1178,6 +1248,49 @@ impl AppModel {
                 workspace, request_id, upstream, merge_base, branches, base, label, files,
                 truncated, error,
             ),
+            BackendEvent::WalkthroughLoaded {
+                workspace,
+                request_id,
+                result,
+            } => self.apply_walkthrough_loaded(workspace, request_id, result),
+        }
+    }
+
+    fn apply_walkthrough_loaded(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        result: Result<
+            crate::walkthrough::WalkthroughPayload,
+            crate::walkthrough::WalkthroughError,
+        >,
+    ) {
+        if workspace != self.walkthrough.workspace || request_id != self.walkthrough.pending_request
+        {
+            return;
+        }
+        self.walkthrough.phase = WalkthroughPhase::Idle;
+        match result {
+            Ok(payload) => {
+                self.walkthrough.error = None;
+                if let Some(entry) = payload.entry {
+                    let same_identity = self.walkthrough.entry.as_ref().is_none_or(|existing| {
+                        existing.target == entry.target
+                            && existing.model == entry.model
+                            && existing.language == entry.language
+                    });
+                    self.walkthrough.entry = Some(entry);
+                    if payload.generated && same_identity {
+                        self.toast(crate::action::ToastKind::Success, "Walkthrough ready");
+                    }
+                }
+            }
+            Err(crate::walkthrough::WalkthroughError::Cancelled) => {
+                self.walkthrough.error = None;
+            }
+            Err(error) => {
+                self.walkthrough.error = Some(error);
+            }
         }
     }
 
@@ -3180,6 +3293,104 @@ mod tests {
         assert!(model.git.branch.files.is_empty());
         assert_eq!(model.git.branch.base, None);
         assert_eq!(model.git.branch.request_id, 0);
+    }
+
+    #[test]
+    fn walkthrough_events_follow_the_pending_request_and_keep_stale_entries() {
+        use crate::walkthrough::{
+            Chapter, Importance, Stop, StoredWalkthrough, Walkthrough, WalkthroughError,
+            WalkthroughPayload,
+        };
+        let entry = StoredWalkthrough {
+            version: 1,
+            target: "working".into(),
+            model: "p/m".into(),
+            language: "en".into(),
+            content_hash: "abc".into(),
+            generated_at: 1,
+            walkthrough: Walkthrough {
+                chapters: vec![Chapter {
+                    title: "One".into(),
+                    stops: vec![Stop {
+                        title: "Stop".into(),
+                        prose: "Text.".into(),
+                        file: "a.rs".into(),
+                        hunk_ids: vec!["a.rs#1".into()],
+                        importance: Importance::Context,
+                        observations: vec![],
+                    }],
+                }],
+            },
+        };
+        let payload =
+            |entry: Option<StoredWalkthrough>, generated: bool, hash: &str| WalkthroughPayload {
+                entry,
+                generated,
+                target: "working".into(),
+                model: "p/m".into(),
+                language: "en".into(),
+                content_hash: hash.into(),
+            };
+        let mut model = AppModel::default();
+        let first = model.walkthrough.begin_lookup("/repo", "k1".into());
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Loading);
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: first,
+            result: Ok(payload(Some(entry.clone()), false, "abc")),
+        });
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Idle);
+        assert!(model.walkthrough.entry.is_some());
+
+        // A lookup miss for an edited diff keeps the displayed entry so the
+        // view can mark stale stops instead of blanking out.
+        let second = model.walkthrough.begin_lookup("/repo", "k2".into());
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: second,
+            result: Ok(payload(None, false, "def")),
+        });
+        assert!(model.walkthrough.entry.is_some());
+        assert!(model.walkthrough.error.is_none());
+
+        // A late answer from an older request is ignored.
+        let third = model.walkthrough.begin_generate("/repo", "k3".into());
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: second,
+            result: Err(WalkthroughError::NoChanges),
+        });
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Generating);
+        assert!(model.walkthrough.error.is_none());
+
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: third,
+            result: Err(WalkthroughError::TooLarge {
+                bytes: 10,
+                limit: 5,
+            }),
+        });
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Idle);
+        assert!(matches!(
+            model.walkthrough.error,
+            Some(WalkthroughError::TooLarge { .. })
+        ));
+        assert!(model.walkthrough.entry.is_some());
+
+        // Cancel returns to idle and the abandoned result cannot apply.
+        let fourth = model.walkthrough.begin_generate("/repo", "k4".into());
+        assert_eq!(model.walkthrough.cancel(), Some(fourth));
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Idle);
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: fourth,
+            result: Ok(payload(Some(entry.clone()), true, "xyz")),
+        });
+        assert_eq!(
+            model.walkthrough.entry.as_ref().unwrap().content_hash,
+            "abc"
+        );
     }
 
     #[test]

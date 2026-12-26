@@ -2588,6 +2588,7 @@ fn providers(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         "Providers",
         "Model providers OpenCode can use. Open one to browse its models, or right-click to remove it from RustChamber.",
     );
+    show_housekeeping_model(ui, app, p);
     if rows.is_empty() {
         muted(ui, p, "No providers reported yet.");
         show_hidden_providers(ui, app, p);
@@ -2644,6 +2645,58 @@ fn hide_provider(app: &mut RustChamber, id: &str) {
         app.settings.hidden_providers.push(id.to_string());
         app.settings.save();
     }
+}
+
+/// Picks the small model used for housekeeping calls such as walkthrough
+/// generation when no model is picked explicitly.
+fn show_housekeeping_model(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
+    let options = rchamber_app::walkthrough::enabled_model_options(
+        &app.model.models,
+        &app.settings.hidden_providers,
+    );
+    ui.add_space(12.0);
+    widgets::section_label(ui, "Housekeeping model", p);
+    ui.add_space(4.0);
+    muted(
+        ui,
+        p,
+        "Used for walkthroughs when no model is picked there. Falls back to the active session model, then the first enabled model.",
+    );
+    ui.add_space(6.0);
+    let current = app
+        .settings
+        .housekeeping_model
+        .as_ref()
+        .map(|model| model.key())
+        .unwrap_or_default();
+    let mut selected = current.clone();
+    let mut rows: Vec<(String, String)> = vec![(
+        String::new(),
+        "Automatic (active session model)".to_string(),
+    )];
+    for (reference, label) in &options {
+        rows.push((reference.key(), label.clone()));
+    }
+    // A stored model that is no longer enabled stays visible so the user can
+    // see why it is being skipped instead of the picker silently resetting.
+    if !selected.is_empty() && !rows.iter().any(|(key, _)| key == &selected) {
+        rows.push((selected.clone(), format!("{selected} (unavailable)")));
+    }
+    if widgets::select(
+        ui,
+        &mut selected,
+        &rows,
+        "Automatic (active session model)",
+        p,
+    ) && selected != current
+    {
+        app.settings.housekeeping_model = options
+            .iter()
+            .find(|(reference, _)| reference.key() == selected)
+            .map(|(reference, _)| reference.clone());
+        app.settings.save();
+    }
+    ui.add_space(8.0);
 }
 
 fn show_hidden_providers(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {

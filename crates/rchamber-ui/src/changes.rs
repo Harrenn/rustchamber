@@ -223,6 +223,15 @@ impl<'a> Entry<'a> {
     fn is_branch(&self) -> bool {
         matches!(self, Entry::Branch { .. })
     }
+
+    fn binary(&self) -> bool {
+        match self {
+            Entry::Native { diff, .. } | Entry::Branch { diff } => {
+                diff.binary || diff_media::patch_is_binary(&diff.patch)
+            }
+            Entry::Server { diff } => diff_media::patch_is_binary(&diff.patch),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -410,10 +419,10 @@ fn scope_fingerprint(scope: Scope, session: Option<&str>, branch: Option<&str>) 
     }
 }
 
-struct ReviewedState {
-    key: String,
-    set: BTreeSet<String>,
-    changed: bool,
+pub struct ReviewedState {
+    pub(crate) key: String,
+    pub(crate) set: BTreeSet<String>,
+    pub(crate) changed: bool,
 }
 
 impl ReviewedState {
@@ -426,11 +435,11 @@ impl ReviewedState {
         }
     }
 
-    fn contains(&self, path: &str) -> bool {
+    pub(crate) fn contains(&self, path: &str) -> bool {
         self.set.contains(path)
     }
 
-    fn toggle(&mut self, path: &str) {
+    pub(crate) fn toggle(&mut self, path: &str) {
         if !self.set.remove(path) {
             self.set.insert(path.to_string());
         }
@@ -541,6 +550,18 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     );
     let mut reviewed = ReviewedState::load(&app.model.workspace_store, reviewed_key);
 
+    // Jump target set by the walkthrough view; consumed by the diff view.
+    let jump_id = Id::unique((
+        "changes-jump",
+        workspace.clone(),
+        session_id.clone(),
+        scope.index(),
+    ));
+    let jump_target = ui.memory(|m| m.data.get_temp::<crate::walkthrough::JumpRequest>(jump_id));
+    if jump_target.is_some() {
+        unreviewed_only = false;
+    }
+
     // Find in changes state survives per workspace/session/scope while open.
     let find_id = Id::unique((
         "changes-find",
@@ -561,10 +582,15 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         input.consume_key(Modifiers::COMMAND, Key::F) || input.consume_key(Modifiers::CTRL, Key::F)
     });
 
+    let view_id = Id::unique(("changes-view-mode", session_id.clone(), workspace.clone()));
+    let mut wal_view = ui.memory(|m| m.data.get_temp::<u8>(view_id)).unwrap_or(0) == 1;
     let mut close = false;
     let mut toggle_expanded = false;
-    let tabs = [surfaces::PanelTab::new("Changes", Icon::Diff).active(true)];
-    surfaces::panel_header(
+    let tabs = [
+        surfaces::PanelTab::new("Changes", Icon::Diff).active(!wal_view),
+        surfaces::PanelTab::new("Walkthrough", Icon::Spark).active(wal_view),
+    ];
+    let header = surfaces::panel_header(
         ui,
         &p,
         &tabs,
@@ -578,6 +604,15 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             }
         },
     );
+    if let Some(selected) = header.select {
+        let next = selected == 1;
+        if next != wal_view {
+            wal_view = next;
+            ui.memory_mut(|m| {
+                m.data.insert_temp(view_id, if next { 1u8 } else { 0u8 });
+            });
+        }
+    }
     if close {
         app.ui.show_changes = false;
         app.ui.context_open = false;
@@ -780,7 +815,140 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             pending.branch_request = Some(None);
         }
 
-        if total_entries == 0 {
+        if wal_view {
+            let source_files: Vec<rchamber_app::walkthrough::SourceFile> = all_entries
+                .iter()
+                .map(|entry| rchamber_app::walkthrough::SourceFile {
+                    path: entry.path().to_string(),
+                    patch: entry.patch().to_string(),
+                    binary: entry.binary(),
+                })
+                .collect();
+            let index_id = Id::unique((
+                "changes-walkthrough-index",
+                workspace.clone(),
+                session_id.clone(),
+                scope.index(),
+            ));
+            let (content_hash, current_index) =
+                cached_walkthrough_index(ui.ctx(), index_id, &source_files);
+            let mut present_paths_sorted: Vec<String> = present_paths.iter().cloned().collect();
+            present_paths_sorted.sort();
+            let source = walkthrough_source_for(
+                scope,
+                use_native,
+                branch_base.as_deref(),
+                effective_branch_label.as_deref(),
+                session_id.as_deref(),
+                &present_paths_sorted,
+            );
+            let language = walkthrough_language(app.extension_locale());
+            let model_choice = rchamber_app::walkthrough::resolve_model(
+                app.ui.walkthrough_model.as_ref(),
+                app.settings.housekeeping_model.as_ref(),
+                app.model
+                    .active
+                    .as_ref()
+                    .and_then(|chat| chat.model.as_ref()),
+                &app.model.models,
+                &app.settings.hidden_providers,
+            );
+            let model_options = rchamber_app::walkthrough::enabled_model_options(
+                &app.model.models,
+                &app.settings.hidden_providers,
+            );
+            let lookup_key = match (&model_choice, &source) {
+                (Ok(model), Some(source)) => Some(format!(
+                    "{}\n{}\n{}\n{}",
+                    source.target(),
+                    model.reference.key(),
+                    language,
+                    content_hash
+                )),
+                _ => None,
+            };
+            if let (Ok(model), Some(source)) = (&model_choice, &source) {
+                let target = source.target();
+                if let Some(entry) = &app.model.walkthrough.entry
+                    && (entry.target != target
+                        || entry.model != model.reference.key()
+                        || entry.language != language)
+                {
+                    app.model.walkthrough.entry = None;
+                    app.model.walkthrough.error = None;
+                    app.model.walkthrough.lookup_key = None;
+                }
+            }
+            if let (Ok(model), Some(source), Some(key)) = (&model_choice, &source, &lookup_key) {
+                let generating = app.model.walkthrough.phase
+                    == rchamber_app::state::WalkthroughPhase::Generating;
+                if !generating && app.model.walkthrough.lookup_key.as_deref() != Some(key.as_str())
+                {
+                    let request_id = app.model.walkthrough.begin_lookup(&workspace, key.clone());
+                    app.backend.send(Action::WalkthroughLookup {
+                        workspace: workspace.clone(),
+                        request_id,
+                        target: source.target(),
+                        model: model.reference.clone(),
+                        language: language.clone(),
+                        content_hash: content_hash.clone(),
+                    });
+                }
+            }
+            let outcome = {
+                let reviewed_key = reviewed.key.clone();
+                let mut input = crate::walkthrough::WalkthroughInput {
+                    workspace: &workspace,
+                    session_id: session_id.as_deref(),
+                    reviewed_key: &reviewed_key,
+                    reviewed: &mut reviewed,
+                    present_paths: &present_paths_sorted,
+                    current: &current_index,
+                    source_ready: source.is_some(),
+                    model: model_choice.clone(),
+                    model_options: &model_options,
+                    entry: app.model.walkthrough.entry.as_ref(),
+                    phase: app.model.walkthrough.phase,
+                    error: app.model.walkthrough.error.as_ref(),
+                    entries: total_entries,
+                };
+                crate::walkthrough::show(ui, &p, &mut input)
+            };
+            if let Some(picked) = outcome.pick_model {
+                app.ui.walkthrough_model = Some(picked);
+            }
+            if outcome.cancel
+                && let Some(request_id) = app.model.walkthrough.cancel()
+            {
+                app.backend.send(Action::WalkthroughCancel { request_id });
+            }
+            if outcome.generate
+                && let (Ok(model), Some(source), Some(key)) =
+                    (model_choice, source.clone(), lookup_key)
+            {
+                let request_id = app.model.walkthrough.begin_generate(&workspace, key);
+                app.backend.send(Action::WalkthroughGenerate {
+                    workspace: workspace.clone(),
+                    request_id,
+                    source,
+                    model: model.reference,
+                    language,
+                });
+            }
+            if outcome.export
+                && let Some(entry) = app.model.walkthrough.entry.clone()
+            {
+                let stale =
+                    rchamber_app::walkthrough::staleness(&entry.walkthrough, &current_index);
+                crate::walkthrough::export_markdown(app, &entry, Some(&stale));
+            }
+            if let Some(jump) = outcome.jump {
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(jump_id, jump);
+                    m.data.insert_temp(view_id, 0u8);
+                });
+            }
+        } else if total_entries == 0 {
             ScrollArea::vertical()
                 .id_salt((
                     "changes-empty-scroll",
@@ -931,7 +1099,23 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                 .map(|entry| entry.path().to_string())
                 .collect();
             let all_path_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
-            let expanding = expanded_dirs_for(ui, &session_id, &workspace, &all_path_refs);
+            let mut expanding = expanded_dirs_for(ui, &session_id, &workspace, &all_path_refs);
+            if let Some(jump) = &jump_target {
+                let parts: Vec<&str> = jump.path.split('/').collect();
+                if parts.len() > 1 {
+                    let mut prefix = String::new();
+                    for part in &parts[..parts.len() - 1] {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(part);
+                        expanding.insert(prefix.clone());
+                    }
+                    let expanded_id =
+                        Id::unique(("changes-expanded", session_id.clone(), workspace.clone()));
+                    ui.memory_mut(|m| m.data.insert_temp(expanded_id, expanding.clone()));
+                }
+            }
             let spinning = (use_native && (git_loading || applying))
                 || (branch_scope && branch_loading)
                 || server_spinning;
@@ -1093,6 +1277,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                 branch_label: effective_branch_label.as_deref(),
                 find: &find_view,
                 reviewed: &mut reviewed,
+                jump: jump_target.as_ref(),
             };
             ScrollArea::vertical()
                 .id_salt((
@@ -1213,6 +1398,20 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         pending.branch_request = Some(Some(base));
     }
 
+    // A pending jump is consumed on the frame the diff view renders it.
+    if !wal_view && let Some(jump) = &jump_target {
+        ui.memory_mut(|m| {
+            m.data
+                .remove_temp::<crate::walkthrough::JumpRequest>(jump_id);
+        });
+        if !present_paths.contains(&jump.path) {
+            app.model.toast(
+                rchamber_app::ToastKind::Info,
+                "That hunk is no longer in the current changes.",
+            );
+        }
+    }
+
     // Restore state taken out for rendering.
     app.model.git.unstaged = unstaged;
     app.model.git.staged = staged;
@@ -1331,6 +1530,77 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         app.model.queue_compose(&text);
     }
 }
+/// Caches the hunk index and content hash for the walkthrough view so a
+/// re-render without diff changes skips re-hashing and re-parsing every patch.
+fn cached_walkthrough_index(
+    ctx: &egui::Context,
+    id: Id,
+    files: &[rchamber_app::walkthrough::SourceFile],
+) -> (String, Arc<rchamber_app::walkthrough::HunkIndex>) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    files.len().hash(&mut hasher);
+    for file in files {
+        file.path.hash(&mut hasher);
+        file.binary.hash(&mut hasher);
+        file.patch.hash(&mut hasher);
+    }
+    let signature = hasher.finish();
+    if let Some((stored_signature, hash, index)) = ctx
+        .data(|data| data.get_temp::<(u64, String, Arc<rchamber_app::walkthrough::HunkIndex>)>(id))
+        && stored_signature == signature
+    {
+        return (hash, index);
+    }
+    let hash = rchamber_app::walkthrough::content_hash(files);
+    let index = Arc::new(rchamber_app::walkthrough::index_files(files));
+    ctx.data_mut(|data| {
+        data.insert_temp(id, (signature, hash.clone(), index.clone()));
+    });
+    (hash, index)
+}
+
+/// Maps the Changes scope to the backend walkthrough scope.
+fn walkthrough_source_for(
+    scope: Scope,
+    use_native: bool,
+    branch_base: Option<&str>,
+    branch_label: Option<&str>,
+    session_id: Option<&str>,
+    present_paths: &[String],
+) -> Option<rchamber_app::walkthrough::WalkthroughSource> {
+    use rchamber_app::walkthrough::WalkthroughSource;
+    match scope {
+        Scope::Changed if use_native => Some(WalkthroughSource::WorkingTree),
+        Scope::Changed => session_id.map(|id| WalkthroughSource::Session {
+            session_id: id.to_string(),
+            paths: Vec::new(),
+        }),
+        Scope::Turn => session_id.map(|id| WalkthroughSource::Session {
+            session_id: id.to_string(),
+            paths: present_paths.to_vec(),
+        }),
+        Scope::Branch => branch_base
+            .or(branch_label)
+            .map(|base| WalkthroughSource::Branch {
+                base: base.to_string(),
+            }),
+    }
+}
+
+fn walkthrough_language(locale: &str) -> String {
+    let primary = locale
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if primary.is_empty() {
+        "en".to_string()
+    } else {
+        primary
+    }
+}
+
 fn connection_failure(app: &RustChamber) -> Option<String> {
     match &app.model.connection {
         rchamber_app::Connection::Failed(reason) => Some(reason.clone()),
@@ -1654,6 +1924,7 @@ struct DiffCtx<'a> {
     branch_label: Option<&'a str>,
     find: &'a FindView<'a>,
     reviewed: &'a mut ReviewedState,
+    jump: Option<&'a crate::walkthrough::JumpRequest>,
 }
 
 struct TreeModeInputs {
@@ -2407,13 +2678,15 @@ fn file_block(
     let path = entry.path();
     let key = entry.key(diff.workspace, diff.scope, diff.session);
     let open_id = Id::unique(("diff-open", diff.workspace, key.clone()));
+    let jump_here = diff.jump.is_some_and(|jump| jump.path == path);
     let mut open = ui
         .memory(|m| m.data.get_temp::<bool>(open_id))
-        .unwrap_or(single);
-    if diff
+        .unwrap_or(single || jump_here);
+    if (diff
         .find
         .active_match
         .is_some_and(|found| found.path == path)
+        || jump_here)
         && !open
     {
         open = true;
@@ -2793,6 +3066,7 @@ fn file_block(
             let force = ui
                 .memory(|m| m.data.get_temp::<bool>(gate_id))
                 .unwrap_or(false)
+                || jump_here
                 || diff
                     .find
                     .active_match
@@ -2840,6 +3114,9 @@ fn file_block(
                 .memory(|m| m.data.get_temp::<usize>(limit_id))
                 .unwrap_or(PAGE_LINES);
             let total = patch_total(ui.ctx(), &key, entry.patch());
+            if jump_here {
+                limit = limit.max(total);
+            }
             patch_view(
                 ui,
                 p,
@@ -4789,6 +5066,36 @@ fn patch_view(
                     Some(Align::Center),
                 );
             }
+            if let Some(jump) = diff.jump.filter(|jump| jump.path == path) {
+                let row = match jump.hunk_index {
+                    Some(hunk) => rows
+                        .iter()
+                        .find(|row| match &row.kind {
+                            RowKind::Hunk { index, .. } => *index == hunk,
+                            RowKind::Line(cell) => cell.hunk == hunk,
+                            RowKind::Split { left, right } => [left.as_ref(), right.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|cell| cell.hunk == hunk),
+                            RowKind::Meta(_) => false,
+                        })
+                        .or_else(|| {
+                            rows.iter()
+                                .find(|row| matches!(row.kind, RowKind::Hunk { .. }))
+                        }),
+                    None => rows.first(),
+                };
+                if let Some(row) = row {
+                    let target_rect = Rect::from_min_size(
+                        Pos2::new(rect.left(), rect.top() + row.top),
+                        Vec2::new(rect.width().max(40.0), row.height),
+                    );
+                    ui.scroll_to_rect(
+                        target_rect.expand2(Vec2::new(0.0, 120.0)),
+                        Some(Align::Center),
+                    );
+                }
+            }
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::ZERO, p.code_bg);
 
@@ -5540,8 +5847,59 @@ mod tests {
             branch_label: None,
             find: &find_view,
             reviewed: &mut reviewed,
+            jump: None,
         };
         patch_view(ui, p, &mut diff, key, path, patch, None, None, limit, false);
+    }
+
+    #[test]
+    fn walkthrough_scope_and_language_helpers_cover_every_scope() {
+        use rchamber_app::walkthrough::WalkthroughSource;
+
+        assert_eq!(walkthrough_language(""), "en");
+        assert_eq!(walkthrough_language("en-US"), "en");
+        assert_eq!(walkthrough_language("ro_RO"), "ro");
+
+        let files = vec!["src/a.rs".to_string()];
+        assert_eq!(
+            walkthrough_source_for(Scope::Changed, true, None, None, Some("ses"), &files),
+            Some(WalkthroughSource::WorkingTree)
+        );
+        assert_eq!(
+            walkthrough_source_for(Scope::Changed, false, None, None, Some("ses"), &files),
+            Some(WalkthroughSource::Session {
+                session_id: "ses".into(),
+                paths: Vec::new(),
+            })
+        );
+        assert_eq!(
+            walkthrough_source_for(Scope::Turn, false, None, None, Some("ses"), &files),
+            Some(WalkthroughSource::Session {
+                session_id: "ses".into(),
+                paths: files.clone(),
+            })
+        );
+        assert_eq!(
+            walkthrough_source_for(
+                Scope::Branch,
+                false,
+                Some("main"),
+                Some("origin/main"),
+                None,
+                &files
+            ),
+            Some(WalkthroughSource::Branch {
+                base: "main".into()
+            })
+        );
+        assert_eq!(
+            walkthrough_source_for(Scope::Branch, false, None, None, None, &files),
+            None
+        );
+        assert_eq!(
+            walkthrough_source_for(Scope::Turn, false, None, None, None, &files),
+            None
+        );
     }
 
     #[test]
@@ -5711,6 +6069,7 @@ mod tests {
                 branch_label: None,
                 find: &find_view,
                 reviewed: &mut reviewed,
+                jump: None,
             };
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 500.0));
             render_comment_block(
@@ -5880,6 +6239,7 @@ mod tests {
                         branch_label: None,
                         find: &find_view,
                         reviewed: &mut reviewed,
+                        jump: None,
                     };
                     file_block(ui, &p, &entry, 0, false, true, &mut diff_ctx);
                 }
@@ -6119,6 +6479,7 @@ diff --git a/README.md b/README.md
             branch_label: Some("origin/main"),
             find: &find_view,
             reviewed: &mut reviewed,
+            jump: None,
         };
         let (before, after) = blob_specs(&diff, None, &native);
         assert_eq!(before.as_deref(), Some("origin/main:logo.png"));

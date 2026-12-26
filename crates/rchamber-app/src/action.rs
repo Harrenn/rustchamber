@@ -373,6 +373,27 @@ pub enum Action {
         request_id: u64,
         base: Option<String>,
     },
+    /// Read one cached walkthrough for a target/model/language/content key.
+    WalkthroughLookup {
+        workspace: String,
+        request_id: u64,
+        target: String,
+        model: ModelRef,
+        language: String,
+        content_hash: String,
+    },
+    /// Generate a walkthrough with one explicit model call.
+    WalkthroughGenerate {
+        workspace: String,
+        request_id: u64,
+        source: crate::walkthrough::WalkthroughSource,
+        model: ModelRef,
+        language: String,
+    },
+    /// Stop waiting for an in-flight walkthrough generation.
+    WalkthroughCancel {
+        request_id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,6 +630,12 @@ pub enum BackendEvent {
         files: Vec<rchamber_git::NativeFileDiff>,
         truncated: bool,
         error: Option<String>,
+    },
+    WalkthroughLoaded {
+        workspace: String,
+        request_id: u64,
+        result:
+            Result<crate::walkthrough::WalkthroughPayload, crate::walkthrough::WalkthroughError>,
     },
 }
 

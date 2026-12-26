@@ -48,5 +48,6 @@ pub mod theme_store;
 pub mod tour;
 pub mod transfer;
 pub mod update;
+pub mod walkthrough;
 pub mod widgets;
 pub use app::RustChamber;
