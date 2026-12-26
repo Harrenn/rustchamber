@@ -93,6 +93,61 @@ pub struct PinnedList {
     pub session_ids: Vec<String>,
 }
 
+/// A Git worktree created through RustChamber and shown under its project.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorktreeRecord {
+    pub id: String,
+    pub project_id: String,
+    /// Repository root the checkout belongs to.
+    pub repo: String,
+    pub name: String,
+    pub path: String,
+    pub branch: String,
+    #[serde(default)]
+    pub base: Option<String>,
+    /// True when RustChamber created `branch`; false when checking out an
+    /// existing branch.
+    #[serde(default)]
+    pub created_branch: bool,
+    pub created_at: f64,
+}
+
+/// An archived worktree. The checkout folder was removed but the branch and
+/// saved commit let the user restore it later.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ArchivedWorktree {
+    pub id: String,
+    pub project_id: String,
+    pub repo: String,
+    pub name: String,
+    pub path: String,
+    pub branch: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+    pub archived_at: f64,
+    /// True when uncommitted changes were discarded with explicit confirmation.
+    #[serde(default)]
+    pub discarded_changes: bool,
+}
+
+/// Per-project setup and teardown commands run in a terminal tab when a
+/// worktree is created or archived.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectCommands {
+    #[serde(default)]
+    pub setup: Vec<String>,
+    #[serde(default)]
+    pub teardown: Vec<String>,
+}
+
+impl ProjectCommands {
+    pub fn is_empty(&self) -> bool {
+        self.setup.is_empty() && self.teardown.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceStore {
     #[serde(default = "default_version")]
@@ -131,6 +186,15 @@ pub struct WorkspaceStore {
     /// Git identity profile id assigned to each repository root path.
     #[serde(default)]
     pub git_identities: std::collections::BTreeMap<String, String>,
+    /// Registered worktrees in creation order.
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeRecord>,
+    /// Archived worktrees that can be restored from their branch or commit.
+    #[serde(default)]
+    pub archived_worktrees: Vec<ArchivedWorktree>,
+    /// Per-project setup/teardown commands keyed by project id.
+    #[serde(default)]
+    pub project_commands: HashMap<String, ProjectCommands>,
 }
 
 impl Default for WorkspaceStore {
@@ -151,6 +215,9 @@ impl Default for WorkspaceStore {
             pinned_lists: Vec::new(),
             reviewed_files: std::collections::BTreeMap::new(),
             git_identities: std::collections::BTreeMap::new(),
+            worktrees: Vec::new(),
+            archived_worktrees: Vec::new(),
+            project_commands: HashMap::new(),
         }
     }
 }
@@ -740,7 +807,163 @@ impl WorkspaceStore {
             return Some(project);
         }
         let directory = session.directory()?;
-        self.project_for_directory(directory)
+        if let Some(project) = self.project_for_directory(directory) {
+            return Some(project);
+        }
+        let project_id = self.project_for_worktree_path(directory)?;
+        self.projects
+            .iter()
+            .find(|project| project.id == project_id)
+    }
+
+    // ----- Worktree registry -------------------------------------------------
+
+    pub fn worktrees_for_project(&self, project_id: &str) -> Vec<&WorktreeRecord> {
+        self.worktrees
+            .iter()
+            .filter(|worktree| worktree.project_id == project_id)
+            .collect()
+    }
+
+    pub fn worktrees_for_repo(&self, repo: &str) -> Vec<&WorktreeRecord> {
+        self.worktrees
+            .iter()
+            .filter(|worktree| paths_match(&worktree.repo, repo))
+            .collect()
+    }
+
+    pub fn worktree_for_path(&self, path: &str) -> Option<&WorktreeRecord> {
+        self.worktrees
+            .iter()
+            .find(|worktree| paths_match(&worktree.path, path))
+    }
+
+    pub fn project_for_worktree_path(&self, path: &str) -> Option<&str> {
+        self.worktrees
+            .iter()
+            .find(|worktree| paths_match(&worktree.path, path))
+            .map(|worktree| worktree.project_id.as_str())
+    }
+
+    /// Adds or replaces a worktree registry record, returning its id.
+    pub fn register_worktree(&mut self, mut record: WorktreeRecord) -> String {
+        if record.id.trim().is_empty() {
+            let stamp = now_ms() as u64;
+            let mut seq = 0u64;
+            record.id = loop {
+                let candidate = format!("wt:{stamp}:{seq}");
+                if !self.worktrees.iter().any(|entry| entry.id == candidate)
+                    && !self
+                        .archived_worktrees
+                        .iter()
+                        .any(|entry| entry.id == candidate)
+                {
+                    break candidate;
+                }
+                seq += 1;
+            };
+        }
+        if let Some(existing) = self
+            .worktrees
+            .iter_mut()
+            .find(|entry| entry.id == record.id || paths_match(&entry.path, &record.path))
+        {
+            *existing = record;
+            return existing.id.clone();
+        }
+        let id = record.id.clone();
+        self.worktrees.push(record);
+        id
+    }
+
+    pub fn remove_worktree(&mut self, id: &str) -> Option<WorktreeRecord> {
+        let index = self
+            .worktrees
+            .iter()
+            .position(|worktree| worktree.id == id)?;
+        Some(self.worktrees.remove(index))
+    }
+
+    pub fn archived_worktrees_for_project(&self, project_id: &str) -> Vec<&ArchivedWorktree> {
+        self.archived_worktrees
+            .iter()
+            .filter(|worktree| worktree.project_id == project_id)
+            .collect()
+    }
+
+    /// Moves a registered worktree into the archive list and returns the
+    /// removed registry record.
+    pub fn archive_worktree(
+        &mut self,
+        id: &str,
+        head_sha: Option<String>,
+        session_ids: Vec<String>,
+        archived_at: f64,
+        discarded_changes: bool,
+    ) -> Option<ArchivedWorktree> {
+        let record = self.remove_worktree(id)?;
+        let archived = ArchivedWorktree {
+            id: record.id.clone(),
+            project_id: record.project_id.clone(),
+            repo: record.repo.clone(),
+            name: record.name.clone(),
+            path: record.path.clone(),
+            branch: record.branch.clone(),
+            head_sha,
+            session_ids,
+            archived_at,
+            discarded_changes,
+        };
+        self.archived_worktrees
+            .retain(|entry| !paths_match(&entry.path, &archived.path));
+        self.archived_worktrees.push(archived.clone());
+        Some(archived)
+    }
+
+    /// Removes an archive record (used after a successful restore).
+    pub fn take_archived_worktree(&mut self, id: &str) -> Option<ArchivedWorktree> {
+        let index = self
+            .archived_worktrees
+            .iter()
+            .position(|entry| entry.id == id)?;
+        Some(self.archived_worktrees.remove(index))
+    }
+
+    pub fn drop_archived_worktree(&mut self, id: &str) -> bool {
+        let before = self.archived_worktrees.len();
+        self.archived_worktrees.retain(|entry| entry.id != id);
+        self.archived_worktrees.len() != before
+    }
+
+    /// Setup/teardown commands for a project, empty when none are configured.
+    pub fn project_commands(&self, project_id: &str) -> ProjectCommands {
+        self.project_commands
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Stores normalized command lists (trimmed, blanks dropped, duplicates
+    /// removed while keeping order). Empty lists remove the entry.
+    pub fn set_project_commands(&mut self, project_id: &str, commands: ProjectCommands) {
+        let normalize = |lines: Vec<String>| {
+            let mut output: Vec<String> = Vec::new();
+            for line in lines {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !output.iter().any(|existing| existing == trimmed) {
+                    output.push(trimmed.to_string());
+                }
+            }
+            output
+        };
+        let setup = normalize(commands.setup);
+        let teardown = normalize(commands.teardown);
+        if setup.is_empty() && teardown.is_empty() {
+            self.project_commands.remove(project_id);
+        } else {
+            self.project_commands
+                .insert(project_id.to_string(), ProjectCommands { setup, teardown });
+        }
     }
 
     // ----- Local unread flags ------------------------------------------------
@@ -970,9 +1193,11 @@ fn accept_version(mut store: WorkspaceStore) -> Option<WorkspaceStore> {
 /// Explicit schema migrations between workspace versions.
 ///
 /// Version 4 added local unread flags, pinned lists, and reviewed file sets.
-/// Older stores have none of them, so they start empty; duplicate list/session
-/// ids and unsorted reviewed paths are normalised so the in-memory invariants
-/// hold for hand-edited or future-merged files too.
+/// Version 5 added Git identity assignments, the worktree registry, archived
+/// worktrees, and per-project setup/teardown commands. Older stores have none
+/// of them, so they start empty; duplicate list/session/worktree ids and
+/// unsorted reviewed paths are normalised so the in-memory invariants hold for
+/// hand-edited or merged files too.
 fn migrate(store: &mut WorkspaceStore, from_version: u32) {
     if from_version < 4 {
         store.unread_sessions.clear();
@@ -982,6 +1207,48 @@ fn migrate(store: &mut WorkspaceStore, from_version: u32) {
     if from_version < 5 {
         store.git_identities.clear();
     }
+    let mut worktree_ids = HashSet::new();
+    let mut worktree_paths: Vec<String> = Vec::new();
+    store.worktrees.retain(|worktree| {
+        let valid = !worktree.id.trim().is_empty()
+            && !worktree.path.trim().is_empty()
+            && !worktree.name.trim().is_empty()
+            && worktree_ids.insert(worktree.id.clone())
+            && !worktree_paths
+                .iter()
+                .any(|path| paths_match(path, &worktree.path));
+        if valid {
+            worktree_paths.push(worktree.path.clone());
+        }
+        valid
+    });
+    let mut archived_ids = HashSet::new();
+    store.archived_worktrees.retain(|worktree| {
+        !worktree.id.trim().is_empty()
+            && !worktree.path.trim().is_empty()
+            && archived_ids.insert(worktree.id.clone())
+    });
+    for archived in &mut store.archived_worktrees {
+        let mut seen = HashSet::new();
+        archived
+            .session_ids
+            .retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
+    }
+    store.project_commands.retain(|project, commands| {
+        let clean = |lines: &mut Vec<String>| {
+            let mut seen = HashSet::new();
+            lines.retain(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && seen.insert(trimmed.to_string())
+            });
+            for line in lines.iter_mut() {
+                *line = line.trim().to_string();
+            }
+        };
+        clean(&mut commands.setup);
+        clean(&mut commands.teardown);
+        !project.trim().is_empty() && !commands.is_empty()
+    });
     store.reviewed_files.retain(|_, paths| {
         paths.sort();
         paths.dedup();
@@ -1652,7 +1919,13 @@ mod tests {
         }"#;
         std::fs::write(&path, fixture).unwrap();
         let store = WorkspaceStore::load_from(&path);
+        // Version 4 migrated forward to the current schema; unread and pinned
+        // lists are preserved and the new version-5 collections start empty.
         assert_eq!(store.version, WORKSPACE_VERSION);
+        assert!(store.git_identities.is_empty());
+        assert!(store.worktrees.is_empty());
+        assert!(store.archived_worktrees.is_empty());
+        assert!(store.project_commands.is_empty());
         assert!(store.is_marked_unread("ses_9"));
         assert_eq!(store.pinned_lists.len(), 2);
         assert_eq!(store.pinned_lists[0].name, "Focus");
@@ -1778,5 +2051,151 @@ mod tests {
         let blocked = directory.path().join("blocked");
         std::fs::write(&blocked, "occupied").unwrap();
         assert!(!store.save_to(&blocked.join("workspace.json")));
+    }
+}
+
+#[cfg(test)]
+mod worktree_store_tests {
+    use super::*;
+
+    fn record(id: &str, project: &str, name: &str, path: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            id: id.into(),
+            project_id: project.into(),
+            repo: "/repo".into(),
+            name: name.into(),
+            path: path.into(),
+            branch: format!("wt-{name}"),
+            base: Some("main".into()),
+            created_branch: true,
+            created_at: 1.0,
+        }
+    }
+
+    #[test]
+    fn worktree_registry_roundtrips_and_migrates_from_v4() {
+        let mut store = WorkspaceStore::default();
+        let id = store.register_worktree(record("", "p1", "auth", "/tmp/repo-worktrees/auth"));
+        assert!(id.starts_with("wt:"));
+        assert_eq!(store.worktrees_for_project("p1").len(), 1);
+        assert!(
+            store
+                .worktree_for_path("/tmp/repo-worktrees/auth")
+                .is_some()
+        );
+        assert_eq!(
+            store.project_for_worktree_path("/tmp/repo-worktrees/auth"),
+            Some("p1")
+        );
+        let archived = store
+            .archive_worktree(&id, Some("abc123".into()), vec!["s1".into()], 10.0, false)
+            .expect("archived record");
+        assert_eq!(archived.branch, "wt-auth");
+        assert_eq!(archived.head_sha.as_deref(), Some("abc123"));
+        assert!(store.worktrees.is_empty());
+        assert_eq!(store.archived_worktrees_for_project("p1").len(), 1);
+
+        let text = serde_json::to_string_pretty(&store).unwrap();
+        let restored: WorkspaceStore = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.version, WORKSPACE_VERSION);
+        assert_eq!(restored.archived_worktrees, store.archived_worktrees);
+        let taken = restored.archived_worktrees_for_project("p1")[0].id.clone();
+        assert!(restored.clone().take_archived_worktree(&taken).is_some());
+
+        // A version-4 workspace loads and migrates to version 5 with empty
+        // worktree collections and no commands.
+        let v4 = r#"{"version":4,"projects":[],"folders":[],"folder_sessions":{},"order":[],"active_project_id":null,"new_session_drafts":{},"collapsed_projects":[],"collapsed_sections":[],"hidden_sections":[],"unread_sessions":[],"pinned_lists":[],"reviewed_files":{}}"#;
+        let migrated: WorkspaceStore = serde_json::from_str(v4).unwrap();
+        assert_eq!(migrated.version, 4);
+        let migrated = accept_version(migrated).expect("accepted");
+        assert_eq!(migrated.version, WORKSPACE_VERSION);
+        assert!(migrated.worktrees.is_empty());
+        assert!(migrated.archived_worktrees.is_empty());
+        assert!(migrated.project_commands.is_empty());
+    }
+
+    #[test]
+    fn project_commands_persist_and_normalize() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.set_project_commands(
+            "p1",
+            ProjectCommands {
+                setup: vec![
+                    "  npm install  ".into(),
+                    "".into(),
+                    "npm install".into(),
+                    "npm run build".into(),
+                ],
+                teardown: vec!["npm run clean".into(), "   ".into()],
+            },
+        );
+        let saved = store.project_commands("p1");
+        assert_eq!(saved.setup, vec!["npm install", "npm run build"]);
+        assert_eq!(saved.teardown, vec!["npm run clean"]);
+        assert!(store.save_to(&path));
+
+        let loaded = WorkspaceStore::load_from(&path);
+        assert_eq!(loaded.project_commands("p1"), saved);
+        assert!(loaded.project_commands("missing").is_empty());
+
+        store.set_project_commands("p1", ProjectCommands::default());
+        assert!(store.project_commands("p1").is_empty());
+        assert!(!store.project_commands.contains_key("p1"));
+    }
+}
+
+#[cfg(test)]
+mod worktree_grouping_tests {
+    use super::*;
+    use rchamber_api::models::Session;
+    use serde_json::json;
+
+    fn session_in(id: &str, directory: &str) -> Session {
+        serde_json::from_value(json!({
+            "id": id,
+            "projectID": "p1",
+            "time": { "created": 1.0, "updated": 2.0 },
+            "location": { "directory": directory }
+        }))
+        .expect("session")
+    }
+
+    #[test]
+    fn worktree_sessions_group_under_their_project() {
+        let mut store = WorkspaceStore::default();
+        store.projects.push(ProjectEntry {
+            id: "p1".into(),
+            canonical: "/repo".into(),
+            name: "repo".into(),
+            name_override: None,
+            color: None,
+            hidden: false,
+            added_at: 1.0,
+            server: None,
+        });
+        store.register_worktree(WorktreeRecord {
+            id: String::new(),
+            project_id: "p1".into(),
+            repo: "/repo".into(),
+            name: "feature".into(),
+            path: "/repo-worktrees/feature".into(),
+            branch: "wt/feature".into(),
+            base: Some("main".into()),
+            created_branch: true,
+            created_at: 2.0,
+        });
+        let session = session_in("s1", "/repo-worktrees/feature");
+        let project = store.project_for_session(&session).expect("project");
+        assert_eq!(project.id, "p1");
+        assert!(store.worktree_for_path("/repo-worktrees/feature").is_some());
+        let main_session = session_in("s2", "/repo");
+        assert_eq!(
+            store
+                .project_for_session(&main_session)
+                .map(|p| p.id.as_str()),
+            Some("p1")
+        );
     }
 }

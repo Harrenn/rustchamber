@@ -367,6 +367,61 @@ fn pill_origin(dock: Dock) -> Pos2 {
     Pos2::new(dock.left, dock.top - PILL_HEIGHT)
 }
 
+/// Shows the merged answer stored on an LLM-merged session. The text comes
+/// from the explicit fusion request, so the session is useful before the user
+/// sends a follow-up prompt.
+fn fused_answer_card(
+    ui: &mut Ui,
+    p: &Palette,
+    meta: &rchamber_app::multirun::MultiRunMeta,
+    merged: &str,
+) {
+    egui::Frame::new()
+        .fill(p.bg_soft)
+        .stroke(egui::Stroke::new(theme::HAIRLINE, p.border))
+        .corner_radius(theme::radius::MD)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::icon(ui, Icon::Spark, 14.0, p.primary);
+                ui.label(
+                    RichText::new("LLM-merged answer")
+                        .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                        .color(p.fg),
+                );
+                if let Some(judge) = &meta.judge {
+                    ui.label(
+                        RichText::new(format!("judge: {judge}"))
+                            .font(theme::font_mono(theme::TEXT_MICRO))
+                            .color(p.fg_muted),
+                    );
+                }
+                if !meta.sources.is_empty() {
+                    ui.label(
+                        RichText::new(format!("merged from {} runs", meta.sources.len()))
+                            .font(theme::font(theme::TEXT_MICRO))
+                            .color(p.fg_muted),
+                    );
+                }
+            });
+            if let Some(note) = &meta.cost_note {
+                ui.label(
+                    RichText::new(note)
+                        .font(theme::font(theme::TEXT_MICRO))
+                        .color(p.fg_muted),
+                );
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(merged)
+                    .font(theme::font(theme::TEXT_UI_LABEL))
+                    .color(p.fg),
+            );
+        });
+    ui.add_space(8.0);
+}
+
 fn transcript(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -466,6 +521,13 @@ fn transcript(
             }
             centered_column(ui, |ui| {
                 list_header(ui, p, has_more, &mut load_older);
+                if let Some(chat) = &model.active
+                    && let Some(meta) = rchamber_app::multirun::meta_from_session(&chat.session)
+                    && meta.is_fused()
+                    && let Some(merged) = meta.merged.as_deref()
+                {
+                    fused_answer_card(ui, p, &meta, merged);
+                }
                 let Some(chat) = &model.active else {
                     return;
                 };

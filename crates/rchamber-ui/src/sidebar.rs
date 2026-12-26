@@ -227,6 +227,16 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     } else {
         sessions.to_vec()
     };
+    let run_groups: Vec<crate::runs::RunGroup> = app
+        .ui
+        .runs
+        .state
+        .groups
+        .iter()
+        .rev()
+        .filter(|group| group.has_active_sessions() || !group.launch_done)
+        .cloned()
+        .collect();
 
     let duration = motion_time(&ctx, DISCLOSURE_SECONDS);
     let detailed = display.detailed_rows;
@@ -244,6 +254,69 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .auto_shrink([false, false])
         .max_height(body_height)
         .show(ui, |ui| {
+            if quiz.is_empty() && !run_groups.is_empty() {
+                caption(ui, &p, "Parallel runs");
+                for group in &run_groups {
+                    let title = if group.title.trim().is_empty() {
+                        "Parallel run"
+                    } else {
+                        group.title.trim()
+                    };
+                    let label = format!("{title}  ·  {}", group.progress_label());
+                    let (row, response) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), ROW_HEIGHT),
+                        Sense::click(),
+                    );
+                    widgets::pointer(ui, &response);
+                    if response.hovered() {
+                        ui.painter().rect_filled(
+                            row.shrink2(Vec2::new(ROW_PAD_END, 2.0)),
+                            CornerRadius::same(theme::radius::SM),
+                            p.hover,
+                        );
+                    }
+                    icons::paint(
+                        ui,
+                        Icon::Layers,
+                        Rect::from_center_size(
+                            egui::Pos2::new(row.left() + ROW_STATE_CENTER, row.center().y),
+                            Vec2::splat(MARK),
+                        ),
+                        p.fg_muted,
+                    );
+                    let galley = WidgetText::from(
+                        RichText::new(label)
+                            .font(theme::font(theme::TEXT_UI_LABEL))
+                            .color(p.fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        (row.width() - ROW_TEXT_INSET - ROW_END_INSET).max(40.0),
+                        TextStyle::Body,
+                    );
+                    ui.painter().galley(
+                        egui::Pos2::new(
+                            row.left() + ROW_TEXT_INSET,
+                            row.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        p.fg,
+                    );
+                    let accessible = format!(
+                        "Parallel runs {title}, {} of {} finished. Open the run overview.",
+                        group.done_count(),
+                        group.total_count()
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone())
+                    });
+                    if response.clicked() {
+                        crate::runs::open_overview(app);
+                    }
+                }
+                ui.add_space(SECTION_GAP);
+            }
             if !quiz.is_empty() {
                 caption(ui, &p, "Search results");
                 if search_results.is_empty() {
@@ -2288,6 +2361,18 @@ fn session_row(
     let marked_unread = app.model.workspace_store.is_marked_unread(&session.id);
     let pinned = app.model.is_pinned(session);
     let work = app.model.is_work(session);
+    let worktree_tag = session
+        .directory()
+        .and_then(|directory| app.model.workspace_store.worktree_for_path(directory))
+        .map(|record| format!("{} · {}", record.name, record.branch));
+    let tag_galley = worktree_tag.as_ref().map(|text| {
+        ui.painter()
+            .layout_no_wrap(text.clone(), theme::font_mono(10.0), p.fg_muted)
+    });
+    let tag_width = tag_galley
+        .as_ref()
+        .map(|galley| galley.size().x + 8.0 + 6.0)
+        .unwrap_or(0.0);
     let state_note = if pending {
         "needs permission"
     } else if running {
@@ -2303,6 +2388,19 @@ fn session_row(
     if !state_note.is_empty() {
         accessible.push_str(", ");
         accessible.push_str(state_note);
+    }
+    if let Some(tag) = &worktree_tag {
+        accessible.push_str(", worktree ");
+        accessible.push_str(tag);
+    }
+    if let Some(meta) = rchamber_app::multirun::meta_from_session(session)
+        && !meta.is_fused()
+    {
+        accessible.push_str(&format!(
+            ", parallel run {} of {}",
+            meta.index + 1,
+            meta.total.max(1)
+        ));
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, true, active, accessible.clone())
@@ -2400,7 +2498,7 @@ fn session_row(
                 .map(|galley| galley.size().x + 4.0)
                 .unwrap_or(0.0)
         };
-        ROW_END_INSET + meta_width + marker_width
+        ROW_END_INSET + meta_width + marker_width + tag_width
     };
     let title_left = card.left() + ROW_TEXT_INSET;
     let title_room = (card.right() - title_left - trailing).max(40.0);
@@ -2504,6 +2602,20 @@ fn session_row(
                     egui::Pos2::new(end - MARK * 0.5, mark_y),
                     Vec2::splat(MARK),
                 ),
+                p.fg_muted,
+            );
+            end -= MARK + 4.0;
+        }
+        if let Some(galley) = &tag_galley {
+            let chip = Rect::from_min_size(
+                egui::Pos2::new(end - galley.size().x - 8.0, card.center().y - 8.0),
+                Vec2::new(galley.size().x + 8.0, 16.0),
+            );
+            ui.painter()
+                .rect_filled(chip, CornerRadius::same(4), p.tag_bg);
+            ui.painter().galley(
+                egui::Pos2::new(chip.left() + 4.0, card.center().y - galley.size().y * 0.5),
+                galley.clone(),
                 p.fg_muted,
             );
         }
@@ -3204,16 +3316,30 @@ fn session_menu(
             app.ui.session_menu = None;
         }
         items.push(response);
+        let worktree_local = crate::worktrees::project_for_session(app, session).is_some();
+        let worktree_busy =
+            crate::worktrees::session_is_busy(app, &session.id) || running(app, session);
+        let worktree_enabled = worktree_local && !worktree_busy;
         let response = crate::widgets::menu_item_ex(
             ui,
             "Move to worktree",
             Some(Icon::Branch),
             None,
             false,
-            false,
+            worktree_enabled,
             p,
         );
-        let response = response.on_hover_text("Worktree support is coming next");
+        let response = if worktree_enabled {
+            response.on_hover_text("Create a worktree and move this idle session into it")
+        } else if worktree_busy {
+            response.on_hover_text("Wait for this session to finish before moving it")
+        } else {
+            response.on_hover_text("Worktrees are only available for local Git projects")
+        };
+        if response.clicked() {
+            crate::worktrees::open_for_session(app, &session.id);
+            app.ui.session_menu = None;
+        }
         items.push(response);
         let response =
             crate::widgets::menu_item(ui, "Move session…", Some(Icon::FolderInput), None, p);

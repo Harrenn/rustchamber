@@ -3404,6 +3404,227 @@ fn projects(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     if let Some(directory) = switch {
         app.set_workspace(directory);
     }
+
+    // Worktrees and parallel-run housekeeping settings.
+    let mut root_text = app.settings.worktree_root.clone().unwrap_or_default();
+    let mut root_changed = false;
+    section(ui, p, "Worktrees", "Local Git only", None, false, |ui| {
+        if !crate::worktrees::is_local(app) {
+            muted(
+                ui,
+                p,
+                "Worktrees are only available for local repositories on this computer. Remote and SSH workspaces cannot create worktrees.",
+            );
+            return;
+        }
+        field_row(
+            ui,
+            p,
+            "Worktree root",
+            Some(
+                "Where new worktrees are created. Leave empty for the sibling <repo>-worktrees folder.",
+            ),
+            |ui| {
+                if widgets::text_field(
+                    ui,
+                    &mut root_text,
+                    "Default: sibling <repo>-worktrees folder",
+                    p,
+                    Id::unique("settings-worktree-root"),
+                )
+                .changed()
+                {
+                    root_changed = true;
+                }
+            },
+        );
+    });
+    if root_changed {
+        let trimmed = root_text.trim();
+        app.settings.worktree_root = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        app.settings.save();
+    }
+
+    // Housekeeping model used as the default judge for explicit run fusion.
+    let mut model_options: Vec<(String, String)> =
+        vec![(String::new(), "None — ask every time".to_string())];
+    for model in app.model.enabled_models() {
+        let key = format!("{}/{}", model.provider_id, model.id);
+        model_options.push((key.clone(), format!("{} · {}", model.display_name(), key)));
+    }
+    let mut housekeeping = app
+        .settings
+        .housekeeping_model
+        .as_ref()
+        .map(rchamber_api::models::ModelRef::key)
+        .unwrap_or_default();
+    let current_housekeeping = housekeeping.clone();
+    let mut housekeeping_changed = false;
+    section(
+        ui,
+        p,
+        "Parallel runs",
+        "Housekeeping model",
+        None,
+        false,
+        |ui| {
+            field_row(
+                ui,
+                p,
+                "Default judge model",
+                Some(
+                    "Preselected when fusing run results. Fusion still requires an explicit confirmation.",
+                ),
+                |ui| {
+                    if widgets::select(
+                        ui,
+                        &mut housekeeping,
+                        &model_options,
+                        "None — ask every time",
+                        p,
+                    ) {
+                        housekeeping_changed = true;
+                    }
+                },
+            );
+        },
+    );
+    if housekeeping_changed || housekeeping != current_housekeeping {
+        app.settings.housekeeping_model = if housekeeping.trim().is_empty() {
+            None
+        } else {
+            app.model
+                .models
+                .iter()
+                .find(|model| format!("{}/{}", model.provider_id, model.id) == housekeeping)
+                .map(|model| rchamber_api::models::ModelRef {
+                    id: model.id.clone(),
+                    provider_id: model.provider_id.clone(),
+                    variant: None,
+                })
+                .or_else(|| {
+                    housekeeping.split_once('/').map(|(provider, id)| {
+                        rchamber_api::models::ModelRef {
+                            id: id.to_string(),
+                            provider_id: provider.to_string(),
+                            variant: None,
+                        }
+                    })
+                })
+        };
+        app.settings.save();
+    }
+
+    // Per-project setup and teardown commands.
+    if crate::worktrees::is_local(app) {
+        let mut save_project: Option<String> = None;
+        let project_ids: Vec<(String, String)> = app
+            .model
+            .workspace_projects()
+            .into_iter()
+            .map(|project| (project.id.clone(), project.display_name().to_string()))
+            .collect();
+        let mut reset_project: Option<String> = None;
+        section(
+            ui,
+            p,
+            "Worktree setup & teardown commands",
+            "One command per line",
+            None,
+            true,
+            |ui| {
+                if project_ids.is_empty() {
+                    muted(ui, p, "No projects yet.");
+                    return;
+                }
+                for (id, name) in &project_ids {
+                    let stored = app.model.workspace_store.project_commands(id);
+                    let entry = app
+                        .ui
+                        .worktrees
+                        .settings_commands
+                        .entry(id.clone())
+                        .or_insert_with(|| {
+                            (
+                                rchamber_app::worktree::command_lines_text(&stored.setup),
+                                rchamber_app::worktree::command_lines_text(&stored.teardown),
+                            )
+                        });
+                    ui.label(
+                        RichText::new(name)
+                            .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                            .color(p.fg),
+                    );
+                    muted(
+                        ui,
+                        p,
+                        "Setup runs in a visible terminal tab when a worktree is created; teardown runs after it is archived. Secret-looking flags are redacted in the audit log.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            muted(ui, p, "Setup");
+                            widgets::textarea_ex(
+                                ui,
+                                &mut entry.0,
+                                "e.g. npm install",
+                                true,
+                                p,
+                                Id::unique(("settings-worktree-setup", id.as_str())),
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            muted(ui, p, "Teardown");
+                            widgets::textarea_ex(
+                                ui,
+                                &mut entry.1,
+                                "e.g. docker compose down",
+                                true,
+                                p,
+                                Id::unique(("settings-worktree-teardown", id.as_str())),
+                            );
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, "Save commands", None, p).clicked() {
+                            save_project = Some(id.clone());
+                        }
+                        if widgets::ghost_button(ui, "Reset", None, p).clicked() {
+                            reset_project = Some(id.clone());
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            },
+        );
+        if let Some(id) = save_project
+            && let Some((setup, teardown)) = app.ui.worktrees.settings_commands.get(&id).cloned()
+        {
+            app.model.workspace_store.set_project_commands(
+                &id,
+                rchamber_app::ProjectCommands {
+                    setup: rchamber_app::worktree::parse_command_lines(&setup),
+                    teardown: rchamber_app::worktree::parse_command_lines(&teardown),
+                },
+            );
+            app.model.workspace_store.save();
+            app.model
+                .toast(ToastKind::Success, "Worktree commands saved");
+        }
+        if let Some(id) = reset_project {
+            let stored = app.model.workspace_store.project_commands(&id);
+            app.ui.worktrees.settings_commands.insert(
+                id,
+                (
+                    rchamber_app::worktree::command_lines_text(&stored.setup),
+                    rchamber_app::worktree::command_lines_text(&stored.teardown),
+                ),
+            );
+        }
+    }
 }
 
 fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {

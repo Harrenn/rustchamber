@@ -547,6 +547,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             changes(ui, &p, &mut state, &mut actions);
             commit_box(ui, &p, &mut state, &mut actions, app);
             stashes_section(ui, &p, &mut state, &mut actions, app);
+            if let Some(root) = state.root.as_ref() {
+                let root = root.to_string_lossy().to_string();
+                crate::worktrees::panel_section(ui, app, &root);
+            }
             history(ui, &p, &mut state, &mut actions);
             pull_request_card(ui, &p, &mut state, &mut actions, app);
             ui.add_space(16.0);

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+﻿use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rchamber_api::ProbeStatus;
 use rchamber_api::models::ServerInfo;
@@ -719,7 +719,7 @@ impl AppModel {
             }
             BackendEvent::Server(info) => {
                 self.connection_detail =
-                    Some(format!("OpenCode {} · pid {}", info.version, info.pid));
+                    Some(format!("OpenCode {} Â· pid {}", info.version, info.pid));
                 self.server = Some(*info);
             }
             BackendEvent::Sessions(sessions) => {
@@ -1286,6 +1286,15 @@ impl AppModel {
                     self.github.create_result = Some((request_id, Err(error)));
                 }
             },
+            BackendEvent::WorktreesLoaded { .. }
+            | BackendEvent::WorktreeCreated { .. }
+            | BackendEvent::WorktreeArchived { .. }
+            | BackendEvent::WorktreeRestored { .. }
+            | BackendEvent::WorktreeChecked { .. }
+            | BackendEvent::MultiRunLaunchDone { .. }
+            | BackendEvent::RunsFuseStarted { .. }
+            | BackendEvent::RunsFused { .. }
+            | BackendEvent::SessionAnswerLoaded { .. } => {}
         }
     }
 
@@ -2031,13 +2040,17 @@ impl AppModel {
     }
 
     pub fn sessions_for_project(&self, project: &ProjectEntry) -> Vec<&Session> {
+        let worktrees = self.workspace_store.worktrees_for_project(&project.id);
         self.sessions
             .iter()
             .filter(|session| {
                 session.project_id == project.id
-                    || session
-                        .directory()
-                        .is_some_and(|directory| paths_match(directory, &project.canonical))
+                    || session.directory().is_some_and(|directory| {
+                        paths_match(directory, &project.canonical)
+                            || worktrees
+                                .iter()
+                                .any(|worktree| paths_match(directory, &worktree.path))
+                    })
             })
             .collect()
     }
@@ -3648,18 +3661,18 @@ mod tests {
     #[test]
     fn extension_context_attachments_use_active_or_home_composer_with_provenance() {
         let mut model = AppModel::default();
-        let text = "SQLite · data.db · table notes · rows 1–1 of 1 preview rows\n\n```csv\nid,body\n1,one\n```";
+        let text = "SQLite Â· data.db Â· table notes Â· rows 1â€“1 of 1 preview rows\n\n```csv\nid,body\n1,one\n```";
         model.apply(BackendEvent::ExtensionContextAttachment {
             text: text.into(),
             name: Some("notes rows 1-1.csv".into()),
-            description: Some("SQLite · data.db · table notes".into()),
+            description: Some("SQLite Â· data.db Â· table notes".into()),
         });
         assert_eq!(model.attachments_for("home").len(), 1);
         let item = &model.attachment_items_for("home")[0];
         assert_eq!(item.file.name.as_deref(), Some("notes rows 1-1.csv"));
         assert_eq!(
             item.file.description.as_deref(),
-            Some("SQLite · data.db · table notes")
+            Some("SQLite Â· data.db Â· table notes")
         );
         assert_eq!(item.file.mime, "text/plain");
         assert_eq!(item.size, text.len() as u64);
@@ -3681,7 +3694,7 @@ mod tests {
             None,
         ))));
         model.apply(BackendEvent::ExtensionContextAttachment {
-            text: "> Source: Word document · report.docx · Paragraph 1".into(),
+            text: "> Source: Word document Â· report.docx Â· Paragraph 1".into(),
             name: None,
             description: None,
         });

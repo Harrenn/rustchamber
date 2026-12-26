@@ -136,9 +136,13 @@ pub struct Settings {
     /// Start new terminal shells as login shells (`-l`, macOS/Linux only).
     #[serde(default)]
     pub terminal_login_shell: bool,
+    /// Optional folder that holds worktrees instead of the default sibling
+    /// `<repo>-worktrees` directory.
+    #[serde(default)]
+    pub worktree_root: Option<String>,
     /// Optional model used for background helpers (commit message drafting,
-    /// future walkthroughs). Falls back to the active session model, then the
-    /// first enabled model.
+    /// run fusion, walkthroughs). Falls back to the active session model, then
+    /// the first enabled model.
     #[serde(default)]
     pub housekeeping_model: Option<ModelRef>,
     /// Show the gitmoji picker in the commit form. Off by default.
@@ -225,6 +229,7 @@ impl Default for Settings {
             effort_by_model: std::collections::BTreeMap::new(),
             terminal_shell: None,
             terminal_login_shell: false,
+            worktree_root: None,
             housekeeping_model: None,
             gitmoji_enabled: false,
             git_identities: Vec::new(),
@@ -959,5 +964,38 @@ mod tests {
         settings.theme_migrated = true;
         settings.resolve_theme_migration(false);
         assert_eq!(settings.appearance.brightness, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod worktree_settings_tests {
+    use super::*;
+    use rchamber_api::models::ModelRef;
+
+    #[test]
+    fn worktree_root_and_housekeeping_model_roundtrip_with_defaults() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.worktree_root.is_none());
+        assert!(legacy.housekeeping_model.is_none());
+
+        let settings = Settings {
+            worktree_root: Some("/tmp/worktrees".into()),
+            housekeeping_model: Some(ModelRef {
+                id: "judge".into(),
+                provider_id: "provider".into(),
+                variant: None,
+            }),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string_pretty(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.worktree_root.as_deref(), Some("/tmp/worktrees"));
+        let model = restored.housekeeping_model.expect("housekeeping model");
+        assert_eq!(model.key(), "provider/judge");
+        // Older settings files without the new keys still load.
+        let fixture: Settings =
+            serde_json::from_str(include_str!("../tests/fixtures/settings-0.4.0.json")).unwrap();
+        assert!(fixture.worktree_root.is_none());
+        assert!(fixture.housekeeping_model.is_none());
     }
 }

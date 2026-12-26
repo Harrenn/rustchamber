@@ -8,12 +8,14 @@ pub mod files;
 pub mod format;
 pub mod github;
 pub mod live;
+pub mod multirun;
 pub mod oneshot;
 pub mod search;
 pub mod snippets;
 pub mod state;
 pub mod vault;
 pub mod workspace;
+pub mod worktree;
 
 pub use action::{
     Action, BackendEvent, BootConnection, BootOutcome, BootTarget, CapabilityPrompt, CliStatus,
@@ -51,6 +53,6 @@ pub use state::{
     GitHubView, GitView, PendingPermission, ProbeState, Startup, Toast, now_ms,
 };
 pub use workspace::{
-    DisplayPrefs, PinnedList, ProjectEntry, ProjectSort, SessionGrouping, WORKSPACE_VERSION,
-    WorkspaceStore,
+    ArchivedWorktree, DisplayPrefs, PinnedList, ProjectCommands, ProjectEntry, ProjectSort,
+    SessionGrouping, WORKSPACE_VERSION, WorkspaceStore, WorktreeRecord,
 };

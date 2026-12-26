@@ -42,6 +42,9 @@ struct Tab {
     urls: Vec<String>,
     /// Set by the header button, context menu or keyboard shortcut.
     pending_attach: bool,
+    /// Commands typed into this tab once its PTY has spawned (worktree setup
+    /// and teardown). Shown to the user; never hidden.
+    pending_commands: Vec<String>,
 }
 
 impl Tab {
@@ -57,6 +60,7 @@ impl Tab {
             options,
             urls: Vec::new(),
             pending_attach: false,
+            pending_commands: Vec::new(),
         }
     }
 
@@ -147,6 +151,16 @@ impl TerminalState {
             self.new_tab();
         }
         self.active = self.active.min(self.tabs.len() - 1);
+    }
+
+    fn queue_commands(&mut self, title: String, commands: Vec<String>) {
+        let number = self.next_id;
+        self.next_id += 1;
+        let mut tab = Tab::new(number, title, self.options.clone());
+        tab.pending_commands = commands;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.tabs[self.active].focus = true;
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -564,6 +578,27 @@ impl TerminalState {
     }
 }
 
+/// Opens a visible terminal tab in `cwd` titled `title` and types `commands`
+/// into it once the PTY is ready. Returns false when there is nothing to run.
+pub fn queue_commands(
+    ctx: &egui::Context,
+    cwd: &str,
+    title: &str,
+    commands: &[String],
+    options: TerminalOptions,
+) -> bool {
+    if commands.is_empty() || !Path::new(cwd).is_dir() {
+        return false;
+    }
+    let handle = TerminalState::handle(ctx, cwd);
+    let mut state = handle.lock().unwrap_or_else(|error| error.into_inner());
+    state.cwd = cwd.to_string();
+    state.options = options;
+    state.close_panel = false;
+    state.queue_commands(title.to_string(), commands.to_vec());
+    true
+}
+
 pub fn has_focus(ctx: &egui::Context) -> bool {
     let cwd = ctx
         .data(|data| data.get_temp::<String>(Id::unique("terminal-current-directory")))
@@ -583,7 +618,12 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
 
 pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let palette = app.palette.clone();
-    let cwd = app.workspace_directory();
+    let mut cwd = app.workspace_directory();
+    if let Some(override_cwd) = app.ui.terminal_cwd_override.clone()
+        && Path::new(&override_cwd).is_dir()
+    {
+        cwd = override_cwd;
+    }
     let ctx = ui.ctx().clone();
     let options = TerminalOptions {
         shell: app.settings.terminal_shell.clone(),
@@ -614,6 +654,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     if state.close_panel {
         state.close_panel = false;
         app.ui.context_open = false;
+        app.ui.terminal_cwd_override = None;
         return;
     }
     state.action_bar(ui, &palette, remote);
@@ -728,6 +769,13 @@ fn render_tab(tab: &mut Tab, ui: &mut Ui, p: &Palette, ctx: &egui::Context, cwd:
     }
 
     if let Some(terminal) = tab.terminal.as_mut() {
+        if !tab.pending_commands.is_empty() {
+            let commands = std::mem::take(&mut tab.pending_commands);
+            for command in commands {
+                let line = format!("{command}\r");
+                let _ = terminal.write(line.as_bytes());
+            }
+        }
         terminal.resize(columns, rows);
     }
 
