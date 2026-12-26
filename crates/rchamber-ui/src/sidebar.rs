@@ -356,7 +356,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                     empty_state(ui, &p, false);
                 } else {
                     let show_all = app.ui.timeline_show_all;
-                    let height = roots_height(&sessions, &roots, detailed, show_all, &ctx);
+                    let height = roots_height(app, &sessions, &roots, detailed, show_all, &ctx);
                     let reveal = motion::Animated::new("sidebar/timeline")
                         .with_duration(duration)
                         .with_easing(motion::Easing::EaseOut)
@@ -434,7 +434,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                         .collapsed_sections
                         .contains("in_progress");
                     let show_all = app.ui.in_progress_show_all;
-                    let height = roots_height(&sessions, &in_progress, detailed, show_all, &ctx);
+                    let height =
+                        roots_height(app, &sessions, &in_progress, detailed, show_all, &ctx);
                     let reveal = motion::Animated::new("sidebar/in-progress")
                         .with_duration(duration)
                         .with_easing(motion::Easing::EaseOut)
@@ -508,6 +509,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                             show_all,
                             &app.ui.show_all_folders,
                             &ctx,
+                            &app.leads,
                         );
                         let reveal = motion::Animated::new("sidebar/chats")
                             .with_duration(duration)
@@ -583,6 +585,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                             show_all,
                             &app.ui.show_all_folders,
                             &ctx,
+                            &app.leads,
                         )
                     };
                     let reveal = motion::Animated::new(("sidebar/project", &project.id))
@@ -1301,6 +1304,7 @@ fn layout_height(
     loose_show_all: bool,
     show_all_folders: &HashSet<String>,
     ctx: &egui::Context,
+    leads: &rchamber_app::LeadStore,
 ) -> f32 {
     let mut height = 0.0;
     for group in &layout.folders {
@@ -1312,11 +1316,11 @@ fn layout_height(
             height += EMPTY_ROW_HEIGHT + BOTTOM_GAP;
         } else {
             let show_all = show_all_folders.contains(&group.folder.id);
-            height += roots_height(all, &group.sessions, detailed, show_all, ctx);
+            height += roots_height_ids(all, &group.sessions, detailed, show_all, ctx, leads);
         }
     }
     if !layout.loose.is_empty() {
-        height += roots_height(all, &layout.loose, detailed, loose_show_all, ctx);
+        height += roots_height_ids(all, &layout.loose, detailed, loose_show_all, ctx, leads);
     }
     height
 }
@@ -1387,7 +1391,7 @@ fn folder_section(
     let height = if group.sessions.is_empty() {
         EMPTY_ROW_HEIGHT + BOTTOM_GAP
     } else {
-        roots_height(all, &group.sessions, detailed, show_all, ctx)
+        roots_height(app, all, &group.sessions, detailed, show_all, ctx)
     };
     let reveal = if collapsed { 0.0 } else { 1.0 };
     let mut select = None;
@@ -2365,7 +2369,19 @@ fn session_row(
         .directory()
         .and_then(|directory| app.model.workspace_store.worktree_for_path(directory))
         .map(|record| format!("{} · {}", record.name, record.branch));
-    let tag_galley = worktree_tag.as_ref().map(|text| {
+    let lead_tag = if app.leads.is_lead(&session.id) {
+        Some(if app.leads.is_active_lead(&session.id) {
+            "Lead".to_string()
+        } else {
+            "Lead (stopped)".to_string()
+        })
+    } else if app.leads.lead_for_child(&session.id).is_some() {
+        Some("Lead child".to_string())
+    } else {
+        None
+    };
+    let tag_text = worktree_tag.clone().or_else(|| lead_tag.clone());
+    let tag_galley = tag_text.as_ref().map(|text| {
         ui.painter()
             .layout_no_wrap(text.clone(), theme::font_mono(10.0), p.fg_muted)
     });
@@ -2391,6 +2407,10 @@ fn session_row(
     }
     if let Some(tag) = &worktree_tag {
         accessible.push_str(", worktree ");
+        accessible.push_str(tag);
+    }
+    if let Some(tag) = &lead_tag {
+        accessible.push_str(", ");
         accessible.push_str(tag);
     }
     if let Some(meta) = rchamber_app::multirun::meta_from_session(session)
@@ -2850,9 +2870,7 @@ fn root_list(
         roots.len().min(MAX_VISIBLE_ROOTS)
     };
     for root in roots.iter().take(shown) {
-        let has_children = all
-            .iter()
-            .any(|session| session.parent_id.as_deref() == Some(root.id.as_str()));
+        let has_children = !child_sessions(app, all, &root.id).is_empty();
         let expanded = tree_expanded(ctx, &root.id);
         let event = session_row(
             ui,
@@ -2887,6 +2905,31 @@ fn root_list(
     ListOutcome { select, show_all }
 }
 
+/// Ids of the sessions shown under `parent_id`: server-reported child
+/// sessions first, then sessions handed to it as a lead (local mapping),
+/// without duplicates.
+fn child_ids(leads: &rchamber_app::LeadStore, all: &[Session], parent_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = all
+        .iter()
+        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
+        .map(|session| session.id.clone())
+        .collect();
+    for child in leads.children_sessions(parent_id, all) {
+        if !out.iter().any(|existing| existing == &child.id) {
+            out.push(child.id.clone());
+        }
+    }
+    out
+}
+
+/// Sessions shown under `parent_id` (see [`child_ids`]).
+fn child_sessions<'a>(app: &RustChamber, all: &'a [Session], parent_id: &str) -> Vec<&'a Session> {
+    child_ids(&app.leads, all, parent_id)
+        .into_iter()
+        .filter_map(|id| all.iter().find(|session| session.id == id))
+        .collect()
+}
+
 fn render_children(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -2898,13 +2941,15 @@ fn render_children(
     show_project: bool,
     select: &mut Option<String>,
 ) {
-    for child in all
-        .iter()
-        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
-    {
-        let has_children = all
-            .iter()
-            .any(|session| session.parent_id.as_deref() == Some(child.id.as_str()));
+    let child_ids: Vec<String> = child_sessions(app, all, parent_id)
+        .into_iter()
+        .map(|session| session.id.clone())
+        .collect();
+    for child_id in child_ids {
+        let Some(child) = all.iter().find(|session| session.id == child_id) else {
+            continue;
+        };
+        let has_children = !child_sessions(app, all, &child.id).is_empty();
         let expanded = tree_expanded(ctx, &child.id);
         let event = session_row(
             ui,
@@ -2952,11 +2997,23 @@ fn row_height(depth: usize, detailed: bool) -> f32 {
 }
 
 fn roots_height(
+    app: &RustChamber,
     all: &[Session],
     roots: &[Session],
     detailed: bool,
     show_all: bool,
     ctx: &egui::Context,
+) -> f32 {
+    roots_height_ids(all, roots, detailed, show_all, ctx, &app.leads)
+}
+
+fn roots_height_ids(
+    all: &[Session],
+    roots: &[Session],
+    detailed: bool,
+    show_all: bool,
+    ctx: &egui::Context,
+    leads: &rchamber_app::LeadStore,
 ) -> f32 {
     let shown = if show_all {
         roots.len()
@@ -2967,7 +3024,7 @@ fn roots_height(
     for root in roots.iter().take(shown) {
         height += row_height(0, detailed);
         if tree_expanded(ctx, &root.id) {
-            height += subtree_height(all, ctx, &root.id);
+            height += subtree_height_ids(all, ctx, &root.id, leads);
         }
     }
     if roots.len() > MAX_VISIBLE_ROOTS {
@@ -2989,15 +3046,17 @@ fn flat_height(count: usize, detailed: bool, show_all: bool) -> f32 {
     height + BOTTOM_GAP
 }
 
-fn subtree_height(all: &[Session], ctx: &egui::Context, parent_id: &str) -> f32 {
+fn subtree_height_ids(
+    all: &[Session],
+    ctx: &egui::Context,
+    parent_id: &str,
+    leads: &rchamber_app::LeadStore,
+) -> f32 {
     let mut height = 0.0;
-    for child in all
-        .iter()
-        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
-    {
+    for child in child_ids(leads, all, parent_id) {
         height += CHILD_ROW_HEIGHT;
-        if tree_expanded(ctx, &child.id) {
-            height += subtree_height(all, ctx, &child.id);
+        if tree_expanded(ctx, &child) {
+            height += subtree_height_ids(all, ctx, &child, leads);
         }
     }
     height
@@ -3133,6 +3192,20 @@ fn menu_trigger_paint(ui: &Ui, p: &Palette, active: bool, hovered: bool, rect: R
         Rect::from_center_size(rect.center(), Vec2::splat(MENU_TRIGGER_GLYPH)),
         if active || hovered { p.fg } else { p.fg_muted },
     );
+}
+
+/// Display title of a lead session for menus and toasts.
+fn lead_title(app: &RustChamber, lead_id: &str) -> String {
+    app.model
+        .sessions
+        .iter()
+        .find(|session| session.id == lead_id)
+        .map(|session| session.title().to_string())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| {
+            let short: String = lead_id.chars().take(8).collect();
+            format!("Lead {short}")
+        })
 }
 
 fn session_menu(
@@ -3294,6 +3367,106 @@ fn session_menu(
             app.ui.session_menu = None;
         }
         items.push(response);
+        // Lead-lite: flag as a lead, stop/resume, hand off or detach.
+        let is_lead = app.leads.is_lead(&session.id);
+        let active_lead = app.leads.is_active_lead(&session.id);
+        let response = crate::widgets::menu_item(
+            ui,
+            if !is_lead {
+                "Make this session a lead"
+            } else if active_lead {
+                "Stop leading"
+            } else {
+                "Resume leading"
+            },
+            Some(Icon::Bot),
+            None,
+            p,
+        );
+        if response.clicked() {
+            let now = rchamber_app::now_ms() as i64;
+            if !is_lead {
+                app.leads.make_lead(&session.id, now);
+                app.model.toast(
+                    ToastKind::Success,
+                    "This session is now a lead. Write a brief above the chat.",
+                );
+            } else if active_lead {
+                app.leads.stop_leading(&session.id, now);
+                app.model.toast(
+                    ToastKind::Info,
+                    "Stopped leading. The brief and child sessions are kept.",
+                );
+            } else {
+                app.leads.resume_leading(&session.id, now);
+                app.model.toast(ToastKind::Success, "Leading resumed.");
+            }
+            app.leads.save();
+            app.ui.session_menu = None;
+        }
+        items.push(response);
+        if let Some(parent) = app
+            .leads
+            .lead_for_child(&session.id)
+            .map(|lead| lead.session_id.clone())
+        {
+            let title = lead_title(app, &parent);
+            let response = crate::widgets::menu_item(
+                ui,
+                &format!("Detach from lead: {title}"),
+                Some(Icon::Close),
+                None,
+                p,
+            );
+            if response.clicked() {
+                app.leads.detach_child(&session.id);
+                app.leads.save();
+                app.model
+                    .toast(ToastKind::Info, "Session detached from its lead.");
+                app.ui.session_menu = None;
+            }
+            items.push(response);
+        } else if !is_lead {
+            let leads: Vec<(String, String)> = app
+                .leads
+                .leads
+                .values()
+                .filter(|lead| lead.session_id != session.id)
+                .map(|lead| (lead.session_id.clone(), lead_title(app, &lead.session_id)))
+                .collect();
+            if !leads.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    crate::widgets::section_label(ui, "Hand to lead", p);
+                });
+                for (lead_id, title) in leads {
+                    let response = crate::widgets::menu_item(
+                        ui,
+                        &format!("Hand to: {title}"),
+                        Some(Icon::Bot),
+                        None,
+                        p,
+                    );
+                    if response.clicked() {
+                        let now = rchamber_app::now_ms() as i64;
+                        match app.leads.handoff(&session.id, &lead_id, now) {
+                            Ok(()) => {
+                                app.leads.save();
+                                app.model.toast(
+                                    ToastKind::Success,
+                                    format!("Handed to {title}. The child session stays a normal session."),
+                                );
+                            }
+                            Err(error) => {
+                                app.model.toast(ToastKind::Warning, error);
+                            }
+                        }
+                        app.ui.session_menu = None;
+                    }
+                    items.push(response);
+                }
+            }
+        }
         ui.add_space(2.0);
         crate::widgets::hline(ui, p, 0.0);
         ui.add_space(2.0);
@@ -5370,7 +5543,15 @@ mod tests {
         };
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx();
-            let height = layout_height(&all, &layout, false, false, &HashSet::new(), ctx);
+            let height = layout_height(
+                &all,
+                &layout,
+                false,
+                false,
+                &HashSet::new(),
+                ctx,
+                &rchamber_app::LeadStore::default(),
+            );
             let expected =
                 FOLDER_SLOT + EMPTY_ROW_HEIGHT + BOTTOM_GAP + FOLDER_SLOT + ROW_HEIGHT + BOTTOM_GAP;
             assert!((height - expected).abs() < 0.01);
@@ -5386,8 +5567,43 @@ mod tests {
         let roots = vec![all[0].clone()];
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx();
-            let height = roots_height(&all, &roots, false, false, ctx);
+            let height = roots_height_ids(
+                &all,
+                &roots,
+                false,
+                false,
+                ctx,
+                &rchamber_app::LeadStore::default(),
+            );
             let expected = ROW_HEIGHT + CHILD_ROW_HEIGHT + BOTTOM_GAP;
+            assert!((height - expected).abs() < 0.01);
+        });
+    }
+
+    #[test]
+    fn lead_children_are_grouped_under_their_lead_without_duplicates() {
+        let all = vec![
+            mk_session("lead", None, false),
+            mk_session("handed", None, false),
+            mk_session("server-child", Some("lead"), false),
+        ];
+        let mut leads = rchamber_app::LeadStore::default();
+        leads.make_lead("lead", 1);
+        leads.handoff("handed", "lead", 2).unwrap();
+        // A server-reported child handed to the same lead must appear once.
+        leads.handoff("server-child", "lead", 3).unwrap();
+        assert_eq!(
+            child_ids(&leads, &all, "lead"),
+            vec!["server-child".to_string(), "handed".to_string()]
+        );
+        // Stopping the lead keeps the grouping.
+        leads.stop_leading("lead", 4);
+        assert_eq!(child_ids(&leads, &all, "lead").len(), 2);
+        egui::__run_test_ui(|ui| {
+            let ctx = ui.ctx();
+            let roots = vec![all[0].clone()];
+            let height = roots_height_ids(&all, &roots, false, false, ctx, &leads);
+            let expected = ROW_HEIGHT + CHILD_ROW_HEIGHT * 2.0 + BOTTOM_GAP;
             assert!((height - expected).abs() < 0.01);
         });
     }
@@ -5399,9 +5615,10 @@ mod tests {
             .collect();
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx();
-            let collapsed = roots_height(&roots, &roots, false, false, ctx);
+            let leads = rchamber_app::LeadStore::default();
+            let collapsed = roots_height_ids(&roots, &roots, false, false, ctx, &leads);
             assert!((collapsed - (7.0 * ROW_HEIGHT + SHOW_MORE_HEIGHT + BOTTOM_GAP)).abs() < 0.01);
-            let expanded = roots_height(&roots, &roots, false, true, ctx);
+            let expanded = roots_height_ids(&roots, &roots, false, true, ctx, &leads);
             assert!((expanded - (10.0 * ROW_HEIGHT + SHOW_MORE_HEIGHT + BOTTOM_GAP)).abs() < 0.01);
         });
     }

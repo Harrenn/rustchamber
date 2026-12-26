@@ -502,6 +502,19 @@ pub enum Action {
     WalkthroughCancel {
         request_id: u64,
     },
+    /// Read the local usage roll-up (`usage.sqlite`) and emit `UsageLoaded`.
+    UsageLoad,
+    /// Clear the local usage roll-up and re-sync known sessions.
+    UsageReset,
+    /// Schedule a usage sync pass for every known session and reload the roll-up.
+    UsageSyncNow,
+    /// Read the cached provider quota snapshots without touching the network.
+    QuotaLoad,
+    /// Fetch quota windows for the listed providers (the ones enabled in
+    /// Settings). Only these providers' endpoints are contacted.
+    QuotaRefresh {
+        providers: Vec<String>,
+    },
 }
 
 /// One model selected in the parallel launch dialog.
@@ -843,6 +856,16 @@ pub enum BackendEvent {
         request_id: u64,
         result:
             Result<crate::walkthrough::WalkthroughPayload, crate::walkthrough::WalkthroughError>,
+    },
+    /// Full usage roll-up read from the local store.
+    UsageLoaded {
+        rows: Vec<crate::usage::UsageRow>,
+        projects: usize,
+        error: Option<String>,
+    },
+    /// Cached quota snapshots (last-known values), keyed by provider id.
+    QuotaLoaded {
+        snapshots: Vec<crate::quota::CachedQuota>,
     },
 }
 

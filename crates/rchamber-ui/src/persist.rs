@@ -149,6 +149,20 @@ pub struct Settings {
     /// Git identity profiles applied per repository with repo-local config.
     #[serde(default)]
     pub git_identities: Vec<IdentityProfile>,
+    /// Session cost warning threshold in dollars where the cost turns yellow.
+    /// Both thresholds are set together or both are `None` (warnings off).
+    #[serde(default)]
+    pub cost_warn_yellow: Option<f64>,
+    /// Session cost warning threshold in dollars where the cost turns red.
+    #[serde(default)]
+    pub cost_warn_red: Option<f64>,
+    /// Providers whose quota endpoints may be contacted (opt-in). Empty by
+    /// default: no provider is contacted until it is switched on.
+    #[serde(default)]
+    pub quota_providers: Vec<String>,
+    /// Show quota reset times as absolute local times instead of relative.
+    #[serde(default)]
+    pub quota_reset_absolute: bool,
     #[serde(skip)]
     pub theme_migrated: bool,
 }
@@ -231,6 +245,10 @@ impl Default for Settings {
             worktree_root: None,
             gitmoji_enabled: false,
             git_identities: Vec::new(),
+            cost_warn_yellow: None,
+            cost_warn_red: None,
+            quota_providers: Vec::new(),
+            quota_reset_absolute: false,
             theme_migrated: false,
         }
     }
@@ -1015,5 +1033,60 @@ mod worktree_settings_tests {
             serde_json::from_str(include_str!("../tests/fixtures/settings-0.4.0.json")).unwrap();
         assert!(fixture.worktree_root.is_none());
         assert!(fixture.housekeeping_model.is_none());
+    }
+
+    #[test]
+    fn usage_and_quota_settings_default_safely_and_round_trip() {
+        let fresh = Settings::default();
+        assert!(fresh.cost_warn_yellow.is_none());
+        assert!(fresh.cost_warn_red.is_none());
+        assert!(fresh.quota_providers.is_empty());
+        assert!(!fresh.quota_reset_absolute);
+        // Legacy settings files without the keys load with warnings off and
+        // every quota provider opt-out.
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.cost_warn_yellow.is_none());
+        assert!(legacy.cost_warn_red.is_none());
+        assert!(legacy.quota_providers.is_empty());
+
+        let settings = Settings {
+            cost_warn_yellow: Some(2.5),
+            cost_warn_red: Some(10.0),
+            quota_providers: vec!["claude".into(), "codex".into()],
+            quota_reset_absolute: true,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains("\"cost_warn_yellow\""));
+        assert!(text.contains("\"quota_providers\""));
+        let restored: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.cost_warn_yellow, Some(2.5));
+        assert_eq!(restored.cost_warn_red, Some(10.0));
+        assert_eq!(
+            restored.quota_providers,
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        assert!(restored.quota_reset_absolute);
+    }
+
+    #[test]
+    fn cost_threshold_settings_validation_rejects_yellow_at_or_above_red() {
+        use rchamber_app::{CostLevel, classify_cost, validate_cost_thresholds};
+
+        assert!(validate_cost_thresholds(Some(2.0), Some(10.0)).is_ok());
+        assert_eq!(
+            validate_cost_thresholds(Some(10.0), Some(10.0)).unwrap_err(),
+            "Yellow must be lower than red."
+        );
+        assert!(validate_cost_thresholds(Some(12.0), Some(10.0)).is_err());
+        assert!(validate_cost_thresholds(Some(2.0), None).is_err());
+        assert!(validate_cost_thresholds(None, Some(10.0)).is_err());
+        assert!(validate_cost_thresholds(Some(-1.0), Some(10.0)).is_err());
+        assert!(validate_cost_thresholds(None, None).is_ok());
+
+        assert_eq!(classify_cost(1.0, Some(2.0), Some(10.0)), CostLevel::Normal);
+        assert_eq!(classify_cost(2.0, Some(2.0), Some(10.0)), CostLevel::Yellow);
+        assert_eq!(classify_cost(10.5, Some(2.0), Some(10.0)), CostLevel::Red);
+        assert_eq!(classify_cost(50.0, None, None), CostLevel::Normal);
     }
 }

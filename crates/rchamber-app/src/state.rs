@@ -1,4 +1,4 @@
-﻿use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rchamber_api::ProbeStatus;
 use rchamber_api::models::ServerInfo;
@@ -618,6 +618,44 @@ impl WalkthroughState {
     }
 }
 
+/// Local usage roll-up loaded from `usage.sqlite` by the backend worker.
+#[derive(Clone, Debug, Default)]
+pub struct UsageView {
+    /// At least one load response has been applied.
+    pub loaded: bool,
+    /// Full roll-up rows (day x project x model).
+    pub rows: Vec<crate::usage::UsageRow>,
+    /// Number of projects with a sync cursor.
+    pub projects: usize,
+    /// Last read error, if any.
+    pub error: Option<String>,
+}
+
+/// Last-known provider quota snapshots cached by the backend worker.
+#[derive(Clone, Debug, Default)]
+pub struct QuotaView {
+    /// At least one cache load response has been applied.
+    pub loaded: bool,
+    pub snapshots: BTreeMap<String, crate::quota::CachedQuota>,
+}
+
+impl QuotaView {
+    pub fn snapshot(
+        &self,
+        provider: crate::quota::QuotaProvider,
+    ) -> Option<&crate::quota::CachedQuota> {
+        self.snapshots.get(provider.id())
+    }
+
+    pub fn apply(&mut self, snapshots: Vec<crate::quota::CachedQuota>) {
+        self.loaded = true;
+        self.snapshots = snapshots
+            .into_iter()
+            .map(|snapshot| (snapshot.provider.id().to_string(), snapshot))
+            .collect();
+    }
+}
+
 pub struct AppModel {
     pub connection: Connection,
     pub connection_detail: Option<String>,
@@ -674,6 +712,10 @@ pub struct AppModel {
     pub search_status: SearchIndexStatus,
     /// Latest palette message-search response.
     pub message_search: MessageSearchState,
+    /// Local usage roll-up shown on the Usage & Stats page.
+    pub usage: UsageView,
+    /// Cached provider quota snapshots.
+    pub quota: QuotaView,
 }
 
 impl Default for AppModel {
@@ -728,6 +770,8 @@ impl Default for AppModel {
             capability_prompts: Vec::new(),
             search_status: SearchIndexStatus::default(),
             message_search: MessageSearchState::default(),
+            usage: UsageView::default(),
+            quota: QuotaView::default(),
         }
     }
 }
@@ -1370,6 +1414,19 @@ impl AppModel {
                 request_id,
                 result,
             } => self.apply_walkthrough_loaded(workspace, request_id, result),
+            BackendEvent::UsageLoaded {
+                rows,
+                projects,
+                error,
+            } => {
+                self.usage.loaded = true;
+                self.usage.rows = rows;
+                self.usage.projects = projects;
+                self.usage.error = error;
+            }
+            BackendEvent::QuotaLoaded { snapshots } => {
+                self.quota.apply(snapshots);
+            }
         }
     }
 
@@ -4423,5 +4480,71 @@ mod tests {
         activate(&mut model, "ses_a");
         assert!(!model.is_unread(&model.sessions[0]));
         assert!(!model.workspace_store.is_marked_unread("ses_a"));
+    }
+
+    #[test]
+    fn usage_and_quota_events_update_model_views_only() {
+        let mut model = AppModel::default();
+        assert!(!model.usage.loaded);
+        assert!(model.usage.rows.is_empty());
+        assert!(!model.quota.loaded);
+
+        let row = crate::usage::UsageRow {
+            day: "2026-03-10".into(),
+            server_key: "local".into(),
+            project_key: "proj".into(),
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            variant: String::new(),
+            sessions: 1,
+            prompts: 2,
+            steps: 3,
+            input: 100,
+            output: 20,
+            reasoning: 0,
+            cache_read: 50,
+            cache_write: 0,
+            cost: 0.25,
+        };
+        model.apply(BackendEvent::UsageLoaded {
+            rows: vec![row.clone()],
+            projects: 2,
+            error: None,
+        });
+        assert!(model.usage.loaded);
+        assert_eq!(model.usage.rows, vec![row]);
+        assert_eq!(model.usage.projects, 2);
+        assert!(model.usage.error.is_none());
+
+        model.apply(BackendEvent::UsageLoaded {
+            rows: Vec::new(),
+            projects: 0,
+            error: Some("store unreadable".into()),
+        });
+        assert!(model.usage.rows.is_empty());
+        assert_eq!(model.usage.error.as_deref(), Some("store unreadable"));
+
+        let snapshot = crate::quota::CachedQuota {
+            provider: crate::quota::QuotaProvider::Claude,
+            status: crate::quota::QuotaStatus::NoWindows,
+            fetched_at_ms: 1_780_000_000_000,
+        };
+        model.apply(BackendEvent::QuotaLoaded {
+            snapshots: vec![snapshot],
+        });
+        assert!(model.quota.loaded);
+        assert_eq!(
+            model
+                .quota
+                .snapshot(crate::quota::QuotaProvider::Claude)
+                .map(|cached| cached.status.clone()),
+            Some(crate::quota::QuotaStatus::NoWindows)
+        );
+        assert!(
+            model
+                .quota
+                .snapshot(crate::quota::QuotaProvider::Codex)
+                .is_none()
+        );
     }
 }

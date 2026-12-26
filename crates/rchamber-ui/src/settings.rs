@@ -53,7 +53,6 @@ const CARD_MIN_HEIGHT: f32 = 132.0;
 const CARD_GAP_SETTINGS: f32 = 16.0;
 const CONNECTION_CARD_HEIGHT: f32 = 68.0;
 const CONNECTION_DIALOG_WIDTH: f32 = 440.0;
-const SETTINGS_GRID_MIN: f32 = 560.0;
 const CARD_COLUMNS_WIDE: f32 = 768.0;
 const CARD_COLUMNS_MEDIUM: f32 = 576.0;
 const LIST_ROW_HEIGHT: f32 = 34.0;
@@ -132,7 +131,7 @@ fn nav_title(section: Section) -> &'static str {
     match section {
         Section::General => "General & OpenCode Server",
         Section::Appearance => "Appearance & Theme Engine",
-        Section::Compute => "Compute & Quotas",
+        Section::Compute => "Usage & Stats",
         Section::Shortcuts => "Shortcuts & Keymap",
         Section::Extensions => "Extensions (Lua 5.4)",
         Section::About => "Privacy & Audit Log",
@@ -309,22 +308,24 @@ pub static PAGES: [Page; 17] = [
     },
     Page {
         section: Section::Compute,
-        label: "Compute & Quotas",
-        description: "Local keys, managed compute pass, quotas, and the server endpoint.",
+        label: "Usage & Stats",
+        description: "Local usage roll-ups, efficiency metrics, CSV export, cost warnings, and opt-in provider quotas.",
         group: Group::General,
         keywords: &[
             "compute",
             "quota",
             "quotas",
             "usage",
-            "byok",
-            "managed",
-            "pass",
+            "stats",
+            "statistics",
+            "tokens",
+            "cost",
+            "spend",
+            "csv",
+            "export",
             "billing",
-            "telemetry",
-            "privacy",
-            "fallback",
-            "endpoint",
+            "estimate",
+            "thresholds",
             "local",
         ],
     },
@@ -893,7 +894,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Agents => agents(ui, app, &p),
                         Section::Commands => commands(ui, app, &p),
                         Section::Skills => skills(ui, app, &p),
-                        Section::Compute => compute(ui, app, &p),
+                        Section::Compute => crate::settings_usage::show(ui, app, &p),
                         Section::Accessibility => crate::settings_accessibility::show(ui, app, &p),
                         Section::Trust => crate::settings_trust::show(ui, app, &p),
                         Section::Desktop => crate::settings_desktop::show(ui, app, &p),
@@ -3069,324 +3070,6 @@ fn commands(ui: &mut Ui, app: &RustChamber, p: &Palette) {
     }
 }
 
-fn settings_card_width(columns: usize, width: f32) -> f32 {
-    if columns <= 1 {
-        width
-    } else {
-        ((width - CARD_GAP_SETTINGS * (columns - 1) as f32) / columns as f32).max(0.0)
-    }
-}
-
-fn settings_card(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(p.card)
-        .stroke(Stroke::new(theme::HAIRLINE, p.border))
-        .corner_radius(theme::radius::XL)
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            add(ui);
-        });
-}
-
-fn settings_columns(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    let width = ui.available_width();
-    if width >= SETTINGS_GRID_MIN {
-        let column = settings_card_width(2, width);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = CARD_GAP_SETTINGS;
-            ui.allocate_ui_with_layout(
-                Vec2::new(column, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(column);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    left(ui);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(column, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(column);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    right(ui);
-                },
-            );
-        });
-    } else {
-        left(ui);
-        ui.add_space(CARD_GAP_SETTINGS);
-        right(ui);
-    }
-}
-
-fn card_heading(ui: &mut Ui, p: &Palette, title: &str, description: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-            ui.label(
-                RichText::new(title)
-                    .font(theme::font_semibold(theme::TEXT_UI_HEADER))
-                    .color(p.fg),
-            );
-            if !description.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(description)
-                            .font(theme::font(theme::TEXT_MICRO))
-                            .color(p.fg_muted),
-                    )
-                    .wrap(),
-                );
-            }
-        });
-    });
-}
-
-fn card_row(ui: &mut Ui, p: &Palette, label: &str, description: &str, add: impl FnOnce(&mut Ui)) {
-    let width = ui.available_width();
-    let top = ui.cursor().top();
-    ui.painter().hline(
-        ui.cursor().left()..=(ui.cursor().left() + width),
-        top,
-        p.hairline(),
-    );
-    ui.add_space(12.0);
-    let text_width = (width - 128.0).max(80.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(text_width, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(text_width);
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .font(theme::font(theme::TEXT_UI_LABEL))
-                            .color(p.fg),
-                    )
-                    .truncate(),
-                );
-                if !description.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(description)
-                                .font(theme::font(theme::TEXT_MICRO))
-                                .color(p.fg_muted),
-                        )
-                        .wrap(),
-                    );
-                }
-            },
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            add(ui);
-        });
-    });
-    ui.add_space(12.0);
-}
-
-fn status_chip(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_string(), theme::font_mono(theme::TEXT_TAG), fg);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 12.0, theme::TAG_HEIGHT),
-        Sense::hover(),
-    );
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::XS), bg);
-    ui.painter().galley(
-        Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
-}
-
-fn quota_meter(ui: &mut Ui, p: &Palette, fraction: f32) {
-    let lowered = fraction.clamp(0.0, 1.0);
-    egui::Frame::new()
-        .fill(p.bg_soft)
-        .stroke(Stroke::new(theme::HAIRLINE, p.border))
-        .corner_radius(theme::radius::MD)
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Managed pass quota")
-                        .font(theme::font_semibold(theme::TEXT_MICRO))
-                        .color(p.fg),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if lowered > 0.0 {
-                            format!("{:.0}%", lowered * 100.0)
-                        } else {
-                            "Not enabled".into()
-                        })
-                        .font(theme::font_mono(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    );
-                });
-            });
-            ui.add_space(8.0);
-            let width = ui.available_width();
-            let (track, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
-            ui.painter()
-                .rect_filled(track, CornerRadius::same(3), p.border);
-            if lowered > 0.0 {
-                let fill =
-                    Rect::from_min_size(track.min, Vec2::new((width * lowered).max(3.0), 6.0));
-                ui.painter()
-                    .rect_filled(fill, CornerRadius::same(3), p.primary);
-            }
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new("Resets when a pass is active")
-                        .font(theme::font(11.5))
-                        .color(p.fg_faint),
-                );
-                ui.label(
-                    RichText::new("Auto-fallback to local keys")
-                        .font(theme::font(11.5))
-                        .color(p.success_text),
-                );
-            });
-        });
-}
-
-fn compute(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
-    page_header(
-        ui,
-        p,
-        "Compute & Quotas",
-        "Local keys with zero account, or a managed compute pass.",
-    );
-    let active_connection = app.model.connections.active_connection();
-    let endpoint = active_connection
-        .map(|connection| connection.summary().to_string())
-        .or_else(|| {
-            app.model
-                .server
-                .as_ref()
-                .and_then(|server| server.urls.first().cloned())
-        })
-        .unwrap_or_else(|| "Managed child process".into());
-    let (connection, color) = match &app.model.connection {
-        Connection::Ready => ("Connected", p.green),
-        Connection::Connecting => ("Starting", p.primary),
-        Connection::Reconnecting(_) => ("Reconnecting", p.coral),
-        Connection::Failed(_) => ("Offline", p.red),
-        Connection::Disconnected => ("Disconnected", p.fg_muted),
-    };
-    let managed = active_connection.is_none();
-    settings_columns(
-        ui,
-        |ui| {
-            settings_card(ui, p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new("Compute & provider quotas")
-                            .font(theme::font_semibold(theme::TEXT_UI_HEADER))
-                            .color(p.fg),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        status_chip(ui, "No telemetry", p.success_text, p.success_soft);
-                    });
-                });
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Requests go straight to your provider keys unless a managed pass is enabled.",
-                        )
-                        .font(theme::font(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    )
-                    .wrap(),
-                );
-                card_row(
-                    ui,
-                    p,
-                    "Primary routing mode",
-                    if managed {
-                        "Direct connection to the managed local process"
-                    } else {
-                        "Direct connection to the configured endpoint"
-                    },
-                    |ui| {
-                        status_chip(ui, "BYOK", p.fg_muted, p.tag_bg);
-                    },
-                );
-                quota_meter(ui, p, 0.0);
-                ui.add_space(12.0);
-            });
-        },
-        |ui| {
-            settings_card(ui, p, |ui| {
-                card_heading(
-                    ui,
-                    p,
-                    "OpenCode server",
-                    "Loopback only: RustChamber never exposes the server to the network.",
-                );
-                card_row(
-                    ui,
-                    p,
-                    "Endpoint",
-                    if managed {
-                        "Managed child process supervised by RustChamber"
-                    } else {
-                        "External server; RustChamber only connects"
-                    },
-                    |ui| {
-                        if widgets::app_button(
-                            ui,
-                            "Restart",
-                            Some(Icon::Refresh),
-                            widgets::ButtonVariant::Outline,
-                            p,
-                        )
-                        .clicked()
-                        {
-                            app.backend.send(Action::Reconnect);
-                        }
-                        status_chip(ui, connection, color, p.tag_bg);
-                    },
-                );
-                card_row(ui, p, "Endpoint address", "", |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&endpoint)
-                                .font(theme::font_mono(theme::TEXT_MICRO))
-                                .color(p.fg_muted),
-                        )
-                        .truncate(),
-                    );
-                });
-                ui.label(
-                    RichText::new(
-                        "Audit events and usage stay on this machine. Nothing is uploaded.",
-                    )
-                    .font(theme::font(11.5))
-                    .color(p.fg_faint),
-                );
-            });
-        },
-    );
-}
-
 fn same_path(a: &str, b: &str) -> bool {
     trim_trailing_separators(a) == trim_trailing_separators(b)
 }
@@ -5515,13 +5198,21 @@ mod tests {
         assert_eq!(order[1], Section::Appearance);
         assert_eq!(order[2], Section::Compute);
         assert!(nav_rank(Section::Compute) < nav_rank(Section::Shortcuts));
+        let page = PAGES
+            .iter()
+            .find(|page| page.section == Section::Compute)
+            .expect("usage page");
+        assert_eq!(page.label, "Usage & Stats");
+        assert!(super::matches(page, "tokens"));
+        assert!(super::matches(page, "quota"));
+        assert!(super::matches(page, "stats"));
     }
 
     #[test]
     fn nav_titles_follow_the_mock_copy() {
         assert_eq!(nav_title(Section::General), "General & OpenCode Server");
         assert_eq!(nav_title(Section::Appearance), "Appearance & Theme Engine");
-        assert_eq!(nav_title(Section::Compute), "Compute & Quotas");
+        assert_eq!(nav_title(Section::Compute), "Usage & Stats");
         assert_eq!(nav_title(Section::Shortcuts), "Shortcuts & Keymap");
         assert_eq!(nav_title(Section::Extensions), "Extensions (Lua 5.4)");
     }

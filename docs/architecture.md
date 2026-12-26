@@ -190,6 +190,23 @@ separate from settings. Saved servers live in `connections.json`. Both files are
 through a process-wide lock and a unique temporary file, then renamed into place. A corrupt
 file is moved aside instead of being overwritten silently.
 
+Usage, quotas and leads keep their own local files in the same config folder, never sealed
+by the vault and never included in export bundles:
+
+- `usage.sqlite` is a grow-only daily roll-up (`usage_daily` keyed by local day, server,
+  project, provider, model and variant, plus `usage_sessions`, `usage_session_days`
+  baselines and `usage_projects` cursors). The backend worker reads sessions in bounded
+  batches and folds assistant message metadata in on a blocking thread; nothing touches
+  SQLite on the UI thread. Re-syncing is idempotent and deleting a session never changes
+  existing totals. Delete `usage.sqlite` (or use Reset usage history) to rebuild from the
+  sessions that still exist on the server.
+- `quota_cache.json` stores last-known provider quota windows. Endpoints are only contacted
+  for providers switched on in Settings -> Usage, and tokens are read from the provider's own
+  local sign-in, never logged or cached.
+- `leads.json` stores lead briefs, child-session handoffs and declined digest suggestions.
+  Lead briefs are not injected into model context; digest replies are sent as ordinary
+  visible user messages.
+
 `rchamber-ui::transfer` implements workspace import/export as a pure plan/apply engine.
 `load_source` detects an export bundle, a RustChamber config folder, an OpenCode config
 folder, or OpenChamber data and parses it read-only on a worker thread; a future manifest,
