@@ -192,7 +192,6 @@ struct Timeline {
     messages: Vec<Message>,
     has_more: bool,
     error: Option<String>,
-    busy: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -238,7 +237,6 @@ impl TimelineCache {
             messages: chat.messages.clone(),
             has_more: chat.has_more,
             error: chat.error.clone(),
-            busy: chat.busy,
         }));
         self.key = key;
     }
@@ -342,8 +340,8 @@ fn transcript(
     let follow_id = Id::unique(("chat-follow", session_id));
     let offset_id = Id::unique(("chat-offset", session_id));
 
-    let (has_more, requested, busy) = match &app.model.active {
-        Some(chat) => (chat.has_more, chat.scroll_to_bottom, chat.busy),
+    let (has_more, requested) = match &app.model.active {
+        Some(chat) => (chat.has_more, chat.scroll_to_bottom),
         None => return Outcome::default(),
     };
     let pinned =
@@ -419,23 +417,7 @@ fn transcript(
                     && let Some((run_id, plan)) = &model.swarm_approval
                 {
                     if !messages.iter().any(|m|matches!(m,Message::Assistant(a) if a.content.iter().any(|p|matches!(p,Part::Text(t) if t.text.trim()==plan.trim())))) { ui.label(plan); }
-                    ui.horizontal_wrapped(|ui| {
-                        if !plan.trim_start().starts_with("QUESTION:")
-                            && ui.button("Approve & execute").clicked()
-                        {
-                            approvals.push(Action::SwarmApprove {
-                                run_id: run_id.clone(),
-                                approved: true,
-                            });
-                        }
-                        if ui.button("Cancel").clicked() {
-                            approvals.push(Action::SwarmApprove {
-                                run_id: run_id.clone(),
-                                approved: false,
-                            });
-                        }
-                        ui.label("Reply below to clarify or revise.");
-                    });
+                    plan_controls(ui, run_id, plan, &mut approvals);
                 }
                 if let Some(error) = &chat.error {
                     ui.add_space(12.0);
@@ -446,7 +428,7 @@ fn transcript(
                     ui.add_space(12.0);
                     approval_card(ui, p, request, index, pending.len(), &mut approvals);
                 }
-                tail_space(ui, session_id, area_rect, busy);
+                tail_space(ui, session_id, area_rect);
                 if pinned {
                     ui.scroll_to_cursor_animation(
                         Some(Align::BOTTOM),
@@ -571,7 +553,7 @@ fn held_timeline(
                 ui.add_space(12.0);
                 error_card(ui, p, md, Some("Run failed"), error);
             }
-            tail_space(ui, session_id, area_rect, timeline.busy);
+            tail_space(ui, session_id, area_rect);
         });
     });
 }
@@ -589,22 +571,28 @@ fn follow_next(pinned: bool, distance: f32, previous: f32, offset: f32, followin
     following
 }
 
-fn tail_space(ui: &mut Ui, session_id: &str, area_rect: Rect, busy: bool) {
-    let ctx = ui.ctx().clone();
-    let current = composer::reserved_height(&ctx, session_id, false);
-    let resting_id = Id::unique(("composer-resting", session_id));
-    let resting = ctx
-        .memory(|memory| memory.data.get_temp::<f32>(resting_id))
-        .map(|resting| resting.min(current))
-        .unwrap_or(current);
-    ctx.memory_mut(|memory| {
-        memory.data.insert_temp(resting_id, resting);
+fn plan_controls(ui: &mut Ui, run_id: &str, plan: &str, actions: &mut Vec<Action>) -> Option<Rect> {
+    let mut approve_rect = None;
+    ui.horizontal_wrapped(|ui| {
+        if !plan.trim_start().starts_with("QUESTION:") {
+            let approve = ui.button("Approve & execute");
+            approve_rect = Some(approve.rect);
+            if approve.clicked() {
+                actions.push(Action::SwarmApprove { run_id: run_id.into(), approved: true });
+            }
+        }
+        if ui.button("Cancel").clicked() {
+            actions.push(Action::SwarmApprove { run_id: run_id.into(), approved: false });
+        }
+        ui.label("Reply below to clarify or revise.");
     });
-    let inset = if busy {
-        (resting + TAIL_GAP).max(current + TAIL_GAP)
-    } else {
-        resting + TAIL_GAP
-    };
+    approve_rect
+}
+
+fn tail_space(ui: &mut Ui, session_id: &str, area_rect: Rect) {
+    // The backend goes idle while the user reviews a plan. The floating
+    // composer still covers the full measured height of the squad controls.
+    let inset = composer::reserved_height(ui.ctx(), session_id, false) + TAIL_GAP;
     let tail = inset.max(area_rect.height() * 0.10).max(48.0);
     ui.add_space(tail);
 }
@@ -4269,6 +4257,47 @@ mod tests {
     }
 
     #[test]
+    fn long_plan_approval_clears_expanded_idle_composer() {
+        for (width, height, expanded) in [(620.0, 450.0, 210.0), (360.0, 540.0, 252.0), (900.0, 600.0, 185.0)] {
+            let ctx = egui::Context::default();
+            let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let mut actions = Vec::new();
+            let mut frame = |dock: f32, events| {
+                let mut button = Rect::NOTHING;
+                let input = egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    let id = Id::unique(("composer-metrics", "review", false));
+                    ui.memory_mut(|m| m.data.insert_temp(id, (dock, 0.0_f32)));
+                    ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                        centered_column(ui, |ui| {
+                            ui.label("Review the evidence and verify each change independently. ".repeat(140));
+                            button = plan_controls(ui, "review", "Long plan", &mut actions).unwrap();
+                            tail_space(ui, "review", bounds);
+                        });
+                    });
+                    let y = height - dock - composer::FORM_PAD_BOTTOM;
+                    egui::Area::new(Id::unique("test-floating-composer"))
+                        .order(egui::Order::Middle).fixed_pos(Pos2::new(0.0, y)).constrain(false)
+                        .show(&ctx, |ui| { ui.allocate_exact_size(Vec2::new(width, dock), egui::Sense::click()); });
+                }).drop_without_applying_deltas();
+                button
+            };
+            for dock in [96.0, 96.0, expanded, expanded] { frame(dock, vec![]); }
+            let button = frame(expanded, vec![]);
+            assert!(bounds.contains_rect(button));
+            assert!(button.bottom() < height - expanded - composer::FORM_PAD_BOTTOM, "{button:?}");
+            let pos = button.center();
+            frame(expanded, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(expanded, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            assert!(matches!(actions.as_slice(), [Action::SwarmApprove {run_id, approved:true}] if run_id=="review"));
+        }
+    }
+
+    #[test]
     fn user_bubble_is_content_sized() {
         let palette = Palette::light();
         let mut md = Markdown::default();
@@ -4431,7 +4460,6 @@ mod tests {
             messages: vec![Message::Unknown],
             has_more: false,
             error: None,
-            busy: false,
         };
         assert!(hold_previous(true, true, 0.0, Some(&previous), "b"));
         assert!(hold_previous(true, true, 0.399, Some(&previous), "b"));

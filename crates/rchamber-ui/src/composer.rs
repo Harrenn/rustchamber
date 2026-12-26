@@ -822,7 +822,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         if let Some(sid) = session_id.as_deref() {
-            activity_strip(ui, app, &p, sid, &mut actions);
+            activity_strip(ui, &mut app.model, &p, sid, &mut actions);
         }
         if !home && !inbox.is_empty() {
             queued_messages_strip(
@@ -1830,12 +1830,12 @@ fn mode_row(ui: &mut Ui, p: &Palette, name: &str, hint: &str, value: &mut bool) 
 
 fn activity_strip(
     ui: &mut Ui,
-    app: &mut RustChamber,
+    model: &mut rchamber_app::AppModel,
     p: &Palette,
     sid: &str,
     actions: &mut Vec<Action>,
-) {
-    let model = &app.model;
+) -> Option<Rect> {
+    let mut approval_rect = None;
     let run = model
         .swarm_run
         .as_ref()
@@ -1851,9 +1851,10 @@ fn activity_strip(
             .as_ref()
             .is_some_and(|g| g.status == rchamber_app::swarm::GoalStatus::Active)
     {
-        return;
+        return None;
     }
     let mut dismiss = false;
+    let mut approved = false;
     let mut toggle_view=false;
     let mut toggle_steer=false;
     egui::Frame::new().inner_margin(8).show(ui, |ui| {
@@ -1929,6 +1930,18 @@ fn activity_strip(
                     .on_hover_text(last);
             }
             ui.horizontal_wrapped(|ui| {
+                if let Some(id) = run
+                    && let Some((pending, plan)) = &model.swarm_approval
+                    && pending == id
+                    && !plan.trim_start().starts_with("QUESTION:")
+                {
+                    let response = ui.button("Approve & execute");
+                    approval_rect = Some(response.rect);
+                    if response.clicked() {
+                        approved = true;
+                        actions.push(Action::SwarmApprove { run_id: id.clone(), approved: true });
+                    }
+                }
                 toggle_view = footer_chip(
                     ui,
                     p,
@@ -1959,13 +1972,50 @@ fn activity_strip(
             });
         }
     });
-    if let Some(a)=app.model.squad_activity.get_mut(sid) {
+    if approved { model.swarm_approval = None; }
+    if let Some(a)=model.squad_activity.get_mut(sid) {
         a.open ^= toggle_view;
         a.steer ^= toggle_steer;
     }
     if dismiss {
-        app.model.squad_activity.remove(sid);
+        model.squad_activity.remove(sid);
     }
+    approval_rect
+}
+
+#[test]
+fn squad_bar_approval_click_targets_only_current_plan() {
+    let ctx = egui::Context::default();
+    let mut model = rchamber_app::AppModel::default();
+    model.swarm_run = Some("run".into());
+    model.squad_session = Some("chat".into());
+    model.squad_activity.entry("chat".into()).or_default().history.push("Plan ready · approve or send changes".into());
+    let mut actions = Vec::new();
+    let mut frame = |model: &mut rchamber_app::AppModel, events| {
+        let mut rect = None;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 360.0))),
+            events, ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            rect = activity_strip(ui, model, &Palette::light(), "chat", &mut actions);
+        }).drop_without_applying_deltas();
+        rect
+    };
+    for (id, text) in [("old", "Plan"), ("run", "QUESTION: Which target?")] {
+        model.swarm_approval = Some((id.into(), text.into()));
+        assert!(frame(&mut model, vec![]).is_none());
+    }
+    model.swarm_approval = Some(("run".into(), "Plan".repeat(800)));
+    let pos = frame(&mut model, vec![]).unwrap().center();
+    frame(&mut model, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(&mut model, vec![egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        }]);
+    }
+    assert!(frame(&mut model, vec![]).is_none());
+    assert!(matches!(actions.as_slice(), [Action::SwarmApprove {run_id, approved:true}] if run_id=="run"));
 }
 
 fn mode_label(lead: bool, goal: bool, persist: bool) -> &'static str {
