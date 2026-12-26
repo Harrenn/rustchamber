@@ -785,6 +785,19 @@ impl RustChamber {
             last_viewer_selection: None,
             os,
         };
+        // Network Git operations that were still running when the app last
+        // stopped are marked outcome_unknown so the Git panel can show the
+        // banner. Nothing is retried automatically.
+        match rchamber_git::JournalStore::open_default() {
+            Ok(store) => {
+                if let Err(error) = store.mark_interrupted_running() {
+                    tracing::warn!(%error, "could not recover the Git operation journal");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "Git operation journal unavailable at startup");
+            }
+        }
         crate::perf::startup_end();
         this
     }
@@ -2612,6 +2625,7 @@ impl eframe::App for RustChamber {
             palette::reset(&ctx);
         }
         crate::update::show(&ctx, self);
+        surfaces::git::show_dirty_switch_modal(&ctx, self);
         self.rename_dialog(&ctx);
         crate::add_project::show(&ctx, self);
         settings::connection_dialogs(&ctx, self);

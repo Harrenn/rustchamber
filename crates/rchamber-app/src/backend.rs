@@ -1198,6 +1198,18 @@ impl Inner {
         if let Some(control) = self.handle_git_action(&action) {
             return control;
         }
+        if let Action::DraftCommitMessage {
+            workspace,
+            request_id,
+            model,
+        } = &action
+        {
+            self.spawn_draft_commit_message(workspace.clone(), *request_id, model.clone());
+            return Control::Continue;
+        }
+        if let Some(control) = self.handle_github_action(&action) {
+            return control;
+        }
         if let Some(control) = self.handle_search_action(&action).await {
             return control;
         }
@@ -1687,7 +1699,11 @@ impl Inner {
             | Action::GitApplyPatch { .. }
             | Action::GitFileAction { .. }
             | Action::GitBlob { .. }
-            | Action::GitBranchDiff { .. } => {}
+            | Action::GitBranchDiff { .. }
+            | Action::DraftCommitMessage { .. }
+            | Action::GitHubTestConnection { .. }
+            | Action::GitHubRefreshPr { .. }
+            | Action::GitHubCreatePr { .. } => {}
             Action::SearchMessages { .. }
             | Action::RefreshSearchStatus
             | Action::ReindexSearch
@@ -1915,6 +1931,136 @@ impl Inner {
             }
             _ => None,
         }
+    }
+
+    fn spawn_draft_commit_message(
+        &self,
+        workspace: String,
+        request_id: u64,
+        model: Option<rchamber_api::models::ModelRef>,
+    ) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        tokio::spawn(async move {
+            let (result, used_model, truncated) = match (client, model) {
+                (None, model) => (
+                    Err(
+                        "Not connected to a model server. The simple fallback message can still be used."
+                            .to_string(),
+                    ),
+                    model,
+                    false,
+                ),
+                (Some(_), None) => (
+                    Err("No model is available for drafting a commit message.".to_string()),
+                    None,
+                    false,
+                ),
+                (Some(client), Some(model)) => {
+                    let outcome =
+                        draft_commit_message(&client, &workspace, model.clone()).await;
+                    match outcome {
+                        Ok((draft, truncated)) => (Ok(draft), Some(model), truncated),
+                        Err(error) => (Err(error), Some(model), false),
+                    }
+                }
+            };
+            let _ = tx.send(BackendEvent::CommitMessageDrafted {
+                workspace,
+                request_id,
+                result,
+                model: used_model,
+                truncated,
+            });
+            wake();
+        });
+    }
+
+    fn handle_github_action(&self, action: &Action) -> Option<Control> {
+        match action {
+            Action::GitHubTestConnection { request_id } => {
+                let request_id = *request_id;
+                self.spawn_async(async move {
+                    let result = github_with_token(|client| async move {
+                        client
+                            .test_connection()
+                            .await
+                            .map_err(|error| error.message)
+                    })
+                    .await;
+                    vec![BackendEvent::GitHubConnectionTested { request_id, result }]
+                });
+                Some(Control::Continue)
+            }
+            Action::GitHubRefreshPr {
+                workspace,
+                request_id,
+                branch,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let branch = branch.clone();
+                self.spawn_async(async move {
+                    let outcome = refresh_github_pr(&workspace, &branch).await;
+                    let checked_at_ms = crate::github::now_ms();
+                    vec![BackendEvent::GitHubPrLoaded {
+                        workspace,
+                        request_id,
+                        branch,
+                        result: outcome,
+                        checked_at_ms,
+                    }]
+                });
+                Some(Control::Continue)
+            }
+            Action::GitHubCreatePr {
+                workspace,
+                request_id,
+                branch,
+                title,
+                body,
+                base,
+                draft,
+                push_first,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let branch = branch.clone();
+                let title = title.clone();
+                let body = body.clone();
+                let base = base.clone();
+                let draft = *draft;
+                let push_first = *push_first;
+                self.spawn_async(async move {
+                    let result =
+                        create_github_pr(&workspace, &branch, title, body, base, draft, push_first)
+                            .await;
+                    vec![BackendEvent::GitHubPrCreated {
+                        workspace,
+                        request_id,
+                        branch,
+                        result,
+                    }]
+                });
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
+    }
+
+    fn spawn_async<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = Vec<BackendEvent>> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        tokio::spawn(async move {
+            for event in task.await {
+                let _ = tx.send(event);
+            }
+            wake();
+        });
     }
 
     /// Runs a blocking git task off the actor loop so refreshes never delay chat
@@ -4465,6 +4611,159 @@ impl Inner {
     }
 }
 
+async fn draft_commit_message(
+    client: &Client,
+    workspace: &str,
+    model: rchamber_api::models::ModelRef,
+) -> Result<(crate::commit_message::CommitDraft, bool), String> {
+    let Some(root) = rchamber_git::discover(Path::new(workspace)) else {
+        return Err("This workspace is not a Git repository.".into());
+    };
+    let diff = tokio::task::spawn_blocking(move || {
+        rchamber_git::staged_diff_bounded(&root, crate::commit_message::MAX_STAGED_DIFF_BYTES)
+    })
+    .await
+    .map_err(|error| format!("Could not read the staged diff: {error}"))?
+    .map_err(|error| error.to_string())?;
+    if diff.text.trim().is_empty() {
+        return Err("There are no staged changes to describe.".into());
+    }
+    let prompt =
+        crate::commit_message::build_commit_prompt(&diff.text, diff.truncated, &diff.files);
+    let request = crate::oneshot::OneshotRequest::new(workspace, prompt)
+        .with_model(Some(model))
+        .with_timeout(Duration::from_secs(45));
+    let reply = crate::oneshot::complete_once(client, &request).await?;
+    let draft = crate::commit_message::parse_commit_draft(&reply)?;
+    Ok((draft, diff.truncated))
+}
+
+fn github_token() -> Result<String, String> {
+    crate::github::load_pat(crate::vault::keychain_store())?
+        .ok_or_else(|| "No GitHub token is saved. Add one in Settings → Git.".to_string())
+}
+
+async fn github_with_token<F, Fut, T>(call: F) -> Result<T, String>
+where
+    F: FnOnce(crate::github::GitHubClient<crate::github::ReqwestTransport>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let token = github_token()?;
+    let client = crate::github::GitHubClient::new(crate::github::ReqwestTransport::new(), token);
+    call(client).await
+}
+
+fn github_repo_for(
+    workspace: &str,
+) -> Result<(PathBuf, crate::github::GitHubRepo, String), String> {
+    let root = rchamber_git::discover(Path::new(workspace))
+        .ok_or_else(|| "This workspace is not a Git repository.".to_string())?;
+    let remotes = rchamber_git::remotes(&root).map_err(|error| error.to_string())?;
+    let chosen = remotes
+        .iter()
+        .find(|remote| {
+            remote.name == "origin" && crate::github::parse_github_remote(&remote.url).is_some()
+        })
+        .or_else(|| {
+            remotes
+                .iter()
+                .find(|remote| crate::github::parse_github_remote(&remote.url).is_some())
+        });
+    let Some(remote) = chosen else {
+        return Err(
+            "Pull requests are only available for GitHub remotes. Add a GitHub remote (for example https://github.com/owner/repo.git) to use this card."
+                .into(),
+        );
+    };
+    let repo = crate::github::parse_github_remote(&remote.url)
+        .ok_or_else(|| "The GitHub remote URL could not be read.".to_string())?;
+    Ok((root, repo, remote.name.clone()))
+}
+
+async fn refresh_github_pr(
+    workspace: &str,
+    branch: &str,
+) -> Result<Option<crate::github::PullStatus>, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("Check out a branch to look up its pull request.".into());
+    }
+    let (_, repo, _) = github_repo_for(workspace)?;
+    let token = github_token()?;
+    let client = crate::github::GitHubClient::new(crate::github::ReqwestTransport::new(), token);
+    client
+        .pull_for_branch(&repo, branch)
+        .await
+        .map_err(|error| error.message)
+}
+
+async fn create_github_pr(
+    workspace: &str,
+    branch: &str,
+    title: String,
+    body: String,
+    base: String,
+    draft: bool,
+    push_first: bool,
+) -> Result<crate::github::PullStatus, String> {
+    let (root, repo, remote) = github_repo_for(workspace)?;
+    let request = crate::github::CreatePullRequest {
+        title,
+        body,
+        head: branch.to_string(),
+        base,
+        draft,
+    };
+    request.validate()?;
+    if push_first {
+        let root_for_push = root.clone();
+        let remote_for_push = remote.clone();
+        let branch_for_push = branch.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let repo_key = root_for_push.to_string_lossy().to_string();
+            let journal = rchamber_git::JournalStore::open_default().map_err(|error| {
+                format!("Could not record the push in the Git journal: {error}")
+            })?;
+            let id = journal
+                .begin(&repo_key, Some(&remote_for_push), &branch_for_push, "push")
+                .map_err(|error| {
+                    format!("Could not record the push in the Git journal: {error}")
+                })?;
+            let outcome = rchamber_git::push_remote_branch(
+                &root_for_push,
+                &remote_for_push,
+                &branch_for_push,
+                true,
+            );
+            match &outcome {
+                Ok(()) => {
+                    let _ = journal.finish(
+                        id,
+                        rchamber_git::JournalStatus::Ok,
+                        Some("Pushed before creating the pull request"),
+                    );
+                }
+                Err(error) => {
+                    let _ = journal.finish(
+                        id,
+                        rchamber_git::JournalStatus::Failed,
+                        Some(&error.to_string()),
+                    );
+                }
+            }
+            outcome.map_err(|error| format!("Could not push {branch_for_push}: {error}"))
+        })
+        .await
+        .map_err(|error| format!("The push could not run: {error}"))??;
+    }
+    let token = github_token()?;
+    let client = crate::github::GitHubClient::new(crate::github::ReqwestTransport::new(), token);
+    client
+        .create_pull(&repo, &request)
+        .await
+        .map_err(|error| error.message)
+}
+
 fn git_load_events(workspace: &str, request_id: u64) -> Vec<BackendEvent> {
     match rchamber_git::discover(Path::new(workspace)) {
         None => vec![BackendEvent::GitLoaded {
@@ -5714,6 +6013,10 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::GitLoaded { .. } => "git-loaded",
         BackendEvent::GitApplied { .. } => "git-applied",
         BackendEvent::GitBlobLoaded { .. } => "git-blob-loaded",
+        BackendEvent::CommitMessageDrafted { .. } => "commit-message-drafted",
+        BackendEvent::GitHubConnectionTested { .. } => "github-connection-tested",
+        BackendEvent::GitHubPrLoaded { .. } => "github-pr-loaded",
+        BackendEvent::GitHubPrCreated { .. } => "github-pr-created",
         BackendEvent::SearchResults { .. } => "search-results",
         BackendEvent::SearchStatus(_) => "search-status",
         BackendEvent::FileContentSearch { .. } => "file-content-search",

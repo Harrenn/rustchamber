@@ -67,7 +67,8 @@ fn main() -> eframe::Result<()> {
             | Command::ExtCheck(_)
             | Command::Import(_)
             | Command::Export(_)
-            | Command::Audit(_))
+            | Command::Audit(_)
+            | Command::CredentialHelper(_))
     );
     if cli {
         #[cfg(windows)]
@@ -105,6 +106,15 @@ fn main() -> eframe::Result<()> {
         Ok(Command::Audit(audit)) => {
             // Headless: never initializes tracing, single-instance, or eframe.
             let code = run_audit(&audit);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        Ok(Command::CredentialHelper(action)) => {
+            // Headless: Git invokes this as a credential helper. The token is
+            // read from or written to the OS keychain and never logged.
+            let code = run_credential_helper_cli(&action);
             if code != 0 {
                 std::process::exit(code);
             }
@@ -199,6 +209,26 @@ fn main() -> eframe::Result<()> {
     // this process.
     drop(instance_server);
     result
+}
+
+fn run_credential_helper_cli(action: &str) -> i32 {
+    use std::io::{Read, Write};
+    let mut input = String::new();
+    let _ = std::io::stdin().lock().read_to_string(&mut input);
+    let store = rchamber_app::vault::keychain_store();
+    let (code, stdout, stderr) =
+        rchamber_app::github::run_credential_helper(&[action.to_string()], &input, store);
+    if !stdout.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(stdout.as_bytes());
+        let _ = out.flush();
+    }
+    if !stderr.is_empty() {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(stderr.as_bytes());
+        let _ = err.write_all(b"\n");
+    }
+    code
 }
 
 fn run_ext_check(path: &str) {

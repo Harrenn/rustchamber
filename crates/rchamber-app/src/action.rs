@@ -373,6 +373,36 @@ pub enum Action {
         request_id: u64,
         base: Option<String>,
     },
+    /// Draft a commit message from the staged diff only. Runs one explicit
+    /// one-shot model request; never called automatically.
+    DraftCommitMessage {
+        workspace: String,
+        request_id: u64,
+        model: Option<ModelRef>,
+    },
+    /// Verify a stored GitHub token by reading the authenticated user.
+    GitHubTestConnection {
+        request_id: u64,
+    },
+    /// Look up the pull request for `branch` plus checks and review comments.
+    GitHubRefreshPr {
+        workspace: String,
+        request_id: u64,
+        branch: String,
+    },
+    /// Create a pull request for `branch`. When `push_first` is set the
+    /// branch is pushed first and that push is journaled like any other
+    /// network operation.
+    GitHubCreatePr {
+        workspace: String,
+        request_id: u64,
+        branch: String,
+        title: String,
+        body: String,
+        base: String,
+        draft: bool,
+        push_first: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,6 +639,31 @@ pub enum BackendEvent {
         files: Vec<rchamber_git::NativeFileDiff>,
         truncated: bool,
         error: Option<String>,
+    },
+    CommitMessageDrafted {
+        workspace: String,
+        request_id: u64,
+        result: Result<crate::commit_message::CommitDraft, String>,
+        model: Option<ModelRef>,
+        /// The staged diff exceeded the 32 KiB bound and was truncated.
+        truncated: bool,
+    },
+    GitHubConnectionTested {
+        request_id: u64,
+        result: Result<String, String>,
+    },
+    GitHubPrLoaded {
+        workspace: String,
+        request_id: u64,
+        branch: String,
+        result: Result<Option<crate::github::PullStatus>, String>,
+        checked_at_ms: i64,
+    },
+    GitHubPrCreated {
+        workspace: String,
+        request_id: u64,
+        branch: String,
+        result: Result<crate::github::PullStatus, String>,
     },
 }
 

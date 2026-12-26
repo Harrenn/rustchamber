@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use rchamber_api::models::ModelRef;
+use rchamber_git::IdentityProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeMode;
@@ -134,6 +136,17 @@ pub struct Settings {
     /// Start new terminal shells as login shells (`-l`, macOS/Linux only).
     #[serde(default)]
     pub terminal_login_shell: bool,
+    /// Optional model used for background helpers (commit message drafting,
+    /// future walkthroughs). Falls back to the active session model, then the
+    /// first enabled model.
+    #[serde(default)]
+    pub housekeeping_model: Option<ModelRef>,
+    /// Show the gitmoji picker in the commit form. Off by default.
+    #[serde(default)]
+    pub gitmoji_enabled: bool,
+    /// Git identity profiles applied per repository with repo-local config.
+    #[serde(default)]
+    pub git_identities: Vec<IdentityProfile>,
     #[serde(skip)]
     pub theme_migrated: bool,
 }
@@ -212,6 +225,9 @@ impl Default for Settings {
             effort_by_model: std::collections::BTreeMap::new(),
             terminal_shell: None,
             terminal_login_shell: false,
+            housekeeping_model: None,
+            gitmoji_enabled: false,
+            git_identities: Vec::new(),
             theme_migrated: false,
         }
     }
