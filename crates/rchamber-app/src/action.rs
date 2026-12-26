@@ -171,6 +171,24 @@ pub enum Action {
         session_id: String,
         request_id: String,
         decision: String,
+        /// Optional reason passed to the agent when denying a request.
+        message: Option<String>,
+    },
+    /// Create a child session from this session's history before `before`.
+    ForkSession {
+        session_id: String,
+        before: String,
+    },
+    /// Revert the conversation to before `message_id`, optionally reverting
+    /// file changes captured at that boundary.
+    RevertSession {
+        session_id: String,
+        message_id: String,
+        files: bool,
+    },
+    /// Undo a staged revert by clearing the session's revert boundary.
+    ClearRevert {
+        session_id: String,
     },
     SetWorkspace(String),
     LoadOlder(String),

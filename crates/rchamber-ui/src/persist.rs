@@ -117,8 +117,27 @@ pub struct Settings {
     pub tour_seen_version: Option<u32>,
     #[serde(default)]
     pub opencode_binary: Option<String>,
+    /// Favourite model keys (`provider/id`) in the order the user starred them.
+    #[serde(default)]
+    pub favorite_models: Vec<String>,
+    /// Recently used model keys (`provider/id`), most recent first.
+    #[serde(default)]
+    pub recent_models: Vec<String>,
+    /// Last chosen thinking effort per model key (`None`/`default` stored as
+    /// an empty value).
+    #[serde(default)]
+    pub effort_by_model: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     pub theme_migrated: bool,
+}
+
+impl Settings {
+    /// Clears model-picker favourites, recent models, and effort memory.
+    pub fn reset_model_picker(&mut self) {
+        self.favorite_models.clear();
+        self.recent_models.clear();
+        self.effort_by_model.clear();
+    }
 }
 
 fn default_true() -> bool {
@@ -181,6 +200,9 @@ impl Default for Settings {
             onboarding_last_step: None,
             tour_seen_version: None,
             opencode_binary: None,
+            favorite_models: Vec::new(),
+            recent_models: Vec::new(),
+            effort_by_model: std::collections::BTreeMap::new(),
             theme_migrated: false,
         }
     }

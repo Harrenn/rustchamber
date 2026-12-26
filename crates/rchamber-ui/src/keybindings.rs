@@ -119,11 +119,17 @@ pub enum Command {
     SurfaceChanges,
     PermissionApprove,
     PermissionDeny,
+    PendingNext,
+    PendingPrevious,
+    CycleModelForward,
+    CycleModelBackward,
+    Timeline,
+    Overview,
     ReplayTour,
 }
 
 impl Command {
-    pub const ALL: [Command; 21] = [
+    pub const ALL: [Command; 27] = [
         Command::NewSession,
         Command::Palette,
         Command::Settings,
@@ -144,6 +150,12 @@ impl Command {
         Command::SurfaceChanges,
         Command::PermissionApprove,
         Command::PermissionDeny,
+        Command::PendingNext,
+        Command::PendingPrevious,
+        Command::CycleModelForward,
+        Command::CycleModelBackward,
+        Command::Timeline,
+        Command::Overview,
         Command::ReplayTour,
     ];
 
@@ -169,6 +181,12 @@ impl Command {
             Command::SurfaceChanges => "surface-changes",
             Command::PermissionApprove => "permission-approve",
             Command::PermissionDeny => "permission-deny",
+            Command::PendingNext => "pending-next",
+            Command::PendingPrevious => "pending-previous",
+            Command::CycleModelForward => "cycle-model-forward",
+            Command::CycleModelBackward => "cycle-model-backward",
+            Command::Timeline => "timeline",
+            Command::Overview => "overview",
             Command::ReplayTour => "replay-tour",
         }
     }
@@ -199,6 +217,12 @@ impl Command {
             Command::SurfaceChanges => "Go to changes",
             Command::PermissionApprove => "Approve pending permission",
             Command::PermissionDeny => "Deny pending permission",
+            Command::PendingNext => "Next pending request",
+            Command::PendingPrevious => "Previous pending request",
+            Command::CycleModelForward => "Cycle favourite model forward",
+            Command::CycleModelBackward => "Cycle favourite model backward",
+            Command::Timeline => "Open message timeline",
+            Command::Overview => "Open overview",
             Command::ReplayTour => "Replay tour",
         }
     }
@@ -210,7 +234,10 @@ impl Command {
             | Command::PreviousSession
             | Command::NextSession
             | Command::PermissionApprove
-            | Command::PermissionDeny => Scope::Session,
+            | Command::PermissionDeny
+            | Command::PendingNext
+            | Command::PendingPrevious
+            | Command::Timeline => Scope::Session,
             Command::Terminal => Scope::Terminal,
             Command::QuickFiles => Scope::Files,
             Command::QuickBranches => Scope::Git,
@@ -255,9 +282,14 @@ impl Command {
             Command::SurfaceChanges => chord(Key::Num5, true, false, true, false),
             Command::PermissionApprove => chord(Key::Enter, true, false, true, false),
             Command::PermissionDeny => chord(Key::Backspace, true, false, true, false),
-            // Replay is available from the palette and Settings; the command
-            // exists so users can bind an optional chord themselves.
-            Command::ReplayTour => Binding { chords: Vec::new() },
+            Command::PendingNext => chord(Key::Period, true, false, true, false),
+            Command::PendingPrevious => chord(Key::Comma, true, false, true, false),
+            Command::CycleModelForward => chord(Key::Period, true, false, false, true),
+            Command::CycleModelBackward => chord(Key::Comma, true, false, false, true),
+            Command::Timeline => chord(Key::L, true, false, true, false),
+            // Overview and replay are available from the palette; the commands
+            // exist so users can bind optional chords themselves.
+            Command::Overview | Command::ReplayTour => Binding { chords: Vec::new() },
         }
     }
 }
@@ -775,6 +807,10 @@ impl Keymap {
         binding: &Binding,
     ) -> Vec<Conflict> {
         let mut conflicts = Vec::new();
+        if binding.chords.is_empty() {
+            // Unbound commands never collide with each other.
+            return conflicts;
+        }
         for other in Command::ALL {
             if other == command {
                 continue;
@@ -1374,10 +1410,11 @@ mod tests {
         );
         for command in Command::ALL {
             let binding = command.default_binding();
-            if matches!(command, Command::ReplayTour) {
+            if matches!(command, Command::ReplayTour | Command::Overview) {
                 assert!(
                     binding.chords.is_empty(),
-                    "replay tour is unbound by default"
+                    "{} is unbound by default",
+                    command.id()
                 );
                 continue;
             }

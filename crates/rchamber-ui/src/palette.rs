@@ -66,6 +66,7 @@ enum PaletteCommand {
     ToggleTheme,
     OpenFolder,
     Reconnect,
+    MarkAllRead,
     Home,
     OpenSession(String),
     OpenProject(String),
@@ -999,7 +1000,10 @@ fn entry_row(ui: &mut Ui, p: &Palette, entry: &Entry, selected: bool) -> egui::R
 }
 
 fn is_secondary(entry: &Entry) -> bool {
-    matches!(entry.label.as_str(), "Home" | "Reconnect")
+    matches!(
+        entry.label.as_str(),
+        "Home" | "Reconnect" | "Mark all as read"
+    )
 }
 
 fn match_score(text: &str, needle: &str) -> Option<u32> {
@@ -1420,6 +1424,10 @@ fn key_command_icon(command: keybindings::Command) -> Icon {
         Command::SurfaceChanges => Icon::Diff,
         Command::PermissionApprove => Icon::Check,
         Command::PermissionDeny => Icon::Close,
+        Command::PendingNext | Command::PendingPrevious => Icon::Shield,
+        Command::CycleModelForward | Command::CycleModelBackward => Icon::Spark,
+        Command::Timeline => Icon::Clock,
+        Command::Overview => Icon::Layers,
         Command::ReplayTour => Icon::Spark,
         Command::Palette | Command::QuickOpen | Command::QuickActions => Icon::Command,
     }
@@ -1448,6 +1456,12 @@ fn key_command_detail(command: keybindings::Command) -> &'static str {
         Command::SurfaceChanges => "show the changes panel",
         Command::PermissionApprove => "allow the pending permission once",
         Command::PermissionDeny => "reject the pending permission",
+        Command::PendingNext => "move to the next pending request across sessions",
+        Command::PendingPrevious => "move to the previous pending request",
+        Command::CycleModelForward => "switch to the next favourite model",
+        Command::CycleModelBackward => "switch to the previous favourite model",
+        Command::Timeline => "jump to a message in this conversation",
+        Command::Overview => "sessions that need you, are running, or look done",
         Command::ReplayTour => "walk through the tour again",
     }
 }
@@ -1527,6 +1541,13 @@ fn action_entries(
         icon: Icon::Refresh,
         shortcut: None,
         command: PaletteCommand::Reconnect,
+    });
+    entries.push(Entry {
+        label: "Mark all as read".into(),
+        detail: "clear unread sessions".into(),
+        icon: Icon::CheckCheck,
+        shortcut: None,
+        command: PaletteCommand::MarkAllRead,
     });
     if include_secondary {
         entries.push(Entry {
@@ -2061,6 +2082,7 @@ fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) 
             }
         }
         PaletteCommand::Reconnect => app.backend.send(Action::Reconnect),
+        PaletteCommand::MarkAllRead => crate::sidebar::mark_all_read(app),
         PaletteCommand::Home => app.model.clear_active(),
         PaletteCommand::OpenSession(id) => app.open_session(id),
         PaletteCommand::OpenProject(directory) => app.set_workspace(directory),

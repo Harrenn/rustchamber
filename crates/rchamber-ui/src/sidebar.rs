@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui,
     Vec2, WidgetText,
 };
-use rchamber_api::models::{Message, Outcome, Part, Session};
+use rchamber_api::models::{Outcome, Session};
 use rchamber_app::format::{compact_number, money, relative_time};
 use rchamber_app::workspace::{SessionFolder, paths_match};
 use rchamber_app::{Action, Connection, ProjectEntry, ProjectSort, SessionGrouping, ToastKind};
@@ -120,6 +120,20 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .filter(|session| session.parent_id.is_none())
         .cloned()
         .collect();
+    let pinned_lists: Vec<(rchamber_app::PinnedList, Vec<String>)> = {
+        let known: HashSet<String> = roots.iter().map(|session| session.id.clone()).collect();
+        app.model
+            .workspace_store
+            .visible_pinned_lists(&known)
+            .into_iter()
+            .map(|(list, ids)| {
+                (
+                    list.clone(),
+                    ids.into_iter().map(str::to_string).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
 
     let in_progress: Vec<Session> = if show_in_progress {
         roots
@@ -288,6 +302,47 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                     });
                 }
             } else {
+                for (list, ids) in &pinned_lists {
+                    let rows: Vec<Session> = ids
+                        .iter()
+                        .filter_map(|id| roots.iter().find(|session| &session.id == id).cloned())
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let collapsed_key = format!("pinned:{}", list.id);
+                    let collapsed = app
+                        .model
+                        .workspace_store
+                        .collapsed_sections
+                        .contains(&collapsed_key);
+                    let event = pinned_list_header(ui, app, &p, list, rows.len(), collapsed);
+                    if event.toggle {
+                        toggle_section(app, &collapsed_key);
+                    }
+                    let collapsed = app
+                        .model
+                        .workspace_store
+                        .collapsed_sections
+                        .contains(&collapsed_key);
+                    let height = flat_height(rows.len(), detailed, true);
+                    let reveal = motion::Animated::new(("sidebar/pinned", list.id.as_str()))
+                        .with_duration(duration)
+                        .with_easing(motion::Easing::EaseOut)
+                        .bool(&ctx, !collapsed);
+                    disclosure(ui, height, reveal, |ui| {
+                        for session in &rows {
+                            let event = session_row(
+                                ui, app, &p, &sessions, session, 0, detailed, false, false, false,
+                                false,
+                            );
+                            if event.open {
+                                select = Some(session.id.clone());
+                            }
+                        }
+                    });
+                }
+
                 if !in_progress.is_empty() {
                     let collapsed = app
                         .model
@@ -1873,6 +1928,157 @@ fn section_header(
     )
 }
 
+struct PinnedListEvent {
+    toggle: bool,
+}
+
+fn pinned_list_header(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    list: &rchamber_app::PinnedList,
+    count: usize,
+    collapsed: bool,
+) -> PinnedListEvent {
+    let (slot, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), SECTION_HEIGHT),
+        Sense::hover(),
+    );
+    let menu_open = app.ui.pinned_list_menu.as_deref() == Some(list.id.as_str());
+    let trigger_rect = Rect::from_center_size(
+        egui::Pos2::new(
+            slot.right() - GRID_INSET - MENU_TRIGGER * 0.5,
+            slot.center().y,
+        ),
+        Vec2::splat(MENU_TRIGGER),
+    );
+    let trigger = ui.interact(
+        trigger_rect,
+        egui::Id::unique(("pinned-list-menu-trigger", list.id.as_str())),
+        Sense::click(),
+    );
+    crate::widgets::pointer(ui, &trigger);
+    let label_rect = Rect::from_min_max(
+        slot.min,
+        egui::Pos2::new(trigger_rect.left() - 2.0, slot.bottom()),
+    );
+    let response = ui.interact(
+        label_rect,
+        egui::Id::unique(("pinned-list-header", list.id.as_str())),
+        Sense::click(),
+    );
+    crate::widgets::pointer(ui, &response);
+    let hovered = hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
+    if hovered > 0.01 {
+        ui.painter().rect_filled(
+            label_rect,
+            CornerRadius::same(theme::radius::SM),
+            p.fade(p.hover, hovered),
+        );
+    }
+    let left = slot.left() + SECTION_LABEL_INSET;
+    let chevron_center = egui::Pos2::new(left + SECTION_CHEVRON * 0.5, slot.center().y);
+    icons::paint(
+        ui,
+        if collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        },
+        Rect::from_center_size(chevron_center, Vec2::splat(SECTION_CHEVRON)),
+        p.fg_muted,
+    );
+    let text_left = chevron_center.x + SECTION_CHEVRON * 0.5 + 6.0;
+    let menu_visible = menu_open
+        || motion::popup(
+            ui.ctx(),
+            egui::Id::unique(("pinned-list-menu", list.id.as_str())).with("popup"),
+            false,
+        )
+        .is_some();
+    let color = if response.hovered() || trigger.hovered() || menu_visible || menu_open {
+        p.fg
+    } else {
+        p.fg_muted
+    };
+    let text = format!("{} ({})", list.name, count);
+    let galley = WidgetText::from(
+        RichText::new(text)
+            .font(theme::font_medium(theme::TEXT_META))
+            .color(color),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (trigger_rect.left() - text_left - 8.0).max(20.0),
+        TextStyle::Body,
+    );
+    ui.painter().galley(
+        egui::Pos2::new(text_left, slot.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    if response.hovered() || trigger.hovered() || menu_visible || menu_open {
+        menu_trigger_paint(ui, p, menu_open, trigger.hovered(), trigger_rect);
+    }
+    let menu_id = egui::Id::unique(("pinned-list-menu", list.id.as_str()));
+    let mut open = menu_open;
+    let mut items: Vec<egui::Response> = Vec::new();
+    let session_id = list.id.clone();
+    let list_name = list.name.clone();
+    menu_popup(ui.ctx(), &trigger, menu_id, &mut open, p, 4.0, |ui, _| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.set_width(200.0);
+        let up = crate::widgets::menu_item(ui, "Move up", Some(Icon::ArrowUp), None, p);
+        if up.clicked() {
+            app.model.move_pinned_list(&session_id, -1);
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(up);
+        let down = crate::widgets::menu_item(ui, "Move down", Some(Icon::ArrowDown), None, p);
+        if down.clicked() {
+            app.model.move_pinned_list(&session_id, 1);
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(down);
+        ui.add_space(2.0);
+        crate::widgets::hline(ui, p, 0.0);
+        ui.add_space(2.0);
+        let rename = crate::widgets::menu_item(ui, "Rename", Some(Icon::Pencil), None, p);
+        if rename.clicked() {
+            app.ui.pinned_list_rename = Some((session_id.clone(), list_name.clone()));
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(rename);
+        let remove = crate::widgets::menu_item_destructive(
+            ui,
+            "Remove list",
+            Some(Icon::Trash),
+            None,
+            true,
+            p,
+        );
+        if remove.clicked() {
+            app.model.remove_pinned_list(&session_id);
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(remove);
+    });
+    menu_nav_focus(ui.ctx(), menu_id, open, &items);
+    if trigger.clicked() {
+        app.ui.pinned_list_menu = if menu_open {
+            None
+        } else {
+            Some(list.id.clone())
+        };
+    } else if !open && app.ui.pinned_list_menu.as_deref() == Some(list.id.as_str()) {
+        app.ui.pinned_list_menu = None;
+    }
+    PinnedListEvent {
+        toggle: response.clicked() && !trigger.clicked(),
+    }
+}
+
 fn menu_shown(row_hovered: bool, trigger_hovered: bool, menu_visible: bool) -> bool {
     row_hovered || trigger_hovered || menu_visible
 }
@@ -2079,8 +2285,28 @@ fn session_row(
     let running = running_since.is_some();
     let pending = permission_pending(app, &session.id);
     let unread = app.model.is_unread(session);
+    let marked_unread = app.model.workspace_store.is_marked_unread(&session.id);
     let pinned = app.model.is_pinned(session);
     let work = app.model.is_work(session);
+    let state_note = if pending {
+        "needs permission"
+    } else if running {
+        "running"
+    } else if unread {
+        "unread"
+    } else if pinned {
+        "pinned"
+    } else {
+        ""
+    };
+    let mut accessible = session.title().to_string();
+    if !state_note.is_empty() {
+        accessible.push_str(", ");
+        accessible.push_str(state_note);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, accessible.clone())
+    });
     let title_color = if active || selected {
         p.fg
     } else if depth > 0 {
@@ -2117,7 +2343,15 @@ fn session_row(
     } else if session.outcome == Some(Outcome::Failed) {
         ui.painter().circle_filled(state_center, 3.0, p.red);
     } else if unread {
-        ui.painter().circle_filled(state_center, 2.5, p.primary);
+        ui.painter().circle_filled(
+            state_center,
+            if marked_unread { 3.0 } else { 2.5 },
+            p.primary,
+        );
+        if marked_unread {
+            ui.painter()
+                .circle_stroke(state_center, 5.0, Stroke::new(1.5, p.primary));
+        }
     } else {
         ui.painter().circle_filled(state_center, 2.0, p.fg_muted);
     }
@@ -2376,6 +2610,17 @@ fn session_row(
             } else {
                 app.ui.selected_sessions.insert(session.id.clone());
             }
+        } else if ui.input(|input| input.modifiers.shift) && !active {
+            let next = !app.model.workspace_store.is_marked_unread(&session.id);
+            app.model.set_session_unread_local(&session.id, next);
+            app.model.toast(
+                ToastKind::Info,
+                if next {
+                    "Marked as unread"
+                } else {
+                    "Marked as read"
+                },
+            );
         } else {
             open = true;
         }
@@ -2791,6 +3036,11 @@ fn session_menu(
     let mut items: Vec<egui::Response> = Vec::new();
     let pinned = app.model.is_pinned(session);
     let work = app.model.is_work(session);
+    let marked_unread = app.model.workspace_store.is_marked_unread(&session.id);
+    let pinned_lists = app.model.workspace_store.pinned_lists.clone();
+    let exportable = app.model.active.as_ref().is_some_and(|chat| {
+        chat.session.id == session.id && crate::export::has_exportable_content(&chat.messages)
+    });
     menu_popup(ui.ctx(), trigger, id, &mut open, p, 4.0, |ui, _| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.set_width(236.0);
@@ -2847,6 +3097,73 @@ fn session_menu(
         items.push(response);
         let response = crate::widgets::menu_item(
             ui,
+            if marked_unread {
+                "Mark as read"
+            } else {
+                "Mark as unread"
+            },
+            Some(Icon::CircleDot),
+            None,
+            p,
+        );
+        if response.clicked() {
+            let next = !marked_unread;
+            app.model.set_session_unread_local(&session.id, next);
+            app.model.toast(
+                ToastKind::Info,
+                if next {
+                    "Marked as unread"
+                } else {
+                    "Marked as read"
+                },
+            );
+            app.ui.session_menu = None;
+        }
+        items.push(response);
+        ui.add_space(2.0);
+        crate::widgets::hline(ui, p, 0.0);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            crate::widgets::section_label(ui, "Pin to", p);
+        });
+        for list in &pinned_lists {
+            let included = app.model.is_session_in_list(&list.id, &session.id);
+            let response = crate::widgets::menu_item_ex(
+                ui,
+                &list.name,
+                Some(Icon::Pin),
+                None,
+                included,
+                true,
+                p,
+            );
+            if response.clicked() {
+                if included {
+                    app.model.unpin_session_from_list(&list.id, &session.id);
+                    app.model
+                        .toast(ToastKind::Info, format!("Removed from {}", list.name));
+                } else {
+                    app.model.pin_session_to_list(&list.id, &session.id);
+                    app.model
+                        .toast(ToastKind::Success, format!("Pinned to {}", list.name));
+                }
+                app.ui.session_menu = None;
+            }
+            items.push(response);
+        }
+        let response = crate::widgets::menu_item(ui, "New list…", Some(Icon::Plus), None, p);
+        if response.clicked() {
+            app.ui.new_pinned_list = Some(session.id.clone());
+            app.ui.new_pinned_list_name.clear();
+            app.ui.session_menu = None;
+        }
+        items.push(response);
+        ui.add_space(2.0);
+        crate::widgets::hline(ui, p, 0.0);
+        ui.add_space(2.0);
+        let response = crate::widgets::menu_item(
+            ui,
             if work {
                 "Mark done"
             } else {
@@ -2868,8 +3185,20 @@ fn session_menu(
         ui.add_space(2.0);
         crate::widgets::hline(ui, p, 0.0);
         ui.add_space(2.0);
-        let response =
-            crate::widgets::menu_item(ui, "Export Markdown", Some(Icon::Download), None, p);
+        let response = crate::widgets::menu_item_ex(
+            ui,
+            "Export Markdown",
+            Some(Icon::Download),
+            None,
+            false,
+            exportable,
+            p,
+        );
+        let response = if exportable {
+            response
+        } else {
+            response.on_hover_text("Open the session and exchange a message to export")
+        };
         if response.clicked() {
             export_markdown(app, session);
             app.ui.session_menu = None;
@@ -3489,7 +3818,7 @@ fn expand_all(app: &mut RustChamber) {
     store.save();
 }
 
-fn mark_all_read(app: &mut RustChamber) {
+pub(crate) fn mark_all_read(app: &mut RustChamber) {
     let ids: Vec<String> = app
         .model
         .sessions
@@ -3497,9 +3826,16 @@ fn mark_all_read(app: &mut RustChamber) {
         .filter(|session| session.time.archived.is_none() && app.model.is_unread(session))
         .map(|session| session.id.clone())
         .collect();
-    if ids.is_empty() {
+    let local_unread = !app.model.workspace_store.unread_sessions.is_empty();
+    if ids.is_empty() && !local_unread {
         app.model
             .toast(ToastKind::Info, "Everything is already read");
+        return;
+    }
+    app.model.mark_all_read_local();
+    if ids.is_empty() {
+        app.model
+            .toast(ToastKind::Success, "Marked all sessions as read");
         return;
     }
     for id in &ids {
@@ -3567,121 +3903,7 @@ fn move_session(app: &mut RustChamber, session: &Session) {
 }
 
 pub(crate) fn export_markdown(app: &mut RustChamber, session: &Session) {
-    let markdown = match app
-        .model
-        .active
-        .as_ref()
-        .filter(|chat| chat.session.id == session.id)
-    {
-        Some(chat) => session_markdown(session, &chat.messages),
-        None => {
-            app.model
-                .toast(ToastKind::Info, "Open the session to export");
-            return;
-        }
-    };
-    let name = file_name(session.title());
-    let Some(path) = rfd::FileDialog::new()
-        .set_file_name(format!("{name}.md"))
-        .save_file()
-    else {
-        return;
-    };
-    match std::fs::write(&path, markdown) {
-        Ok(()) => app.model.toast(
-            ToastKind::Success,
-            format!("Exported to {}", path.display()),
-        ),
-        Err(error) => app
-            .model
-            .toast(ToastKind::Error, format!("Could not export: {error}")),
-    }
-}
-
-fn file_name(title: &str) -> String {
-    let name: String = title
-        .chars()
-        .map(|character| {
-            if character.is_alphanumeric() || character == '-' || character == '_' {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = name.trim_matches('-');
-    if trimmed.is_empty() {
-        "session".into()
-    } else {
-        trimmed.chars().take(60).collect()
-    }
-}
-
-fn session_markdown(session: &Session, messages: &[Message]) -> String {
-    let mut out = format!("# {}\n\n", session.title());
-    out.push_str(&format!("- Session: `{}`\n", session.id));
-    if let Some(directory) = session.directory() {
-        out.push_str(&format!("- Directory: `{directory}`\n"));
-    }
-    let created = timestamp_label(session.time.created);
-    if !created.is_empty() {
-        out.push_str(&format!("- Created: {created}\n"));
-    }
-    out.push_str("\n---\n\n");
-    for message in messages {
-        match message {
-            Message::User(message) if !message.text.trim().is_empty() => {
-                out.push_str("## User\n\n");
-                out.push_str(message.text.trim());
-                out.push_str("\n\n");
-            }
-            Message::Assistant(message) => {
-                let text = message
-                    .content
-                    .iter()
-                    .filter_map(|part| match part {
-                        Part::Text(text) => Some(text.text.trim()),
-                        _ => None,
-                    })
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if !text.is_empty() {
-                    out.push_str("## Assistant\n\n");
-                    out.push_str(&text);
-                    out.push_str("\n\n");
-                }
-            }
-            Message::System(message) if !message.text.trim().is_empty() => {
-                out.push_str("## System\n\n");
-                out.push_str(message.text.trim());
-                out.push_str("\n\n");
-            }
-            Message::Compaction(message) => {
-                if let Some(text) = message
-                    .summary
-                    .as_deref()
-                    .or(message.text.as_deref())
-                    .filter(|text| !text.trim().is_empty())
-                {
-                    out.push_str("## Compaction\n\n");
-                    out.push_str(text.trim());
-                    out.push_str("\n\n");
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn timestamp_label(ms: f64) -> String {
-    if ms <= 0.0 {
-        return String::new();
-    }
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
-        .map(|datetime| datetime.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_default()
+    crate::export::request_export(app, session);
 }
 
 fn project_color(project: &ProjectEntry, p: &Palette) -> egui::Color32 {
@@ -3707,6 +3929,8 @@ fn dialogs(ctx: &egui::Context, app: &mut RustChamber) {
     new_folder_dialog(ctx, app);
     folder_rename_dialog(ctx, app);
     delete_folder_dialog(ctx, app);
+    new_pinned_list_dialog(ctx, app);
+    pinned_list_rename_dialog(ctx, app);
     move_to_folder_dialog(ctx, app);
     delete_dialog(ctx, app);
     delete_bulk_dialog(ctx, app);
@@ -4037,6 +4261,122 @@ fn project_rename_dialog(ctx: &egui::Context, app: &mut RustChamber) {
         app.model.rename_project(&id, name.trim());
     } else {
         app.ui.project_rename = Some((id, name));
+    }
+}
+
+fn new_pinned_list_dialog(ctx: &egui::Context, app: &mut RustChamber) {
+    let Some(session_id) = app.ui.new_pinned_list.clone() else {
+        return;
+    };
+    let p = app.palette.clone();
+    let mut name = app.ui.new_pinned_list_name.clone();
+    let mut create = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("new-pinned-list-modal"))
+        .frame(modal_frame(&p))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new("New pinned list")
+                    .font(theme::font_semibold(15.0))
+                    .color(p.fg),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("The session is added to the list.")
+                    .font(theme::font(META_SIZE))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(8.0);
+            let field_id = egui::Id::unique("new-pinned-list-field");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .id(field_id)
+                    .font(theme::font(13.0))
+                    .hint_text("List name")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 7)),
+            );
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                create = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, "Create", Some(Icon::Check), &p).clicked() {
+                    create = true;
+                }
+                if crate::widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() {
+        cancel = true;
+    }
+    if create && !name.trim().is_empty() {
+        app.model
+            .create_pinned_list_with_session(name.trim(), &session_id);
+        app.ui.new_pinned_list = None;
+        app.ui.new_pinned_list_name.clear();
+    } else if cancel {
+        app.ui.new_pinned_list = None;
+        app.ui.new_pinned_list_name.clear();
+    } else {
+        app.ui.new_pinned_list_name = name;
+    }
+}
+
+fn pinned_list_rename_dialog(ctx: &egui::Context, app: &mut RustChamber) {
+    let Some((id, mut name)) = app.ui.pinned_list_rename.take() else {
+        return;
+    };
+    let p = app.palette.clone();
+    let mut save = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("pinned-list-rename-modal"))
+        .frame(modal_frame(&p))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new("Rename pinned list")
+                    .font(theme::font_semibold(15.0))
+                    .color(p.fg),
+            );
+            ui.add_space(8.0);
+            let field_id = egui::Id::unique("pinned-list-rename-field");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .id(field_id)
+                    .font(theme::font(13.0))
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 7)),
+            );
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                save = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, "Save", Some(Icon::Check), &p).clicked() {
+                    save = true;
+                }
+                if crate::widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() || cancel {
+        return;
+    }
+    if save && !name.trim().is_empty() {
+        app.model.rename_pinned_list(&id, name.trim());
+    } else {
+        app.ui.pinned_list_rename = Some((id, name));
     }
 }
 
@@ -4627,6 +4967,8 @@ fn close_project_dialog(ctx: &egui::Context, app: &mut RustChamber) {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
+    use rchamber_api::models::Message;
+
     use super::*;
 
     #[test]
@@ -4969,7 +5311,7 @@ mod tests {
             skills: Vec::new(),
             metadata: None,
         }))];
-        let markdown = session_markdown(&session, &messages);
+        let markdown = crate::export::session_markdown(&session, &messages, false);
         assert!(markdown.contains("# Untitled session"));
         assert!(markdown.contains("## User"));
         assert!(markdown.contains("Hello there"));
@@ -4977,7 +5319,10 @@ mod tests {
 
     #[test]
     fn file_names_are_safe() {
-        assert_eq!(file_name("Hello / world: test"), "Hello---world--test");
-        assert_eq!(file_name("   "), "session");
+        assert_eq!(
+            crate::export::export_file_name("Hello / world: test"),
+            "Hello---world--test"
+        );
+        assert_eq!(crate::export::export_file_name("   "), "session");
     }
 }

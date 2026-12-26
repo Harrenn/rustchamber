@@ -696,6 +696,8 @@ impl AppModel {
                     let project_id = project.id.clone();
                     self.workspace_store.mark_active_project(&project_id);
                 }
+                // Opening a session clears its explicit unread flag.
+                self.workspace_store.mark_read(&id);
                 self.workspace_store.save();
                 self.active = Some(chat);
                 self.sync_active_permissions();
@@ -1851,10 +1853,29 @@ impl AppModel {
         {
             return false;
         }
+        if self.workspace_store.is_marked_unread(&session.id) {
+            return true;
+        }
         match session.time.idle {
             Some(idle) => session.time.viewed.is_none_or(|viewed| viewed < idle),
             None => false,
         }
+    }
+
+    /// Marks a session unread or read locally and persists the workspace.
+    pub fn set_session_unread_local(&mut self, id: &str, unread: bool) {
+        if unread {
+            self.workspace_store.mark_unread(id);
+        } else {
+            self.workspace_store.mark_read(id);
+        }
+        self.workspace_store.save();
+    }
+
+    /// Clears every explicit unread flag and persists the workspace.
+    pub fn mark_all_read_local(&mut self) {
+        self.workspace_store.mark_all_read();
+        self.workspace_store.save();
     }
 
     pub fn is_pinned(&self, session: &Session) -> bool {
@@ -1877,6 +1898,65 @@ impl AppModel {
         self.update_session_local(id, |session| {
             session.time.viewed = Some(session.time.viewed.map_or(idle, |viewed| viewed.max(idle)));
         });
+        if self.workspace_store.mark_read(id) {
+            self.workspace_store.save();
+        }
+    }
+
+    // ----- Pinned lists ------------------------------------------------------
+
+    pub fn create_pinned_list(&mut self, name: &str) -> String {
+        let id = self.workspace_store.create_pinned_list(name);
+        self.workspace_store.save();
+        id
+    }
+
+    pub fn create_pinned_list_with_session(&mut self, name: &str, session_id: &str) -> String {
+        let id = self
+            .workspace_store
+            .create_pinned_list_with_session(name, session_id);
+        self.workspace_store.save();
+        id
+    }
+
+    pub fn rename_pinned_list(&mut self, id: &str, name: &str) {
+        if self.workspace_store.rename_pinned_list(id, name) {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn remove_pinned_list(&mut self, id: &str) {
+        if self.workspace_store.remove_pinned_list(id) {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn move_pinned_list(&mut self, id: &str, delta: i32) {
+        if self.workspace_store.move_pinned_list(id, delta) {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn pin_session_to_list(&mut self, list_id: &str, session_id: &str) {
+        if self
+            .workspace_store
+            .pin_session_to_list(list_id, session_id)
+        {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn unpin_session_from_list(&mut self, list_id: &str, session_id: &str) {
+        if self
+            .workspace_store
+            .unpin_session_from_list(list_id, session_id)
+        {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn is_session_in_list(&self, list_id: &str, session_id: &str) -> bool {
+        self.workspace_store.is_session_in_list(list_id, session_id)
     }
 
     pub fn tracked_projects(&self) -> Vec<TrackedProject> {
@@ -2054,8 +2134,13 @@ impl AppModel {
         self.pending_permissions
             .retain(|_, permission| permission.session_id != id);
         self.sync_active_permissions();
-        if self.workspace_store.folder_for_session(id).is_some() {
+        let touched_unread = self.workspace_store.mark_read(id);
+        let in_folder = self.workspace_store.folder_for_session(id).is_some();
+        if in_folder {
             self.workspace_store.unassign_session(id);
+        }
+        self.workspace_store.forget_pinned_session(id);
+        if touched_unread || in_folder {
             self.workspace_store.save();
         }
     }
@@ -2126,6 +2211,19 @@ impl AppModel {
 
     pub fn pending_permission(&self, request_id: &str) -> Option<&PendingPermission> {
         self.pending_permissions.get(request_id)
+    }
+
+    /// Pending asks across every session in a stable order (oldest first, then
+    /// request id) so the dock's `{i} of {n}` counter does not jump around.
+    pub fn pending_asks(&self) -> Vec<&PendingPermission> {
+        let mut asks: Vec<&PendingPermission> = self.pending_permissions.values().collect();
+        asks.sort_by(|a, b| {
+            a.asked_at
+                .partial_cmp(&b.asked_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        asks
     }
 
     fn upsert_pending_permission(&mut self, request: PermissionRequest) {
@@ -2453,6 +2551,21 @@ fn set_metadata_flag(session: &mut Session, key: &str, value: bool) {
         }
     }
     session.metadata = Some(serde_json::Value::Object(root));
+}
+
+/// Clamps a requested dock index into `0..len` (or 0 when the dock is empty).
+pub fn clamp_dock_index(index: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { index.min(len - 1) }
+}
+
+/// Moves the pending-ask dock cursor with wrapping navigation.
+pub fn step_dock_index(index: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len = len as i64;
+    let next = (clamp_dock_index(index, len as usize) as i64 + delta as i64).rem_euclid(len);
+    next as usize
 }
 
 pub fn now_ms() -> f64 {
@@ -3683,5 +3796,72 @@ mod tests {
             "unexpected disconnect".into(),
         )));
         assert!(model.boot.outcome.is_none());
+    }
+
+    #[test]
+    fn pending_ask_dock_orders_across_sessions_and_clears_at_zero() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, Some(2.0)),
+            session("ses_b", None, "proj", "/work", false, 3.0, Some(3.0)),
+        ]);
+        assert!(model.pending_asks().is_empty());
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.pending_permissions.get_mut("req_b").unwrap().asked_at = 10.0;
+        model.pending_permissions.get_mut("req_a").unwrap().asked_at = 20.0;
+        let asks = model.pending_asks();
+        assert_eq!(asks.len(), 2);
+        assert_eq!(
+            asks.iter()
+                .map(|ask| ask.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["req_b", "req_a"],
+            "older request first so the counter stays stable"
+        );
+        assert_eq!(asks[0].session_id, "ses_b");
+        assert_eq!(asks[1].session_id, "ses_a");
+
+        assert_eq!(clamp_dock_index(5, 2), 1);
+        assert_eq!(clamp_dock_index(1, 0), 0);
+        assert_eq!(step_dock_index(1, 2, 1), 0, "wraps forward");
+        assert_eq!(step_dock_index(0, 2, -1), 1, "wraps backward");
+        assert_eq!(step_dock_index(0, 0, 1), 0);
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_b".into(),
+            request_id: "req_b".into(),
+        }));
+        assert_eq!(model.pending_asks().len(), 1);
+        assert_eq!(model.pending_asks()[0].request_id, "req_a");
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_a".into(),
+            request_id: "req_a".into(),
+        }));
+        assert!(model.pending_asks().is_empty());
+    }
+
+    #[test]
+    fn explicit_unread_flag_beats_viewed_timestamp_and_clears_on_open() {
+        let mut model = model(vec![session(
+            "ses_a",
+            None,
+            "proj",
+            "/work",
+            false,
+            4.0,
+            Some(4.0),
+        )]);
+        assert!(!model.is_unread(&model.sessions[0]));
+        model.set_session_unread_local("ses_a", true);
+        assert!(model.is_unread(&model.sessions[0]));
+        assert!(model.workspace_store.is_marked_unread("ses_a"));
+        activate(&mut model, "ses_a");
+        assert!(!model.is_unread(&model.sessions[0]));
+        assert!(!model.workspace_store.is_marked_unread("ses_a"));
     }
 }

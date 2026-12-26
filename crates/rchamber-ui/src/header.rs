@@ -660,6 +660,9 @@ fn session_menu(
     let id = egui::Id::unique(("header-session-menu-popup", target.id));
     let mut open = target.open;
     let mut items: Vec<Response> = Vec::new();
+    let exportable = app.model.active.as_ref().is_some_and(|chat| {
+        chat.session.id == target.id && crate::export::has_exportable_content(&chat.messages)
+    });
     menu_popup(ui.ctx(), &trigger, id, &mut open, p, 4.0, |ui, _| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.set_width(236.0);
@@ -690,7 +693,35 @@ fn session_menu(
         ui.add_space(2.0);
         widgets::hline(ui, p, 4.0);
         ui.add_space(2.0);
-        let response = widgets::menu_item(ui, "Export Markdown", Some(Icon::Download), None, p);
+        let response = widgets::menu_item_ex(
+            ui,
+            "Message timeline…",
+            Some(Icon::Clock),
+            None,
+            false,
+            true,
+            p,
+        );
+        if response.clicked() {
+            app.ui.timeline_open = true;
+            app.ui.timeline_index = 0;
+            app.ui.header_menu = false;
+        }
+        items.push(response);
+        let response = widgets::menu_item_ex(
+            ui,
+            "Export Markdown",
+            Some(Icon::Download),
+            None,
+            false,
+            exportable,
+            p,
+        );
+        let response = if exportable {
+            response
+        } else {
+            response.on_hover_text("Exchange at least one message to export")
+        };
         if response.clicked() {
             if let Some(session) = app
                 .model

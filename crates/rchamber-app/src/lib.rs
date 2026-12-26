@@ -39,5 +39,6 @@ pub use state::{
     Startup, Toast, now_ms,
 };
 pub use workspace::{
-    DisplayPrefs, ProjectEntry, ProjectSort, SessionGrouping, WORKSPACE_VERSION, WorkspaceStore,
+    DisplayPrefs, PinnedList, ProjectEntry, ProjectSort, SessionGrouping, WORKSPACE_VERSION,
+    WorkspaceStore,
 };

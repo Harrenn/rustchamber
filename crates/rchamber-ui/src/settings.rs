@@ -4658,6 +4658,37 @@ fn shortcuts(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         app.settings.save();
     }
     set(&ctx, view_id, view);
+
+    ui.add_space(16.0);
+    let memory_count = app.settings.favorite_models.len()
+        + app.settings.recent_models.len()
+        + app.settings.effort_by_model.len();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Model picker memory: {memory_count} saved favourite, recent, and effort entries."
+            ))
+            .font(theme::font(theme::TEXT_META))
+            .color(p.fg_muted),
+        );
+        let response = crate::widgets::button_ex(
+            ui,
+            "Reset model picker",
+            Some(Icon::Refresh),
+            crate::widgets::ButtonVariant::Ghost,
+            crate::widgets::ButtonSize::App,
+            memory_count > 0,
+            p,
+        );
+        if response.clicked() {
+            app.settings.reset_model_picker();
+            app.settings.save();
+            app.model.toast(
+                rchamber_app::ToastKind::Success,
+                "Model picker memory reset",
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4723,7 +4754,7 @@ mod shortcut_tests {
                 .iter()
                 .any(|row| row.command == KeyCommand::NewSession)
         );
-        let filtered = build_shortcut_rows(&keymap, &settings, Scope::Session, "previous");
+        let filtered = build_shortcut_rows(&keymap, &settings, Scope::Session, "previous session");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].command, KeyCommand::PreviousSession);
         let empty = build_shortcut_rows(&keymap, &settings, Scope::Extension, "");
