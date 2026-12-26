@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn metadata_round_trips_without_dropping_other_keys() {
         let existing = json!({
-            "openchamber": { "pinned": { "at": 1.0 } },
+            "rustchamber": { "pinned": { "at": 1.0 } },
             "custom": 7
         });
         let meta = MultiRunMeta {
@@ -242,7 +242,7 @@ mod tests {
         };
         let value = with_meta(Some(&existing), &meta);
         assert_eq!(value["custom"], 7);
-        assert_eq!(value["openchamber"]["pinned"]["at"], 1.0);
+        assert_eq!(value["rustchamber"]["pinned"]["at"], 1.0);
         let decoded = meta_from_value(Some(&value)).expect("decoded");
         assert_eq!(decoded, meta);
         let session: Session = serde_json::from_value(json!({
