@@ -2925,7 +2925,10 @@ impl Inner {
                 client_run.prompt_full(&session_run,&prompt,&[],Some("queue")).await.map(|_|()).map_err(|e|format!("Lead delivery failed: {e}"))
             }.await;
             let delivered = result.is_ok();
-            if delivered && let Some(path)=&preset.flow.checkpoint_path {let _=std::fs::remove_file(path);}
+            if let Some(path)=&preset.flow.checkpoint_path && let Some(mut p)=cycle::Checkpoint::load(path) && p.attempt==runner.scope {
+                if delivered{p.stage="Sent to Lead".into();p.votes.clear();}else if let Err(reason)=&result{p.failure=reason.chars().take(400).collect();}
+                if let Err(message)=p.save(&preset.flow){let _=tx.send(BackendEvent::Toast{kind:ToastKind::Warning,message});}
+            }
             let message = match result {
                 Ok(()) => "Squad finished · sent to Lead".to_owned(),
                 Err(mut reason) => {

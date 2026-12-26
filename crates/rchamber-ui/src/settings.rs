@@ -3245,7 +3245,7 @@ pub(crate) fn open_squad(ctx: &egui::Context, tab: usize) {
     set(ctx, Id::unique("settings.section"), Section::Squad);
     set(ctx, Id::unique("squad-tab"), tab);
 }
-fn choice_picker(
+pub(crate) fn choice_picker(
     ui: &mut Ui,
     choice: &mut Choice,
     models: &[(String, String, Vec<String>)],
@@ -3670,47 +3670,7 @@ fn squad_goal(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             changed = true;
         }
     });
-    let mut catalog = app
-        .model
-        .enabled_models()
-        .iter()
-        .map(|m| {
-            (
-                format!("{}/{}", m.provider_id, m.id),
-                format!("{} · {}", m.provider_id, m.display_name()),
-                m.variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Vec<_>>();
-    for (id, label) in [
-        (ORCHESTRATOR, "Orchestrator (Neon)"),
-        (PERSIST, "Neon High"),
-        ("agy/gemini-4-neon-xhigh", "Neon XHigh"),
-        ("agy/gemini-4-neon-medium", "Neon Medium"),
-        ("agy/gemini-4-neon-low", "Neon Low"),
-        ("agy/gemini-helium-low", "Helium Low"),
-        ("agy/gemini-helium-xhigh", "Helium XHigh"),
-        ("agy/gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-    ] {
-        catalog.push((id.into(), format!("AGY · {label}"), vec![]));
-    }
-    if !catalog.iter().any(|m| m.0 == JUDGE) {
-        catalog.push((JUDGE.into(), "9Router · Jev 1.13 Free".into(), vec![]));
-    }
-    catalog.sort_by(|a, b| a.0.cmp(&b.0));
-    catalog.dedup_by(|a, b| a.0 == b.0);
-    if !app.model.agy_catalog.is_empty() {
-        catalog.retain(|m| !m.0.starts_with("agy/") || app.model.agy_catalog.contains(&m.0));
-        for key in &app.model.agy_catalog {
-            if !catalog.iter().any(|m| &m.0 == key) {
-                catalog.push((
-                    key.clone(),
-                    format!("AGY · {}", key.trim_start_matches("agy/")),
-                    vec![],
-                ));
-            }
-        }
-    }
+    let catalog = recovery_models(app);
     if matches!(get::<usize>(ui.ctx(), Id::unique("squad-tab")), 1 | 2)
         && ui.button("Refresh AGY models").clicked()
     {
@@ -5702,4 +5662,49 @@ mod tests {
             "~/Documents/RustChamber"
         );
     }
+}
+
+pub(crate) fn recovery_models(app:&RustChamber)->Vec<(String,String,Vec<String>)>{
+    let mut catalog = app
+        .model
+        .enabled_models()
+        .iter()
+        .map(|m| {
+            (
+                format!("{}/{}", m.provider_id, m.id),
+                format!("{} · {}", m.provider_id, m.display_name()),
+                m.variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (id, label) in [
+        (ORCHESTRATOR, "Orchestrator (Neon)"),
+        (PERSIST, "Neon High"),
+        ("agy/gemini-4-neon-xhigh", "Neon XHigh"),
+        ("agy/gemini-4-neon-medium", "Neon Medium"),
+        ("agy/gemini-4-neon-low", "Neon Low"),
+        ("agy/gemini-helium-low", "Helium Low"),
+        ("agy/gemini-helium-xhigh", "Helium XHigh"),
+        ("agy/gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ] {
+        catalog.push((id.into(), format!("AGY · {label}"), vec![]));
+    }
+    if !catalog.iter().any(|m| m.0 == JUDGE) {
+        catalog.push((JUDGE.into(), "9Router · Jev 1.13 Free".into(), vec![]));
+    }
+    catalog.sort_by(|a, b| a.0.cmp(&b.0));
+    catalog.dedup_by(|a, b| a.0 == b.0);
+    if !app.model.agy_catalog.is_empty() {
+        catalog.retain(|m| !m.0.starts_with("agy/") || app.model.agy_catalog.contains(&m.0));
+        for key in &app.model.agy_catalog {
+            if !catalog.iter().any(|m| &m.0 == key) {
+                catalog.push((
+                    key.clone(),
+                    format!("AGY · {}", key.trim_start_matches("agy/")),
+                    vec![],
+                ));
+            }
+        }
+    }
+    catalog
 }

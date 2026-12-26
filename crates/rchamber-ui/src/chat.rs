@@ -356,8 +356,8 @@ fn transcript(
     let mut open_file: Option<String> = None;
     let mut selected=None;let mut edit=None;
     let run_cache=Id::unique(("saved-run",session_id));
-    let saved=if app.model.swarm_run.is_some(){ui.ctx().data_mut(|d|d.remove::<Option<Checkpoint>>(run_cache));None}else{
-        ui.ctx().data_mut(|d|d.get_temp_mut_or_insert_with(run_cache,||checkpoint_path(session_id).and_then(|path|Checkpoint::load(&path))).clone())
+    let saved=if app.model.swarm_run.is_some(){ui.ctx().data_mut(|d|d.remove::<Option<std::sync::Arc<Checkpoint>>>(run_cache));None}else{
+        ui.ctx().data_mut(|d|d.get_temp_mut_or_insert_with(run_cache,||checkpoint_path(session_id).and_then(|path|Checkpoint::load(&path)).map(std::sync::Arc::new)).clone())
     };
     let mut approvals: Vec<Action> = Vec::new();
     let mut md = std::mem::take(&mut app.md);
@@ -434,7 +434,18 @@ fn transcript(
                     if !messages.iter().any(|m|matches!(m,Message::Assistant(a) if a.content.iter().any(|p|matches!(p,Part::Text(t) if t.text.trim()==plan.trim())))) { ui.label(plan); }
                     plan_controls(ui, run_id, plan, &mut approvals);
                 }
-                if let Some(point)=&saved && !chat.busy && ui.button(format!("Resume · {}",point.stage)).clicked(){selected=Some(point.clone());}
+                if let Some(point)=saved.as_deref() && !chat.busy {
+                    if point.stage!="Sent to Lead" && ui.button(format!("Resume · {}",point.stage)).clicked(){selected=Some(point.clone());}
+                    ui.collapsing(format!("Plan history · {}",point.archived.len()+1),|ui|{
+                        for (i,old) in std::iter::once(point).chain(point.archived.iter()).enumerate(){
+                            ui.push_id(i,|ui|{
+                                if ui.button(format!("{} · {} · {}",point.archived.len()+1-i,old.stage,old.brief.chars().take(45).collect::<String>())).on_hover_text(&old.failure).clicked(){
+                                    let mut copy=old.clone();copy.votes.clear();copy.evidence.clear();copy.archived.clear();selected=Some(copy);
+                                }
+                            });
+                        }
+                    });
+                }
                 if let Some(error) = &chat.error {
                     ui.add_space(12.0);
                     error_card(ui, p, &mut md, Some("Run failed"), error);
@@ -652,15 +663,18 @@ fn recover_window(ui: &mut Ui, app: &mut RustChamber, sid: &str, selected: Optio
         && !dir.is_empty()
         && (point.directory.is_empty() || point.directory == dir);
     let mut preset = app.settings.effective_swarm_preset();
+    let catalog=crate::settings::recovery_models(app);
+    point.worker.get_or_insert_with(||preset.flow.implementer.clone());
     let (open, run) = recovery_dialog(
         ui,
         key,
         &mut point,
         available,
-        &preset.flow.implementer.model,
+        &catalog,
         &dir,
     );
     if run {
+        if let Some(choice)=&point.worker{preset.flow.implementer=choice.clone();}
         preset.flow.plan = true;
         preset.flow.local = false;
         let goal = point.goal;
@@ -684,19 +698,21 @@ fn recovery_dialog(
     key: Id,
     point: &mut Checkpoint,
     available: bool,
-    model: &str,
+    catalog: &[(String,String,Vec<String>)],
     dir: &str,
 ) -> (bool, bool) {
     let mut open = true;
     let mut run = false;
     egui::Window::new("Recover plan").id(key.with("window")).open(&mut open).resizable(true).default_width((ui.ctx().content_rect().width()-40.).clamp(200.,530.)).show(ui.ctx(),|ui|{
-        ui.label(format!("{} · {}",model,dir));
+        ui.add(egui::Label::new(dir).truncate()).on_hover_text(dir);
+        if !point.failure.is_empty(){ui.add(egui::Label::new(&point.failure).truncate()).on_hover_text(&point.failure);}
+        if point.evidence.is_empty() && let Some(worker)=point.worker.as_mut(){crate::settings::choice_picker(ui,worker,catalog);}
         ui.label("Partial edits may exist. Check the objective and plan. Starting replaces the current goal if verification is enabled.");
         egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height()*0.38).show(ui,|ui|{
             ui.strong("Objective");
             let mut edited=ui.add(egui::TextEdit::multiline(&mut point.objective).desired_rows(2).desired_width(f32::INFINITY)).changed();
             ui.strong("Plan");edited|=ui.add(egui::TextEdit::multiline(&mut point.brief).desired_rows(7).desired_width(f32::INFINITY)).changed();
-            if edited{point.evidence.clear();point.feedback.clear();}
+            if edited{point.votes.clear();point.evidence.clear();point.feedback.clear();}
             if !point.feedback.is_empty(){ui.label(&point.feedback);}
             if !point.evidence.is_empty(){ui.strong("Saved report · reuse only if the workspace is unchanged");ui.label(&point.evidence);if ui.button("Discard report and implement again").clicked(){point.evidence.clear();}}
         });
@@ -4395,10 +4411,10 @@ mod tests {
     #[test]
     fn recovery_dialog_click_for_long_historical_plan(){
         for width in [360.,900.] {
-            let ctx=egui::Context::default();let mut point=Checkpoint{objective:"task".repeat(1200),brief:"check work\n".repeat(300),..Default::default()};
+            let ctx=egui::Context::default();let mut point=Checkpoint{objective:"task".repeat(1200),brief:"check work\n".repeat(300),worker:Some(rchamber_app::swarm::cycle::Choice::new("agy/gemini-pro-orchestrator-neon")),failure:"timeout".into(),..Default::default()};
             let mut frame=|events|{
                 let mut run=false;
-                let out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,510.))),events,..Default::default()},|ui|{run=recovery_dialog(ui,Id::unique("qa"),&mut point,true,"agy/gemini-pro-orchestrator-neon","/demo").1;});
+                let out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(width,510.))),events,..Default::default()},|ui|{run=recovery_dialog(ui,Id::unique("qa"),&mut point,true,&[],"/demo").1;});
                 let button=out.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()=="Restore for approval"=>Some(t.pos+t.galley.size()*0.5),_=>None});out.drop_without_applying_deltas();(button,run)
             };
             for _ in 0..5{frame(vec![]);}
