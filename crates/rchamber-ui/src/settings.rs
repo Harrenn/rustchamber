@@ -3260,6 +3260,7 @@ fn choice_picker(
         .unwrap_or_else(|| choice.model.clone());
     let width = ui.available_width().min(370.0);
     egui::ComboBox::from_id_salt("model")
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text(if label.is_empty() {
             "Choose a model"
         } else {
@@ -3270,6 +3271,7 @@ fn choice_picker(
             ui.set_min_width(width - 20.0);
             ui.add(
                 egui::TextEdit::singleline(&mut query)
+                    .id(search_id.with("edit"))
                     .hint_text("Search provider or model")
                     .desired_width(width - 28.0),
             );
@@ -5530,6 +5532,44 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::{Group, NAV_WIDTH, PAGES, Section, nav_pages, nav_rank, nav_title, shortcut};
+
+    #[test]
+    fn fallback_search_survives_click_and_typing_until_selection() {
+        use super::{Choice, choice_picker, egui, get};
+        let ctx = egui::Context::default();
+        let models = vec![("test/a".into(), "Alpha".into(), vec![]),
+                          ("test/b".into(), "Beta".into(), vec![])];
+        let mut choice = Choice::default();
+        let mut frame = |events| {
+            let mut result = (String::new(), None);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+                events, ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.push_id(0usize, |ui| {
+                    choice_picker(ui, &mut choice, &models);
+                    let id = ui.scope_id().with("filter");
+                    result = (get::<String>(&ctx, id), ctx.read_response(id.with("edit")).map(|r| r.rect));
+                });
+            }).drop_without_applying_deltas();
+            result
+        };
+        let click = |pos| [vec![egui::Event::PointerMoved(pos)], vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton {pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default()}],
+            vec![egui::Event::PointerButton {pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default()}]];
+        for events in click(egui::pos2(55.0, 10.0)) { frame(events); }
+        frame(vec![]);
+        let field = frame(vec![]).1.expect("picker opened");
+        for events in click(field.center()) { frame(events); }
+        frame(vec![egui::Event::Text("be".into())]);
+        let (query, rect) = frame(vec![egui::Event::Text("ta".into())]);
+        assert_eq!(query, "beta");
+        let rect = rect.unwrap();
+        for events in click(egui::pos2(rect.left() + 10.0, rect.bottom() + 12.0)) { frame(events); }
+        assert_eq!(frame(vec![]).0, "");
+        assert_eq!(choice.model, "test/b");
+    }
 
     #[test]
     fn squad_settings_render_each_tab_without_changing_defaults(){
