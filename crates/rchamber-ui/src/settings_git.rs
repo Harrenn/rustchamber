@@ -222,58 +222,11 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                     .color(p.fg),
             );
             ui.add_space(theme::SPACE_2);
-            let models: Vec<(String, ModelRef)> = app
-                .model
-                .models
-                .iter()
-                .filter(|model| model.enabled)
-                .take(40)
-                .map(|model| {
-                    (
-                        format!("{} · {}", model.provider_id, model.display_name()),
-                        ModelRef {
-                            id: model.id.clone(),
-                            provider_id: model.provider_id.clone(),
-                            variant: model.variants.last().map(|variant| variant.id.clone()),
-                        },
-                    )
-                })
-                .collect();
-            let mut chosen: Option<Option<ModelRef>> = None;
-            ui.horizontal_wrapped(|ui| {
-                if widgets::chip(
-                    ui,
-                    "Use active / first enabled",
-                    None,
-                    app.settings.housekeeping_model.is_none(),
-                    p,
-                )
-                .clicked()
-                {
-                    chosen = Some(None);
-                }
-                for (label, reference) in &models {
-                    let selected = app
-                        .settings
-                        .housekeeping_model
-                        .as_ref()
-                        .is_some_and(|current| current.key() == reference.key());
-                    if widgets::chip(ui, label, None, selected, p).clicked() {
-                        chosen = Some(Some(reference.clone()));
-                    }
-                }
-            });
-            if let Some(chosen) = chosen {
-                app.settings.housekeeping_model = chosen;
-                app.settings.save();
-            }
-            if models.is_empty() {
-                muted(
-                    ui,
-                    p,
-                    "Connect to a model server to pick a specific housekeeping model.",
-                );
-            }
+            muted(
+                ui,
+                p,
+                "Change the housekeeping model in Settings → Providers. It is shared by commit drafting, walkthroughs and the default judge for run fusion.",
+            );
             ui.add_space(theme::SPACE_3);
             divider(ui, p);
             ui.add_space(theme::SPACE_3);

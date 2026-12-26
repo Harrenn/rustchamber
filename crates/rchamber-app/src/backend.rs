@@ -1,7 +1,7 @@
 ﻿use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rchamber_api::ProbeStatus;
@@ -26,6 +26,7 @@ use crate::files::{self, ContentHit};
 use crate::live;
 use crate::search::{self, IndexedSession, SearchIndexStatus, SearchStore};
 use crate::snippets;
+use crate::walkthrough;
 use crate::workspace::paths_match;
 use rchamber_ext::{HostCall, HostContext, SessionContext, WorkerEvent, WorkerRequest};
 use rchamber_trust::{AuditEntry, AuditLog, redact_command, redact_text};
@@ -208,6 +209,8 @@ struct Inner {
     multi_cancels: HashMap<String, Arc<AtomicBool>>,
     /// Cancellation flags for in-flight fusion requests, keyed by request id.
     fuse_cancels: HashMap<u64, Arc<AtomicBool>>,
+    /// Cancellation flags of in-flight walkthrough generations by request id.
+    walkthrough_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
 
 /// Decrements the active search task counter when a background task exits.
@@ -548,6 +551,7 @@ impl Inner {
             search_active: Arc::new(AtomicUsize::new(0)),
             multi_cancels: HashMap::new(),
             fuse_cancels: HashMap::new(),
+            walkthrough_cancels: Arc::new(Mutex::new(HashMap::new())),
         };
         inner
             .extensions
@@ -1252,6 +1256,9 @@ impl Inner {
         if let Some(control) = self.handle_github_action(&action) {
             return control;
         }
+        if let Some(control) = self.handle_walkthrough_action(&action) {
+            return control;
+        }
         if let Some(control) = self.handle_search_action(&action).await {
             return control;
         }
@@ -1821,7 +1828,10 @@ impl Inner {
             | Action::WorktreeCheck { .. }
             | Action::WorktreeCommandAudit { .. }
             | Action::CancelMultiRun { .. }
-            | Action::CancelFuse { .. } => {}
+            | Action::CancelFuse { .. }
+            | Action::WalkthroughLookup { .. }
+            | Action::WalkthroughGenerate { .. }
+            | Action::WalkthroughCancel { .. } => {}
             Action::SearchMessages { .. }
             | Action::RefreshSearchStatus
             | Action::ReindexSearch
@@ -1832,6 +1842,105 @@ impl Inner {
             Action::Shutdown => return Control::Exit,
         }
         Control::Continue
+    }
+
+    fn handle_walkthrough_action(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::WalkthroughLookup {
+                workspace,
+                request_id,
+                target,
+                model,
+                language,
+                content_hash,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let target = target.clone();
+                let model_key = model.key();
+                let language = language.clone();
+                let content_hash = content_hash.clone();
+                let key = walkthrough::CacheKey {
+                    target: target.clone(),
+                    model: model_key.clone(),
+                    language: language.clone(),
+                    content_hash: content_hash.clone(),
+                };
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                tokio::spawn(async move {
+                    let entry = tokio::task::spawn_blocking(move || walkthrough::load_cached(&key))
+                        .await
+                        .ok()
+                        .flatten();
+                    let _ = tx.send(BackendEvent::WalkthroughLoaded {
+                        workspace,
+                        request_id,
+                        result: Ok(walkthrough::WalkthroughPayload {
+                            entry,
+                            generated: false,
+                            target,
+                            model: model_key,
+                            language,
+                            content_hash,
+                        }),
+                    });
+                    wake();
+                });
+                Some(Control::Continue)
+            }
+            Action::WalkthroughGenerate {
+                workspace,
+                request_id,
+                source,
+                model,
+                language,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let source = source.clone();
+                let model = model.clone();
+                let language = language.clone();
+                let client = self.client.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let cancels = self.walkthrough_cancels.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut map) = cancels.lock() {
+                    map.insert(request_id, cancel.clone());
+                }
+                tokio::spawn(async move {
+                    let result = run_walkthrough_generate(
+                        client,
+                        workspace.clone(),
+                        source,
+                        model,
+                        language,
+                        cancel,
+                    )
+                    .await;
+                    if let Ok(mut map) = cancels.lock() {
+                        map.remove(&request_id);
+                    }
+                    let _ = tx.send(BackendEvent::WalkthroughLoaded {
+                        workspace,
+                        request_id,
+                        result,
+                    });
+                    wake();
+                });
+                Some(Control::Continue)
+            }
+            Action::WalkthroughCancel { request_id } => {
+                if let Ok(map) = self.walkthrough_cancels.lock()
+                    && let Some(flag) = map.get(request_id)
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
     }
 
     fn handle_git_action(&mut self, action: &Action) -> Option<Control> {
@@ -5373,6 +5482,156 @@ fn git_load_events(workspace: &str, request_id: u64) -> Vec<BackendEvent> {
     }
 }
 
+fn native_diffs_to_sources<'a>(
+    diffs: impl Iterator<Item = &'a rchamber_git::NativeFileDiff>,
+) -> Vec<walkthrough::SourceFile> {
+    diffs
+        .map(|diff| walkthrough::SourceFile {
+            path: diff.file.clone(),
+            patch: diff.patch.clone(),
+            binary: diff.binary,
+        })
+        .collect()
+}
+
+/// Reads the native diff for a working-tree or branch walkthrough scope.
+fn walkthrough_native_sources(
+    workspace: &str,
+    source: &walkthrough::WalkthroughSource,
+) -> Result<Vec<walkthrough::SourceFile>, walkthrough::WalkthroughError> {
+    let unavailable = |message: String, remedy: &str| walkthrough::WalkthroughError::Unavailable {
+        message,
+        remedy: remedy.to_string(),
+    };
+    let root = rchamber_git::discover(Path::new(workspace)).ok_or_else(|| {
+        unavailable(
+            "No local Git repository was found for this workspace.".into(),
+            "Working-tree and branch walkthroughs need a local Git checkout. Use the Last turn scope for server diffs, or open a local project.",
+        )
+    })?;
+    match source {
+        walkthrough::WalkthroughSource::WorkingTree => {
+            let snapshot = rchamber_git::load_snapshot(&root).map_err(|error| {
+                unavailable(
+                    format!("The working tree diff could not be read: {error}"),
+                    "Check the Git panel for errors, then try again.",
+                )
+            })?;
+            Ok(native_diffs_to_sources(
+                snapshot
+                    .staged
+                    .files
+                    .iter()
+                    .chain(snapshot.unstaged.files.iter()),
+            ))
+        }
+        walkthrough::WalkthroughSource::Branch { base } => {
+            let diff = rchamber_git::branch_diff(&root, base).map_err(|error| {
+                unavailable(
+                    format!("The branch diff could not be read: {error}"),
+                    "Pick a valid base branch in the Changes view, then try again.",
+                )
+            })?;
+            Ok(native_diffs_to_sources(diff.files.iter()))
+        }
+        walkthrough::WalkthroughSource::Session { .. } => Ok(Vec::new()),
+    }
+}
+
+/// Runs one explicit walkthrough generation off the backend actor loop.
+async fn run_walkthrough_generate(
+    client: Option<Client>,
+    workspace: String,
+    source: walkthrough::WalkthroughSource,
+    model: rchamber_api::models::ModelRef,
+    language: String,
+    cancel: Arc<AtomicBool>,
+) -> Result<walkthrough::WalkthroughPayload, walkthrough::WalkthroughError> {
+    let cancelled = |cancel: &Arc<AtomicBool>| cancel.load(Ordering::SeqCst);
+    if cancelled(&cancel) {
+        return Err(walkthrough::WalkthroughError::Cancelled);
+    }
+    let files = match &source {
+        walkthrough::WalkthroughSource::Session { session_id, paths } => {
+            let Some(client) = client.as_ref() else {
+                return Err(walkthrough::WalkthroughError::Unavailable {
+                    message: "RustChamber is not connected to a server.".into(),
+                    remedy: "Reconnect to the server, then generate again.".into(),
+                });
+            };
+            let diffs = client.session_diff(session_id).await.map_err(|error| {
+                walkthrough::WalkthroughError::Unavailable {
+                    message: format!("The session diff could not be read: {error}"),
+                    remedy: "Reload the Changes view, then try again.".into(),
+                }
+            })?;
+            diffs
+                .into_iter()
+                .filter(|file| paths.is_empty() || paths.iter().any(|path| path == &file.file))
+                .map(|file| walkthrough::SourceFile {
+                    path: file.file,
+                    patch: file.patch,
+                    binary: false,
+                })
+                .collect::<Vec<_>>()
+        }
+        other => {
+            let workspace = workspace.clone();
+            let other = other.clone();
+            tokio::task::spawn_blocking(move || walkthrough_native_sources(&workspace, &other))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(walkthrough::WalkthroughError::Unavailable {
+                        message: format!("The diff task failed: {error}"),
+                        remedy: "Try again.".into(),
+                    })
+                })?
+        }
+    };
+    if cancelled(&cancel) {
+        return Err(walkthrough::WalkthroughError::Cancelled);
+    }
+    let prompt = walkthrough::build_prompt(&files, &language)?;
+    let content_hash = walkthrough::content_hash(&files);
+    let target = source.target();
+    let model_key = model.key();
+    let Some(client) = client else {
+        return Err(walkthrough::WalkthroughError::Unavailable {
+            message: "RustChamber is not connected to a server, so it cannot call a model.".into(),
+            remedy: "Reconnect to the server, then generate again.".into(),
+        });
+    };
+    let request = crate::oneshot::OneshotRequest::new(workspace, prompt.text.clone())
+        .with_model(Some(model))
+        .with_timeout(walkthrough::DEFAULT_TIMEOUT);
+    let reply = crate::oneshot::complete_once(&client, &request)
+        .await
+        .map_err(walkthrough::WalkthroughError::Model)?;
+    if cancelled(&cancel) {
+        return Err(walkthrough::WalkthroughError::Cancelled);
+    }
+    let parsed = walkthrough::parse_reply(&reply, &prompt.index)
+        .map_err(walkthrough::WalkthroughError::InvalidOutput)?;
+    let entry = walkthrough::StoredWalkthrough {
+        version: walkthrough::WALKTHROUGH_VERSION,
+        target: target.clone(),
+        model: model_key.clone(),
+        language: language.clone(),
+        content_hash: content_hash.clone(),
+        generated_at: crate::now_ms() as i64,
+        walkthrough: parsed,
+    };
+    walkthrough::save_cached(&entry).map_err(walkthrough::WalkthroughError::Store)?;
+    Ok(walkthrough::WalkthroughPayload {
+        entry: Some(entry),
+        generated: true,
+        target,
+        model: model_key,
+        language,
+        content_hash,
+    })
+}
+
 fn resolve_action_path(root: &Path, path: &str) -> Result<String, rchamber_git::GitError> {
     // Canonical containment, symlink/junction rejection and absolute-to-relative
     // conversion are shared with the git crate's mutating file operations.
@@ -6611,6 +6870,7 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::RunsFuseStarted { .. } => "runs-fuse-started",
         BackendEvent::RunsFused { .. } => "runs-fused",
         BackendEvent::SessionAnswerLoaded { .. } => "session-answer-loaded",
+        BackendEvent::WalkthroughLoaded { .. } => "walkthrough-loaded",
     }
 }
 
@@ -6691,6 +6951,78 @@ mod tests {
                 assert!(snapshot.staged.files.is_empty());
             }
             _ => panic!("expected an empty GitLoaded event"),
+        }
+    }
+
+    #[test]
+    fn walkthrough_sources_and_cancellation_are_honest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let outside = root.to_string_lossy().to_string();
+        let missing =
+            walkthrough_native_sources(&outside, &walkthrough::WalkthroughSource::WorkingTree);
+        assert!(matches!(
+            missing,
+            Err(walkthrough::WalkthroughError::Unavailable { .. })
+        ));
+
+        git_cmd(root, &["init", "-q"]);
+        git_cmd(root, &["config", "user.email", "test@example.com"]);
+        git_cmd(root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        git_cmd(root, &["add", "-A"]);
+        git_cmd(root, &["commit", "-qm", "init"]);
+        std::fs::write(root.join("a.txt"), "one\nthree\n").unwrap();
+
+        let files =
+            walkthrough_native_sources(&outside, &walkthrough::WalkthroughSource::WorkingTree)
+                .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "a.txt");
+        let prompt = walkthrough::build_prompt(&files, "en").unwrap();
+        assert!(prompt.text.contains("Hunk id: a.txt#"));
+        assert_eq!(prompt.index.hunks.len(), 1);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let model = rchamber_api::models::ModelRef {
+            id: "m".into(),
+            provider_id: "p".into(),
+            variant: None,
+        };
+        // Cancelled before any model call: no session, no cost, no panic.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = runtime.block_on(run_walkthrough_generate(
+            None,
+            outside.clone(),
+            walkthrough::WalkthroughSource::WorkingTree,
+            model.clone(),
+            "en".into(),
+            cancel,
+        ));
+        assert_eq!(
+            result.unwrap_err(),
+            walkthrough::WalkthroughError::Cancelled
+        );
+
+        // Without a server connection the blocked state says so clearly.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = runtime.block_on(run_walkthrough_generate(
+            None,
+            outside,
+            walkthrough::WalkthroughSource::WorkingTree,
+            model,
+            "en".into(),
+            cancel,
+        ));
+        match result {
+            Err(walkthrough::WalkthroughError::Unavailable { message, remedy }) => {
+                assert!(message.contains("not connected"), "{message}");
+                assert!(!remedy.is_empty());
+            }
+            other => panic!("expected unavailable, got {other:?}"),
         }
     }
 

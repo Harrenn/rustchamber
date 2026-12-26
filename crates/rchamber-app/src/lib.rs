@@ -14,6 +14,7 @@ pub mod search;
 pub mod snippets;
 pub mod state;
 pub mod vault;
+pub mod walkthrough;
 pub mod workspace;
 pub mod worktree;
 
@@ -51,6 +52,9 @@ pub use search::{
 pub use state::{
     AppModel, BinaryCheckState, BootState, Chat, CommitDraftView, GitBlob, GitBranchView,
     GitHubView, GitView, PendingPermission, ProbeState, Startup, Toast, now_ms,
+};
+pub use walkthrough::{
+    StoredWalkthrough, Walkthrough, WalkthroughError, WalkthroughPayload, WalkthroughSource,
 };
 pub use workspace::{
     ArchivedWorktree, DisplayPrefs, PinnedList, ProjectCommands, ProjectEntry, ProjectSort,

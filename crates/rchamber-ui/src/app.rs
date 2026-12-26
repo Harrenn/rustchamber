@@ -369,6 +369,9 @@ pub struct UiState {
     pub model_query: String,
     pub expanded_model: Option<String>,
     pub home_model: Option<ModelRef>,
+    /// Explicit model picked in the walkthrough view; falls back to settings
+    /// and the active session when unset.
+    pub walkthrough_model: Option<ModelRef>,
     pub home_agent: Option<String>,
     pub home_draft: String,
     pub home_project: Option<String>,
@@ -1084,6 +1087,10 @@ impl RustChamber {
         self.sync_tracked_projects();
         self.select_project(&id);
         self.ui.show_settings = false;
+    }
+
+    pub(crate) fn extension_locale(&self) -> &str {
+        &self.extension_locale
     }
 
     pub fn workspace_directory(&self) -> String {
