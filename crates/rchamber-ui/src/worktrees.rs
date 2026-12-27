@@ -789,7 +789,7 @@ fn ensure_listing(app: &mut RustChamber, repo: &str) {
 
 fn section_header(ui: &mut Ui, p: &Palette, title: &str, buttons: impl FnOnce(&mut Ui)) {
     ui.horizontal_wrapped(|ui| {
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         widgets::section_label(ui, title, p);
         ui.add_space(4.0);
         buttons(ui);
@@ -817,7 +817,7 @@ fn right_actions(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         egui::vec2(ui.available_width(), 26.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             add(ui);
         },
     );
@@ -878,7 +878,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     let mut cancel_commands = false;
     let mut register_checkout: Option<WorktreeCheckout> = None;
 
-    ui.add_space(12.0);
+    ui.add_space(16.0);
     surfaces_hline(ui, &p);
     ui.add_space(8.0);
     section_header(ui, &p, "Worktrees", |ui| {
@@ -920,7 +920,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
 
     if records.is_empty() && archived.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             ui.label(
                 RichText::new("No worktrees yet.")
                     .font(theme::font(theme::TEXT_META))
@@ -940,7 +940,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
         let mut row_action = None;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             crate::icons::paint(
                 ui,
                 Icon::Branch,
@@ -1047,14 +1047,14 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     if !archived.is_empty() {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             widgets::section_label(ui, "Archived worktrees", &p);
         });
         for entry in &archived {
             let mut row_action = None;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 let text_width = (ui.available_width() - 6.0).max(60.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(text_width, 0.0),
@@ -1168,7 +1168,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
         if !unregistered.is_empty() {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 widgets::section_label(ui, "Other checkouts", &p);
             });
             for checkout in unregistered {
@@ -1222,7 +1222,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     }
 
     // Per-project setup / teardown commands.
-    ui.add_space(10.0);
+    ui.add_space(14.0);
     surfaces_hline(ui, &p);
     ui.add_space(8.0);
     let editing = app
@@ -1267,7 +1267,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     if editing {
         if let Some(editor) = app.ui.worktrees.commands_editor.as_mut() {
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 let field_width = (ui.available_width() - 12.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(field_width, 0.0),
@@ -1335,7 +1335,7 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
             )
         };
         ui.horizontal(|ui| {
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             let width = (ui.available_width() - 4.0).max(80.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(width, 0.0),

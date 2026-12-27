@@ -32,6 +32,28 @@ const LOG_PAGE: usize = 20;
 /// Opening the panel again only re-runs git reads when the cached snapshot is
 /// older than this; the refresh button and every mutation still refresh at once.
 const REOPEN_REFRESH_SECS: f64 = 3.0;
+/// Uniform horizontal padding for every block inside the Git panel.
+const GIT_PAD_X: f32 = 16.0;
+/// Vertical space between blocks and between section headers and content.
+const GIT_SECTION_GAP: f32 = 14.0;
+const GIT_ROW_GAP: f32 = 8.0;
+
+/// Runs `add` inside a column inset by [`GIT_PAD_X`] on both sides so no block
+/// touches the panel edges. Uses a frame margin so the parent layout keeps its
+/// natural vertical flow and height.
+fn inset(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .inner_margin(Margin {
+            left: GIT_PAD_X as i8,
+            right: GIT_PAD_X as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UpdateMode {
@@ -1130,7 +1152,7 @@ fn open_create_pr_dialog(state: &GitState) -> Dialog {
 }
 
 fn state_row(ui: &mut Ui, p: &Palette, state: &GitState) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
     let repo = state
         .root
         .as_ref()
@@ -1141,22 +1163,52 @@ fn state_row(ui: &mut Ui, p: &Palette, state: &GitState) {
         ui,
         Icon::Folder,
         Rect::from_center_size(
-            egui::Pos2::new(rect.left() + 18.0, rect.center().y),
+            egui::Pos2::new(rect.left() + GIT_PAD_X + 7.0, rect.center().y),
             Vec2::splat(14.0),
         ),
         p.fg_muted,
     );
-    let galley = surfaces::truncated_galley(
-        ui,
-        repo,
-        theme::font(12.5),
-        p.fg_muted,
-        (rect.width() * 0.4).max(40.0),
+    let metrics_font = theme::font(12.5);
+    let additions: u32 = state.status.files.iter().map(|file| file.additions).sum();
+    let deletions: u32 = status_deletions(state);
+    let added = format!("+{additions}");
+    let removed = format!("−{deletions}");
+    let removed_width = ui
+        .painter()
+        .layout_no_wrap(removed.clone(), metrics_font.clone(), p.red)
+        .size()
+        .x;
+    let metrics_width = removed_width
+        + ui.painter()
+            .layout_no_wrap(added.clone(), metrics_font.clone(), p.green)
+            .size()
+            .x
+        + 10.0;
+    ui.painter().text(
+        egui::Pos2::new(rect.right() - GIT_PAD_X, rect.center().y),
+        Align2::RIGHT_CENTER,
+        removed,
+        metrics_font.clone(),
+        p.red,
     );
-    let repo_width = galley.size().x;
+    ui.painter().text(
+        egui::Pos2::new(
+            rect.right() - GIT_PAD_X - removed_width - 10.0,
+            rect.center().y,
+        ),
+        Align2::RIGHT_CENTER,
+        added,
+        metrics_font,
+        p.green,
+    );
+    let name_left = rect.left() + GIT_PAD_X + 22.0;
+    let text_right = rect.right() - GIT_PAD_X - metrics_width - 10.0;
+    let max_name = ((text_right - name_left).max(40.0) * 0.42).clamp(30.0, 160.0);
+    let repo_galley = surfaces::truncated_galley(ui, repo, theme::font(12.5), p.fg_muted, max_name);
+    let repo_width = repo_galley.size().x;
     ui.painter().galley(
-        egui::Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y * 0.5),
-        galley,
+        egui::Pos2::new(name_left, rect.center().y - repo_galley.size().y * 0.5),
+        repo_galley,
         p.fg_muted,
     );
     if let Some(upstream) = state.status.upstream.as_deref() {
@@ -1167,43 +1219,16 @@ fn state_row(ui: &mut Ui, p: &Palette, state: &GitState) {
         } else {
             format!("{upstream} · synced")
         };
-        let galley = surfaces::truncated_galley(
-            ui,
-            label,
-            theme::font(12.0),
-            p.fg_muted,
-            (rect.width() * 0.42).max(40.0),
-        );
+        let upstream_left = name_left + repo_width + 12.0;
+        let max_upstream = (text_right - upstream_left).max(40.0);
+        let galley =
+            surfaces::truncated_galley(ui, label, theme::font(12.0), p.fg_muted, max_upstream);
         ui.painter().galley(
-            egui::Pos2::new(
-                rect.left() + 30.0 + repo_width + 12.0,
-                rect.center().y - galley.size().y * 0.5,
-            ),
+            egui::Pos2::new(upstream_left, rect.center().y - galley.size().y * 0.5),
             galley,
             p.fg_muted,
         );
     }
-    let additions: u32 = state.status.files.iter().map(|file| file.additions).sum();
-    let deletions: u32 = status_deletions(state);
-    ui.painter().text(
-        egui::Pos2::new(rect.right() - 12.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("−{deletions}"),
-        theme::font(12.0),
-        p.red,
-    );
-    let removed_width = ui
-        .painter()
-        .layout_no_wrap(format!("−{deletions}"), theme::font(12.0), p.red)
-        .size()
-        .x;
-    ui.painter().text(
-        egui::Pos2::new(rect.right() - 18.0 - removed_width, rect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("+{additions}"),
-        theme::font(12.0),
-        p.green,
-    );
     surfaces::hairline(ui, p);
 }
 
@@ -1504,96 +1529,97 @@ fn repo_toolbar(
     app: &RustChamber,
 ) {
     let _ = app;
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(10.0);
-        let busy = state.operation.in_progress();
-        if widgets::button_ex(
-            ui,
-            "Sync",
-            Some(Icon::Refresh),
-            widgets::ButtonVariant::Outline,
-            widgets::ButtonSize::Xs,
-            !busy,
-            p,
-        )
-        .on_hover_text("Fetch, pull with rebase, then push (clean tree only)")
-        .clicked()
-            && !busy
-        {
-            actions.open_dialog = Some(open_sync_dialog(state));
-        }
-        if widgets::button_ex(
-            ui,
-            "Publish…",
-            Some(Icon::Upload),
-            widgets::ButtonVariant::Outline,
-            widgets::ButtonSize::Xs,
-            !busy && state.status.branch.is_some() && !state.remotes.is_empty(),
-            p,
-        )
-        .on_hover_text("Push this branch to a chosen remote")
-        .clicked()
-            && !busy
-        {
-            actions.open_dialog = Some(open_publish_dialog(state));
-        }
-        if widgets::button(
-            ui,
-            "Update branch…",
-            Some(Icon::ArrowDown),
-            widgets::ButtonVariant::Outline,
-            widgets::ButtonSize::Xs,
-            p,
-        )
-        .on_hover_text("Merge or rebase another branch into this one, with auto-stash")
-        .clicked()
-        {
-            actions.open_dialog = Some(Dialog::UpdateBranch {
-                source: state
-                    .branches
-                    .iter()
-                    .find(|branch| Some(branch.as_str()) != state.status.branch.as_deref())
-                    .cloned()
-                    .unwrap_or_default(),
-                mode: UpdateMode::Merge,
-                restore_stash: true,
-                error: None,
-            });
-        }
-        if widgets::button(
-            ui,
-            "Stash…",
-            Some(Icon::Layers),
-            widgets::ButtonVariant::Outline,
-            widgets::ButtonSize::Xs,
-            p,
-        )
-        .clicked()
-        {
-            actions.open_dialog = Some(Dialog::StashPush {
-                message: String::new(),
-                include_untracked: true,
-                error: None,
-            });
-        }
-        if widgets::button(
-            ui,
-            "Create pull request…",
-            Some(Icon::GitPullRequest),
-            widgets::ButtonVariant::Outline,
-            widgets::ButtonSize::Xs,
-            p,
-        )
-        .clicked()
-        {
-            actions.open_dialog = Some(open_create_pr_dialog(state));
-        }
-    });
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(10.0);
-        let helper_label = if state.credential_helper {
+    ui.add_space(GIT_ROW_GAP);
+    inset(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        ui.horizontal_wrapped(|ui| {
+            let busy = state.operation.in_progress();
+            if widgets::button_ex(
+                ui,
+                "Sync",
+                Some(Icon::Refresh),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Xs,
+                !busy,
+                p,
+            )
+            .on_hover_text("Fetch, pull with rebase, then push (clean tree only)")
+            .clicked()
+                && !busy
+            {
+                actions.open_dialog = Some(open_sync_dialog(state));
+            }
+            if widgets::button_ex(
+                ui,
+                "Publish…",
+                Some(Icon::Upload),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Xs,
+                !busy && state.status.branch.is_some() && !state.remotes.is_empty(),
+                p,
+            )
+            .on_hover_text("Push this branch to a chosen remote")
+            .clicked()
+                && !busy
+            {
+                actions.open_dialog = Some(open_publish_dialog(state));
+            }
+            if widgets::button(
+                ui,
+                "Update branch…",
+                Some(Icon::ArrowDown),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Xs,
+                p,
+            )
+            .on_hover_text("Merge or rebase another branch into this one, with auto-stash")
+            .clicked()
+            {
+                actions.open_dialog = Some(Dialog::UpdateBranch {
+                    source: state
+                        .branches
+                        .iter()
+                        .find(|branch| Some(branch.as_str()) != state.status.branch.as_deref())
+                        .cloned()
+                        .unwrap_or_default(),
+                    mode: UpdateMode::Merge,
+                    restore_stash: true,
+                    error: None,
+                });
+            }
+            if widgets::button(
+                ui,
+                "Stash…",
+                Some(Icon::Layers),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Xs,
+                p,
+            )
+            .clicked()
+            {
+                actions.open_dialog = Some(Dialog::StashPush {
+                    message: String::new(),
+                    include_untracked: true,
+                    error: None,
+                });
+            }
+            if widgets::button(
+                ui,
+                "Create pull request…",
+                Some(Icon::GitPullRequest),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Xs,
+                p,
+            )
+            .clicked()
+            {
+                actions.open_dialog = Some(open_create_pr_dialog(state));
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            let helper_label = if state.credential_helper {
             "Credential helper: enabled for this repo"
         } else {
             "Credential helper: off"
@@ -1614,8 +1640,9 @@ fn repo_toolbar(
         {
             actions.credential_toggle = true;
         }
+        });
     });
-    ui.add_space(4.0);
+    ui.add_space(GIT_SECTION_GAP);
     surfaces::hairline(ui, p);
 }
 
@@ -1648,9 +1675,11 @@ fn identity_row(
             .as_ref()
             .is_some_and(|local| identity_drifted(local, profile))
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(10.0);
-        icons::icon(ui, Icon::ShieldUser, 13.0, p.fg_muted);
+    ui.add_space(GIT_ROW_GAP);
+    inset(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        ui.horizontal_wrapped(|ui| {
+            icons::icon(ui, Icon::ShieldUser, 13.0, p.fg_muted);
         let label = match (&assigned, &state.local_identity) {
             (Some(profile), _) => format!("Identity: {} <{}>", profile.name, profile.email),
             (None, Some(local)) => match (local.name.as_deref(), local.email.as_deref()) {
@@ -1773,8 +1802,9 @@ fn identity_row(
                 actions.refresh = true;
             }
         }
+        });
     });
-    ui.add_space(4.0);
+    ui.add_space(GIT_ROW_GAP);
     surfaces::hairline(ui, p);
 }
 
@@ -1831,42 +1861,40 @@ fn branch_input_row(ui: &mut Ui, p: &Palette, state: &mut GitState, actions: &mu
 }
 
 fn changes(ui: &mut Ui, p: &Palette, state: &mut GitState, actions: &mut Actions) {
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        surfaces::section_label(ui, "Changes", p);
-        ui.label(
-            RichText::new(state.status.files.len().to_string())
-                .font(theme::font(12.5))
-                .color(p.fg_muted),
-        );
+    ui.add_space(GIT_SECTION_GAP);
+    inset(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            surfaces::section_label(ui, "Changes", p);
+            ui.label(
+                RichText::new(state.status.files.len().to_string())
+                    .font(theme::font(12.5))
+                    .color(p.fg_muted),
+            );
+        });
     });
-    ui.add_space(6.0);
+    ui.add_space(GIT_ROW_GAP);
 
     let staged: Vec<FileStatus> = state.status.staged().cloned().collect();
     let unstaged: Vec<FileStatus> = state.status.unstaged().cloned().collect();
 
     if staged.is_empty() && unstaged.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 12.0).max(80.0));
-                egui::Frame::new()
-                    .fill(p.status_bg(p.green))
-                    .corner_radius(theme::radius::XL)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            icons::icon(ui, Icon::Check, 14.0, p.status_text(p.green));
-                            ui.label(
-                                RichText::new("Working tree clean")
-                                    .font(theme::font(13.0))
-                                    .color(p.status_text(p.green)),
-                            );
-                        });
+        inset(ui, |ui| {
+            egui::Frame::new()
+                .fill(p.status_bg(p.green))
+                .corner_radius(theme::radius::XL)
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        icons::icon(ui, Icon::Check, 14.0, p.status_text(p.green));
+                        ui.label(
+                            RichText::new("Working tree clean")
+                                .font(theme::font(13.0))
+                                .color(p.status_text(p.green)),
+                        );
                     });
-            });
+                });
         });
         return;
     }
@@ -2324,202 +2352,211 @@ fn commit_box(
 ) {
     let staged = state.status.staged_count();
     let has_staged = staged > 0;
-    ui.add_space(12.0);
-    let body = ui.allocate_exact_size(Vec2::new(ui.available_width(), 230.0), Sense::hover());
-    let (rect, _) = body;
-    let mut body_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                egui::Pos2::new(rect.left() + 12.0, rect.top()),
-                egui::Pos2::new(rect.right() - 12.0, rect.top() + 280.0),
-            ))
-            .layout(Layout::top_down(Align::Min)),
-    );
-    body_ui.horizontal(|ui| {
-        surfaces::section_label(ui, "Commit", p);
-        if has_staged {
-            ui.label(
-                RichText::new(format!("{staged} staged"))
-                    .font(theme::font(12.5))
-                    .color(p.fg_muted),
-            );
-        } else {
-            ui.label(
-                RichText::new("Stage files to enable commit.")
-                    .font(theme::font(12.5))
-                    .color(p.fg_muted),
-            );
-        }
-    });
-    body_ui.add_space(6.0);
-    let message_id = Id::unique("git-commit-message");
-    let edit = body_ui.add(
-        egui::TextEdit::multiline(&mut state.message)
-            .id(message_id)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .hint_text(
-                RichText::new("Commit message")
-                    .font(theme::font(13.0))
-                    .color(p.fg_muted),
-            )
-            .text_color(p.fg)
-            .font(theme::font(13.0))
-            .margin(Margin::symmetric(10, 8)),
-    );
-    if let Some(text_state) = TextEditState::load(ui.ctx(), message_id)
-        && let Some(range) = text_state.cursor.char_range()
-    {
-        state.message_cursor = range.primary.index.0;
-    }
-    let submit = edit.has_focus()
-        && ui.input(|input| input.key_pressed(Key::Enter) && !input.modifiers.shift);
-    if submit && has_staged && !state.message.trim().is_empty() && !state.draft_pending {
-        actions.commit = true;
-    }
-    body_ui.add_space(8.0);
-    let model = resolve_commit_model(app);
-    let model_label = model
-        .as_ref()
-        .map(|resolved| format!("{} ({})", resolved.model.key(), resolved.source.label()));
-
-    body_ui.horizontal_wrapped(|ui| {
-        let draft_enabled = has_staged && !state.draft_pending;
-        if widgets::button_ex(
-            ui,
-            if state.draft_pending {
-                "Drafting…"
+    ui.add_space(GIT_SECTION_GAP);
+    inset(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        ui.horizontal(|ui| {
+            surfaces::section_label(ui, "Commit", p);
+            if has_staged {
+                ui.label(
+                    RichText::new(format!("{staged} staged"))
+                        .font(theme::font(12.5))
+                        .color(p.fg_muted),
+                );
             } else {
-                "Draft with AI"
-            },
-            Some(Icon::Spark),
-            widgets::ButtonVariant::Outline,
-            widgets::ButtonSize::Sm,
-            draft_enabled,
-            p,
-        )
-        .on_hover_text(match model_label.as_deref() {
-            Some(label) => format!("Draft a commit message from the staged diff using {label}"),
-            None => {
-                "No model available — builds a simple message from the staged file names".into()
+                ui.label(
+                    RichText::new("Stage files to enable commit.")
+                        .font(theme::font(12.5))
+                        .color(p.fg_muted),
+                );
             }
-        })
-        .clicked()
-            && draft_enabled
+        });
+        ui.add_space(6.0);
+        let message_id = Id::unique("git-commit-message");
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut state.message)
+                .id(message_id)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text(
+                    RichText::new("Commit message")
+                        .font(theme::font(13.0))
+                        .color(p.fg_muted),
+                )
+                .text_color(p.fg)
+                .font(theme::font(13.0))
+                .margin(Margin::symmetric(10, 8)),
+        );
+        if let Some(text_state) = TextEditState::load(ui.ctx(), message_id)
+            && let Some(range) = text_state.cursor.char_range()
         {
-            actions.draft_start = true;
+            state.message_cursor = range.primary.index.0;
         }
-        if state.draft_pending && widgets::ghost_button(ui, "Cancel", None, p).clicked() {
-            actions.draft_cancel = true;
+        let submit = edit.has_focus()
+            && ui.input(|input| input.key_pressed(Key::Enter) && !input.modifiers.shift);
+        if submit && has_staged && !state.message.trim().is_empty() && !state.draft_pending {
+            actions.commit = true;
         }
-        if app.settings.gitmoji_enabled && !state.draft_pending {
-            let response = widgets::button(
+        ui.add_space(8.0);
+        let model = resolve_commit_model(app);
+        let model_label = model
+            .as_ref()
+            .map(|resolved| format!("{} ({})", resolved.model.key(), resolved.source.label()));
+
+        ui.horizontal_wrapped(|ui| {
+            let draft_enabled = has_staged && !state.draft_pending;
+            if widgets::button_ex(
                 ui,
-                "Gitmoji",
-                None,
-                widgets::ButtonVariant::Ghost,
+                if state.draft_pending {
+                    "Drafting…"
+                } else {
+                    "Draft with AI"
+                },
+                Some(Icon::Spark),
+                widgets::ButtonVariant::Outline,
                 widgets::ButtonSize::Sm,
+                draft_enabled,
                 p,
             )
-            .on_hover_text("Insert a gitmoji at the cursor");
-            if response.clicked() {
-                state.gitmoji_open = !state.gitmoji_open;
-                state.gitmoji_search.clear();
-                state.gitmoji_index = 0;
+            .on_hover_text(match model_label.as_deref() {
+                Some(label) => format!("Draft a commit message from the staged diff using {label}"),
+                None => {
+                    "No model available — builds a simple message from the staged file names".into()
+                }
+            })
+            .clicked()
+                && draft_enabled
+            {
+                actions.draft_start = true;
             }
-            let mut open = state.gitmoji_open;
-            let mut chosen: Option<usize> = None;
-            let mut close_popup = false;
-            egui::Popup::from_response(&response)
-                .id(Id::unique("gitmoji-popup"))
-                .open_bool(&mut open)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .frame(crate::theme::popover_frame(p))
-                .gap(4.0)
-                .show(|ui| {
-                    ui.set_width(280.0);
-                    let search_response = ui.add(
-                        egui::TextEdit::singleline(&mut state.gitmoji_search)
-                            .id(Id::unique("gitmoji-search"))
-                            .hint_text(
-                                RichText::new("Search gitmoji…")
+            if state.draft_pending && widgets::ghost_button(ui, "Cancel", None, p).clicked() {
+                actions.draft_cancel = true;
+            }
+            if app.settings.gitmoji_enabled && !state.draft_pending {
+                let response = widgets::button(
+                    ui,
+                    "Gitmoji",
+                    None,
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Sm,
+                    p,
+                )
+                .on_hover_text("Insert a gitmoji at the cursor");
+                if response.clicked() {
+                    state.gitmoji_open = !state.gitmoji_open;
+                    state.gitmoji_search.clear();
+                    state.gitmoji_index = 0;
+                }
+                let mut open = state.gitmoji_open;
+                let mut chosen: Option<usize> = None;
+                let mut close_popup = false;
+                egui::Popup::from_response(&response)
+                    .id(Id::unique("gitmoji-popup"))
+                    .open_bool(&mut open)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .frame(crate::theme::popover_frame(p))
+                    .gap(4.0)
+                    .show(|ui| {
+                        ui.set_width(280.0);
+                        let search_response = ui.add(
+                            egui::TextEdit::singleline(&mut state.gitmoji_search)
+                                .id(Id::unique("gitmoji-search"))
+                                .hint_text(
+                                    RichText::new("Search gitmoji…")
+                                        .font(theme::font(12.0))
+                                        .color(p.fg_muted),
+                                )
+                                .text_color(p.fg)
+                                .font(theme::font(12.5))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 5)),
+                        );
+                        if !search_response.has_focus() {
+                            search_response.request_focus();
+                        }
+                        let results = crate::gitmoji::search(&state.gitmoji_search);
+                        if results.is_empty() {
+                            ui.label(
+                                RichText::new("No gitmoji found")
                                     .font(theme::font(12.0))
                                     .color(p.fg_muted),
-                            )
-                            .text_color(p.fg)
-                            .font(theme::font(12.5))
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(8, 5)),
-                    );
-                    if !search_response.has_focus() {
-                        search_response.request_focus();
-                    }
-                    let results = crate::gitmoji::search(&state.gitmoji_search);
-                    if results.is_empty() {
-                        ui.label(
-                            RichText::new("No gitmoji found")
-                                .font(theme::font(12.0))
-                                .color(p.fg_muted),
-                        );
-                        return;
-                    }
-                    if state.gitmoji_index >= results.len() {
-                        state.gitmoji_index = 0;
-                    }
-                    if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
-                        state.gitmoji_index = (state.gitmoji_index + 1) % results.len();
-                    }
-                    if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
-                        state.gitmoji_index =
-                            (state.gitmoji_index + results.len() - 1) % results.len();
-                    }
-                    if ui.input(|input| input.key_pressed(Key::Enter)) {
-                        chosen = Some(state.gitmoji_index);
-                    }
-                    if ui.input(|input| input.key_pressed(Key::Escape)) {
-                        close_popup = true;
-                    }
-                    ScrollArea::vertical()
-                        .id_salt("gitmoji-results")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for (index, entry) in results.iter().enumerate() {
-                                let selected = index == state.gitmoji_index;
-                                let response = widgets::menu_item(
-                                    ui,
-                                    &format!("{}  {}", entry.emoji, entry.name),
-                                    None,
-                                    None,
-                                    p,
-                                );
-                                if selected {
-                                    ui.painter().rect_filled(
-                                        response.rect,
-                                        CornerRadius::same(theme::radius::MD),
-                                        p.hover,
+                            );
+                            return;
+                        }
+                        if state.gitmoji_index >= results.len() {
+                            state.gitmoji_index = 0;
+                        }
+                        if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
+                            state.gitmoji_index = (state.gitmoji_index + 1) % results.len();
+                        }
+                        if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
+                            state.gitmoji_index =
+                                (state.gitmoji_index + results.len() - 1) % results.len();
+                        }
+                        if ui.input(|input| input.key_pressed(Key::Enter)) {
+                            chosen = Some(state.gitmoji_index);
+                        }
+                        if ui.input(|input| input.key_pressed(Key::Escape)) {
+                            close_popup = true;
+                        }
+                        ScrollArea::vertical()
+                            .id_salt("gitmoji-results")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for (index, entry) in results.iter().enumerate() {
+                                    let selected = index == state.gitmoji_index;
+                                    let response = widgets::menu_item(
+                                        ui,
+                                        &format!("{}  {}", entry.emoji, entry.name),
+                                        None,
+                                        None,
+                                        p,
                                     );
+                                    if selected {
+                                        ui.painter().rect_filled(
+                                            response.rect,
+                                            CornerRadius::same(theme::radius::MD),
+                                            p.hover,
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        chosen = Some(index);
+                                    }
                                 }
-                                if response.clicked() {
-                                    chosen = Some(index);
-                                }
-                            }
-                        });
-                });
-            state.gitmoji_open = open && chosen.is_none() && !close_popup;
-            if let Some(index) = chosen {
-                let results = crate::gitmoji::search(&state.gitmoji_search);
-                if let Some(entry) = results.get(index) {
-                    state.message_cursor = crate::gitmoji::insert_gitmoji(
-                        &mut state.message,
-                        state.message_cursor,
-                        entry,
-                    );
-                    state.gitmoji_open = false;
+                            });
+                    });
+                state.gitmoji_open = open && chosen.is_none() && !close_popup;
+                if let Some(index) = chosen {
+                    let results = crate::gitmoji::search(&state.gitmoji_search);
+                    if let Some(entry) = results.get(index) {
+                        state.message_cursor = crate::gitmoji::insert_gitmoji(
+                            &mut state.message,
+                            state.message_cursor,
+                            entry,
+                        );
+                        state.gitmoji_open = false;
+                    }
                 }
             }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let enabled = has_staged && !state.message.trim().is_empty() && !state.draft_pending;
+        });
+        ui.add_space(2.0);
+        let enabled = has_staged && !state.message.trim().is_empty() && !state.draft_pending;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            if widgets::button_ex(
+                ui,
+                "Commit",
+                Some(Icon::Check),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Sm,
+                enabled,
+                p,
+            )
+            .clicked()
+                && enabled
+            {
+                actions.commit = true;
+            }
             if widgets::button_ex(
                 ui,
                 "Commit & sync",
@@ -2535,78 +2572,64 @@ fn commit_box(
             {
                 actions.commit_sync = true;
             }
-            if widgets::button_ex(
-                ui,
-                "Commit",
-                Some(Icon::Check),
-                widgets::ButtonVariant::Outline,
-                widgets::ButtonSize::Sm,
-                enabled,
-                p,
-            )
-            .clicked()
-                && enabled
-            {
-                actions.commit = true;
-            }
         });
-    });
-    if let Some(label) = model_label.as_deref() {
-        body_ui.add_space(4.0);
-        body_ui.label(
+        if let Some(label) = model_label.as_deref() {
+            ui.add_space(4.0);
+            ui.label(
             RichText::new(format!(
                 "Draft sends only the staged diff to {label} in one temporary request; your provider may charge for it. Nothing runs unless you click Draft with AI."
             ))
             .font(theme::font(11.0))
             .color(p.fg_muted),
         );
-    } else if has_staged {
-        body_ui.add_space(4.0);
-        body_ui.label(
+        } else if has_staged {
+            ui.add_space(4.0);
+            ui.label(
             RichText::new(
                 "No model is available, so Draft with AI falls back to a simple message built from the staged file names. Add a helper model in Settings → Git.",
             )
             .font(theme::font(11.0))
             .color(p.fg_muted),
         );
-    }
-    if state.draft_pending {
-        body_ui.add_space(4.0);
-        body_ui.label(
-            RichText::new(format!("Drafting with {}…", state.draft_model))
-                .font(theme::font(11.5))
-                .color(p.info_text),
-        );
-    }
-    if !state.draft_highlights.is_empty() && !state.draft_pending {
-        body_ui.add_space(4.0);
-        let highlights = state.draft_highlights.clone();
-        let mut clicked: Option<String> = None;
-        body_ui.horizontal_wrapped(|ui| {
-            widgets::section_label(ui, "Highlights", p);
-            for highlight in &highlights {
-                let label = format!("+ {highlight}");
-                if widgets::chip(ui, &label, None, false, p)
-                    .on_hover_text("Insert as a bullet at the end of the message")
-                    .clicked()
-                {
-                    clicked = Some(highlight.clone());
-                }
-            }
-        });
-        if let Some(highlight) = clicked {
-            append_highlight(&mut state.message, &highlight);
         }
-    }
-    if let Some(notice) = state.draft_notice.as_deref() {
-        body_ui.add_space(4.0);
-        body_ui.label(
-            RichText::new(notice)
-                .font(theme::font(11.5))
-                .color(p.fg_muted),
-        );
-    }
-    body_ui.add_space(4.0);
+        if state.draft_pending {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Drafting with {}…", state.draft_model))
+                    .font(theme::font(11.5))
+                    .color(p.info_text),
+            );
+        }
+        if !state.draft_highlights.is_empty() && !state.draft_pending {
+            ui.add_space(4.0);
+            let highlights = state.draft_highlights.clone();
+            let mut clicked: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                widgets::section_label(ui, "Highlights", p);
+                for highlight in &highlights {
+                    let label = format!("+ {highlight}");
+                    if widgets::chip(ui, &label, None, false, p)
+                        .on_hover_text("Insert as a bullet at the end of the message")
+                        .clicked()
+                    {
+                        clicked = Some(highlight.clone());
+                    }
+                }
+            });
+            if let Some(highlight) = clicked {
+                append_highlight(&mut state.message, &highlight);
+            }
+        }
+        if let Some(notice) = state.draft_notice.as_deref() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(notice)
+                    .font(theme::font(11.5))
+                    .color(p.fg_muted),
+            );
+        }
+        ui.add_space(4.0);
+    });
 }
 
 fn generated_message(state: &GitState) -> String {
@@ -2635,42 +2658,43 @@ fn stashes_section(
     app: &RustChamber,
 ) {
     let _ = app;
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        let open = state.stashes_open;
-        let arrow = if open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        let response = ui
-            .add(
-                egui::Button::new(
-                    RichText::new(format!("{}  Stashes", arrow_glyph(arrow)))
-                        .font(theme::font_medium(12.5))
-                        .color(p.fg),
+    ui.add_space(GIT_SECTION_GAP);
+    inset(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let open = state.stashes_open;
+            let arrow = if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let response = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{}  Stashes", arrow_glyph(arrow)))
+                            .font(theme::font_medium(12.5))
+                            .color(p.fg),
+                    )
+                    .frame(false),
                 )
-                .frame(false),
-            )
-            .on_hover_text("Show or hide stashes");
-        if response.clicked() {
-            state.stashes_open = !state.stashes_open;
-        }
-        ui.label(
-            RichText::new(state.stashes.len().to_string())
-                .font(theme::font(12.5))
-                .color(p.fg_muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(12.0);
-            if widgets::ghost_button(ui, "Stash changes…", Some(Icon::Plus), p).clicked() {
-                actions.open_dialog = Some(Dialog::StashPush {
-                    message: String::new(),
-                    include_untracked: true,
-                    error: None,
-                });
+                .on_hover_text("Show or hide stashes");
+            if response.clicked() {
+                state.stashes_open = !state.stashes_open;
             }
+            ui.label(
+                RichText::new(state.stashes.len().to_string())
+                    .font(theme::font(12.5))
+                    .color(p.fg_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_button(ui, "Stash changes…", Some(Icon::Plus), p).clicked() {
+                    actions.open_dialog = Some(Dialog::StashPush {
+                        message: String::new(),
+                        include_untracked: true,
+                        error: None,
+                    });
+                }
+            });
         });
     });
     if !state.stashes_open {
@@ -2768,26 +2792,27 @@ fn arrow_glyph(icon: Icon) -> &'static str {
 }
 
 fn history(ui: &mut Ui, p: &Palette, state: &mut GitState, actions: &mut Actions) {
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        surfaces::section_label(ui, "History", p);
-        ui.label(
-            RichText::new(format!("{} commits", state.commits.len()))
-                .font(theme::font(12.5))
-                .color(p.fg_muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(12.0);
-            if state.commits.len() >= state.log_limit
-                && widgets::ghost_button(ui, "Load more", None, p).clicked()
-            {
-                state.log_limit += LOG_PAGE;
-                actions.refresh = true;
-            }
+    ui.add_space(GIT_SECTION_GAP);
+    inset(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            surfaces::section_label(ui, "History", p);
+            ui.label(
+                RichText::new(format!("{} commits", state.commits.len()))
+                    .font(theme::font(12.5))
+                    .color(p.fg_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if state.commits.len() >= state.log_limit
+                    && widgets::ghost_button(ui, "Load more", None, p).clicked()
+                {
+                    state.log_limit += LOG_PAGE;
+                    actions.refresh = true;
+                }
+            });
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     if state.commits.is_empty() {
         surfaces::inline_empty(ui, p, "No commits yet");
         return;
@@ -3062,39 +3087,40 @@ fn pull_request_card(
     actions: &mut Actions,
     app: &mut RustChamber,
 ) {
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        surfaces::section_label(ui, "Pull request", p);
-        let remote = git_remote_for(&state.remotes);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(12.0);
-            let can_refresh = remote.is_some()
-                && state.status.branch.is_some()
-                && !state.pr_loading
-                && !state.operation.in_progress();
-            if widgets::button_ex(
-                ui,
-                "Refresh",
-                Some(Icon::Refresh),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Xs,
-                can_refresh,
-                p,
-            )
-            .on_hover_text(if remote.is_none() {
-                "Pull request status needs a GitHub remote"
-            } else {
-                "Look up the pull request for the current branch"
-            })
-            .clicked()
-                && can_refresh
-            {
-                actions.pr_refresh = true;
-            }
+    ui.add_space(GIT_SECTION_GAP);
+    inset(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            surfaces::section_label(ui, "Pull request", p);
+            let remote = git_remote_for(&state.remotes);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_refresh = remote.is_some()
+                    && state.status.branch.is_some()
+                    && !state.pr_loading
+                    && !state.operation.in_progress();
+                if widgets::button_ex(
+                    ui,
+                    "Refresh",
+                    Some(Icon::Refresh),
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    can_refresh,
+                    p,
+                )
+                .on_hover_text(if remote.is_none() {
+                    "Pull request status needs a GitHub remote"
+                } else {
+                    "Look up the pull request for the current branch"
+                })
+                .clicked()
+                    && can_refresh
+                {
+                    actions.pr_refresh = true;
+                }
+            });
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(GIT_ROW_GAP);
     let Some((_, repo)) = git_remote_for(&state.remotes) else {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
