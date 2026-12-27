@@ -1,4 +1,4 @@
-﻿use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,12 @@ use crate::connections::{
 };
 use crate::extensions::{BridgeMessage, ExtensionHost};
 use crate::files::{self, ContentHit};
+use crate::goals::{self, Goal, GoalCommand, GoalEffect, GoalEvent, GoalStatus, GoalsStore};
 use crate::live;
+use crate::scheduled::{
+    self, DueRun, RunOutcome, RunTrigger, ScheduledRun, ScheduledTask, TaskRunStatus, TaskStore,
+};
+use crate::scheduler;
 use crate::search::{self, IndexedSession, SearchIndexStatus, SearchStore};
 use crate::snippets;
 use crate::walkthrough;
@@ -211,6 +216,31 @@ struct Inner {
     fuse_cancels: HashMap<u64, Arc<AtomicBool>>,
     /// Cancellation flags of in-flight walkthrough generations by request id.
     walkthrough_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    /// Persisted scheduled tasks, lease state and run history.
+    tasks: TaskStore,
+    scheduler_holder: String,
+    scheduler_lease_dir: Option<PathBuf>,
+    scheduler_rx: UnboundedReceiver<RunOutcome>,
+    scheduler_tx: UnboundedSender<RunOutcome>,
+    scheduler_leader: bool,
+    next_scheduler_tick: Option<Instant>,
+    /// Persisted session goals and pending evaluator results.
+    goals: GoalsStore,
+    goal_rx: UnboundedReceiver<GoalEvalResult>,
+    goal_tx: UnboundedSender<GoalEvalResult>,
+    goal_evals: HashMap<String, (u64, tokio::task::JoinHandle<()>)>,
+    models: Vec<Model>,
+    housekeeping_model: Option<rchamber_api::models::ModelRef>,
+    worktree_root: Option<String>,
+}
+
+/// Result sent from a background goal evaluator task back to the actor.
+struct GoalEvalResult {
+    session_id: String,
+    epoch: u64,
+    verdict: goals::EvalVerdict,
+    used_tokens: u64,
+    model_label: Option<String>,
 }
 
 /// Decrements the active search task counter when a background task exits.
@@ -496,6 +526,33 @@ impl Inner {
         let active_project_path = active_project.clone();
         let pending_problem = crate::connections::take_pending_secret_problem();
         let secret_problem = connection_secrets.load_problem.clone().or(pending_problem);
+        let now_i = crate::now_ms() as i64;
+        let mut tasks = TaskStore::load();
+        if tasks.recover_running(now_i) > 0 {
+            tasks.save();
+        }
+        let mut goals = GoalsStore::load();
+        let mut goals_changed = false;
+        for goal in goals.goals.values_mut() {
+            if goal.status == GoalStatus::Evaluating {
+                goal.status = GoalStatus::Paused;
+                goal.epoch = goal.epoch.wrapping_add(1);
+                goal.reason = Some(
+                    "RustChamber closed while the evaluator was running. Resume the goal to continue."
+                        .into(),
+                );
+                goals_changed = true;
+            }
+        }
+        if goals_changed {
+            goals.save();
+        }
+        let (scheduler_tx, scheduler_rx) = mpsc::unbounded_channel();
+        let (goal_tx, goal_rx) = mpsc::unbounded_channel();
+        let scheduler_lease_dir = TaskStore::dir();
+        let scheduler_holder = scheduler::holder_id();
+        let housekeeping_model = config.housekeeping_model.clone();
+        let worktree_root = config.worktree_root.clone();
         let mut inner = Self {
             tx,
             wake,
@@ -552,6 +609,20 @@ impl Inner {
             multi_cancels: HashMap::new(),
             fuse_cancels: HashMap::new(),
             walkthrough_cancels: Arc::new(Mutex::new(HashMap::new())),
+            tasks,
+            scheduler_holder,
+            scheduler_lease_dir,
+            scheduler_rx,
+            scheduler_tx,
+            scheduler_leader: false,
+            next_scheduler_tick: None,
+            goals,
+            goal_rx,
+            goal_tx,
+            goal_evals: HashMap::new(),
+            models: Vec::new(),
+            housekeeping_model,
+            worktree_root,
         };
         inner
             .extensions
@@ -669,6 +740,15 @@ impl Inner {
                         self.next_search_flush = None;
                         self.flush_search_sync();
                     }
+                    _ = tokio::time::sleep_until(self.next_scheduler_tick.unwrap_or_else(Instant::now)), if self.next_scheduler_tick.is_some() => {
+                        self.scheduler_tick().await;
+                    }
+                    Some(outcome) = self.scheduler_rx.recv() => {
+                        self.handle_run_outcome(outcome).await;
+                    }
+                    Some(result) = self.goal_rx.recv() => {
+                        self.handle_goal_result(result).await;
+                    }
                 }
             }
             if let Some(sub) = sub.take() {
@@ -736,6 +816,9 @@ impl Inner {
         }
         self.bootstrap().await;
         self.start_search_sync();
+        self.emit_scheduler_state();
+        self.emit_goals();
+        self.next_scheduler_tick = Some(Instant::now());
     }
 
     async fn connect(&mut self) {
@@ -1262,6 +1345,21 @@ impl Inner {
         if let Some(control) = self.handle_search_action(&action).await {
             return control;
         }
+        if let Action::SetHelperSettings {
+            housekeeping_model,
+            worktree_root,
+        } = &action
+        {
+            self.housekeeping_model = housekeeping_model.clone();
+            self.worktree_root = worktree_root.clone();
+            return Control::Continue;
+        }
+        if let Some(control) = self.handle_scheduled_admin(&action).await {
+            return control;
+        }
+        if let Some(control) = self.handle_goal_action(&action).await {
+            return control;
+        }
         let Some(client) = self.client.clone() else {
             match action {
                 Action::Reconnect => return Control::Reconnect,
@@ -1285,12 +1383,25 @@ impl Inner {
                 }
             }
         };
+        if let Action::RunScheduledTaskNow { id } = &action {
+            self.start_manual_run(id);
+            return Control::Continue;
+        }
         match action {
             Action::SetTrackedProjects(_)
             | Action::SetActiveProject(_)
             | Action::SetActiveProjectContext { .. }
             | Action::SetAuditEnabled(_)
             | Action::SetViewerSelection(_) => {}
+            Action::SetHelperSettings { .. }
+            | Action::SaveScheduledTask { .. }
+            | Action::DeleteScheduledTask { .. }
+            | Action::SetScheduledTaskEnabled { .. }
+            | Action::RunScheduledTaskNow { .. }
+            | Action::CancelScheduledTaskQueued { .. }
+            | Action::ApproveLoop { .. }
+            | Action::SetGoal { .. }
+            | Action::GoalCommand { .. } => {}
             Action::SelectSession(id) => {
                 self.activate(client, id).await;
             }
@@ -1329,7 +1440,7 @@ impl Inner {
                         self.emit(BackendEvent::SessionUpsert(Box::new(session)));
                         self.activate(client.clone(), id.clone()).await;
                         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
-                            self.send_prompt(&client, &id, &prompt, &files, "steer")
+                            self.send_prompt(&client, &id, &prompt, &files, "steer", false)
                                 .await;
                         }
                     }
@@ -1347,7 +1458,7 @@ impl Inner {
                 if text.trim().is_empty() && files.is_empty() {
                     return Control::Continue;
                 }
-                self.send_prompt(&client, &session_id, &text, &files, &delivery)
+                self.send_prompt(&client, &session_id, &text, &files, &delivery, false)
                     .await;
             }
             Action::LoadInbox(session_id) => {
@@ -1940,6 +2051,768 @@ impl Inner {
                 Some(Control::Continue)
             }
             _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scheduled tasks and goals
+    // -----------------------------------------------------------------------
+
+    fn emit_scheduler_state(&self) {
+        self.emit(BackendEvent::ScheduledTasks {
+            tasks: self.tasks.tasks.clone(),
+            runs: self.tasks.runs.clone(),
+            loops: self.tasks.loops.clone(),
+            leader: self.scheduler_leader,
+        });
+    }
+
+    fn emit_goals(&self) {
+        self.emit(BackendEvent::Goals(self.goals.goals.clone()));
+    }
+
+    /// Moves the next scheduler tick earlier when a store change asks for it.
+    fn reschedule_scheduler(&mut self) {
+        let now_ms = crate::now_ms() as i64;
+        let delay = scheduler::wake_delay(&self.tasks, now_ms);
+        let due = Instant::now() + delay;
+        self.next_scheduler_tick = Some(match self.next_scheduler_tick {
+            Some(current) => current.min(due),
+            None => due,
+        });
+    }
+
+    async fn scheduler_tick(&mut self) {
+        self.next_scheduler_tick = None;
+        let now_ms = crate::now_ms() as i64;
+        let was_leader = self.scheduler_leader;
+        self.scheduler_leader = match self.scheduler_lease_dir.clone() {
+            Some(dir) => matches!(
+                scheduler::acquire_lease(
+                    &dir,
+                    &self.scheduler_holder,
+                    now_ms,
+                    scheduler::LEASE_TTL_MS
+                ),
+                scheduler::LeaseState::Held { .. }
+            ),
+            None => false,
+        };
+        let mut changed = self.scheduler_leader != was_leader;
+        if self.scheduler_leader {
+            let before = self.tasks.runs.len();
+            let due = self.tasks.take_due(now_ms, scheduled::DEFAULT_GRACE_MS);
+            let new_records: Vec<ScheduledRun> =
+                self.tasks.runs.iter().skip(before).cloned().collect();
+            if !new_records.is_empty() || !due.is_empty() {
+                changed = true;
+                self.tasks.save();
+            }
+            for record in &new_records {
+                if record.status == TaskRunStatus::Skipped {
+                    let task = self.tasks.task(&record.task_id).cloned();
+                    self.audit_run_record(record, task.as_ref(), "skipped");
+                }
+            }
+            for run in due {
+                self.dispatch_run(run);
+            }
+            let delay = scheduler::wake_delay(&self.tasks, now_ms);
+            self.next_scheduler_tick = Some(Instant::now() + delay);
+        } else {
+            // Another instance leads: check again shortly.
+            self.next_scheduler_tick = Some(Instant::now() + Duration::from_secs(5));
+        }
+        if changed {
+            self.emit_scheduler_state();
+        }
+    }
+
+    fn dispatch_run(&mut self, run: DueRun) {
+        let context = scheduler::RunContext {
+            workspace: self.config.workspace.clone().unwrap_or_default(),
+            worktree_root: self.worktree_root.clone(),
+        };
+        let tx = self.scheduler_tx.clone();
+        match self.client.clone() {
+            Some(client) => {
+                tokio::spawn(async move {
+                    let outcome = scheduler::execute_run(&client, &run, &context).await;
+                    let _ = tx.send(outcome);
+                });
+            }
+            None => {
+                let outcome = RunOutcome {
+                    run_id: run.run_id.clone(),
+                    task_id: run.task.id.clone(),
+                    finished_at: crate::now_ms() as i64,
+                    status: TaskRunStatus::Error,
+                    session_id: None,
+                    inbox_id: None,
+                    message: Some("Not connected to a server; the task was not run.".into()),
+                    output_hash: None,
+                    worktree: None,
+                };
+                tokio::spawn(async move {
+                    let _ = tx.send(outcome);
+                });
+            }
+        }
+    }
+
+    fn audit_run_record(&self, run: &ScheduledRun, task: Option<&ScheduledTask>, outcome: &str) {
+        let trigger = match run.trigger {
+            RunTrigger::Scheduled => "scheduled",
+            RunTrigger::Manual => "manual",
+        };
+        let verb = match outcome {
+            "success" => "completed",
+            "queued" => "was queued",
+            "skipped" => "was skipped",
+            "error" => "failed",
+            "cancelled" => "was cancelled",
+            other => other,
+        };
+        self.audit(
+            "scheduler",
+            "scheduled-task-run",
+            format!("Scheduled task \"{}\" {verb}", run.task_name),
+            outcome,
+            json!({
+                "task": run.task_id,
+                "task_name": run.task_name,
+                "run": run.id,
+                "trigger": trigger,
+                "status": outcome,
+                "slot_ms": run.slot_ms,
+                "started_at": run.started_at,
+                "finished_at": run.finished_at,
+                "session": run.session_id,
+                "message": run.message,
+                "check_command": task
+                    .and_then(|task| task.check_command_trimmed())
+                    .map(crate::worktree::redact_command),
+                "prompt": task.map(|task| scheduled::audit_prompt(&task.prompt)),
+                "worktree": task.is_some_and(|task| task.worktree),
+                "run_as_goal": task.is_some_and(|task| task.run_as_goal),
+            }),
+        );
+    }
+
+    async fn handle_run_outcome(&mut self, outcome: RunOutcome) {
+        let run_record = self
+            .tasks
+            .runs
+            .iter()
+            .find(|run| run.id == outcome.run_id)
+            .cloned();
+        let task_snapshot = self.tasks.task(&outcome.task_id).cloned();
+        let status = outcome.status;
+        let session_id = outcome.session_id.clone();
+        self.tasks.finish_run(outcome);
+        self.tasks.save();
+        if let Some(record) = &run_record {
+            let status_label = match status {
+                TaskRunStatus::Success => "success",
+                TaskRunStatus::Queued => "queued",
+                TaskRunStatus::Skipped => "skipped",
+                TaskRunStatus::Error => "error",
+                TaskRunStatus::Cancelled => "cancelled",
+                TaskRunStatus::Running => "running",
+                TaskRunStatus::Idle => "idle",
+            };
+            self.audit_run_record(record, task_snapshot.as_ref(), status_label);
+        }
+        self.emit_scheduler_state();
+        self.reschedule_scheduler();
+        if let Some(client) = self.client.clone() {
+            self.refresh_sessions(&client).await;
+        }
+        // "Run as goal": arm the goal after the task's prompt was sent.
+        if let Some(task) = task_snapshot
+            && matches!(status, TaskRunStatus::Success | TaskRunStatus::Queued)
+            && let Some(session_id) = session_id
+            && let Some(goal) = goals::goal_from_task(&task, status, crate::now_ms() as i64)
+        {
+            self.goals.set(&session_id, goal);
+            self.goals.save();
+            self.emit_goals();
+            if let Some(client) = self.client.clone()
+                && let Ok(session) = client.get_session(&session_id).await
+                && !session.is_busy()
+            {
+                // The sent prompt's turn already ended before the goal was
+                // armed; start it and evaluate now.
+                self.goal_prompt_sent(&session_id, false);
+                self.apply_goal_event(&session_id, GoalEvent::TurnSucceeded)
+                    .await;
+            }
+        }
+    }
+
+    fn start_manual_run(&mut self, id: &str) {
+        let now_ms = crate::now_ms() as i64;
+        let Some(task) = self.tasks.task(id).cloned() else {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Warning,
+                message: "That scheduled task no longer exists.".into(),
+            });
+            return;
+        };
+        let errors = scheduled::validate_task(&task);
+        if !errors.is_empty() {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message: errors.join(" "),
+            });
+            return;
+        }
+        match self.tasks.begin_manual_run(id, now_ms) {
+            Some(run) => {
+                self.tasks.save();
+                self.emit_scheduler_state();
+                self.dispatch_run(run);
+                self.reschedule_scheduler();
+            }
+            None => {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Info,
+                    message: "That task is already running.".into(),
+                });
+            }
+        }
+    }
+
+    /// Task operations that do not need a server connection.
+    async fn handle_scheduled_admin(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::SaveScheduledTask { task } => {
+                let mut task = task.as_ref().clone();
+                let now_ms = crate::now_ms() as i64;
+                let errors = scheduled::validate_task(&task);
+                if !errors.is_empty() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: errors.join(" "),
+                    });
+                    return Some(Control::Continue);
+                }
+                if let Some(source) = task.source.clone() {
+                    let current = scheduled::loop_sha256(&source);
+                    let approved = task.loop_sha256.clone();
+                    let ok = match (current.as_deref(), approved.as_deref()) {
+                        (Some(sha), Some(approved))
+                            if sha == approved && self.tasks.loop_approved(&source, sha) =>
+                        {
+                            true
+                        }
+                        (None, _) => {
+                            self.emit(BackendEvent::Toast {
+                                kind: ToastKind::Error,
+                                message: "The loop file could not be read.".into(),
+                            });
+                            return Some(Control::Continue);
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Warning,
+                            message:
+                                "The loop file changed. Approve the current file before saving the task."
+                                    .into(),
+                        });
+                        self.emit_scheduler_state();
+                        return Some(Control::Continue);
+                    }
+                }
+                if let Some(existing) = self.tasks.task(&task.id).cloned() {
+                    task.id = existing.id.clone();
+                    task.created_at = existing.created_at;
+                    if task.last_status.is_none() {
+                        task.last_status = existing.last_status;
+                    }
+                    task.last_slot = existing.last_slot;
+                    task.last_run_at = existing.last_run_at;
+                    task.last_run_id = existing.last_run_id.clone();
+                    task.last_session = existing.last_session.clone();
+                    task.last_worktree = existing.last_worktree.clone();
+                    task.last_output_hash = existing.last_output_hash.clone();
+                    if existing.is_queued() {
+                        task.queued_inbox_id = existing.queued_inbox_id.clone();
+                        task.queued_session = existing.queued_session.clone();
+                        task.last_status = existing.last_status;
+                        task.last_message = existing.last_message.clone();
+                    }
+                }
+                self.tasks.upsert(task, now_ms);
+                self.tasks.save();
+                self.emit_scheduler_state();
+                self.reschedule_scheduler();
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Success,
+                    message: "Scheduled task saved.".into(),
+                });
+                Some(Control::Continue)
+            }
+            Action::SetScheduledTaskEnabled { id, enabled } => {
+                if self.tasks.set_enabled(id, *enabled) {
+                    self.tasks.save();
+                    self.emit_scheduler_state();
+                    self.reschedule_scheduler();
+                }
+                Some(Control::Continue)
+            }
+            Action::DeleteScheduledTask { id } => {
+                let queued = self
+                    .tasks
+                    .task(id)
+                    .filter(|task| task.is_queued())
+                    .map(|task| {
+                        (
+                            task.queued_session.clone().unwrap_or_default(),
+                            task.queued_inbox_id.clone().unwrap_or_default(),
+                        )
+                    });
+                if let Some((session, inbox)) = queued
+                    && !session.is_empty()
+                    && !inbox.is_empty()
+                    && let Some(client) = self.client.clone()
+                {
+                    let _ = client.cancel_inbox(&session, &inbox).await;
+                }
+                if self.tasks.remove(id) {
+                    self.clear_task_goal_arm(id);
+                    self.tasks.save();
+                    self.emit_scheduler_state();
+                    self.reschedule_scheduler();
+                }
+                Some(Control::Continue)
+            }
+            Action::CancelScheduledTaskQueued { id } => {
+                let Some(task) = self.tasks.task(id).cloned() else {
+                    return Some(Control::Continue);
+                };
+                let Some(session) = task.queued_session.clone() else {
+                    return Some(Control::Continue);
+                };
+                let Some(inbox) = task.queued_inbox_id.clone() else {
+                    return Some(Control::Continue);
+                };
+                let Some(client) = self.client.clone() else {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: "Not connected to a server, so the queued run cannot be removed."
+                            .into(),
+                    });
+                    return Some(Control::Continue);
+                };
+                match client.cancel_inbox(&session, &inbox).await {
+                    Ok(()) => {
+                        self.tasks.cancel_queued(id, crate::now_ms() as i64);
+                        self.clear_task_goal_arm(id);
+                        self.tasks.save();
+                        self.emit_scheduler_state();
+                        self.refresh_inbox(&client, &session).await;
+                    }
+                    Err(err) => {
+                        self.error("Could not remove the queued run", err);
+                        self.refresh_inbox(&client, &session).await;
+                    }
+                }
+                Some(Control::Continue)
+            }
+            Action::ApproveLoop { path, sha256 } => {
+                let current = scheduled::loop_sha256(path);
+                if current.as_deref() != Some(sha256.as_str()) {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message:
+                            "The loop file changed. Review the current file before approving it."
+                                .into(),
+                    });
+                } else {
+                    self.tasks
+                        .approve_loop(path, sha256, crate::now_ms() as i64);
+                    // Approved loop content replaces the read-only fields of
+                    // existing loop-backed tasks so they can run again.
+                    if let Some(file) = scheduled::read_loop_file(path)
+                        && file.sha256 == *sha256
+                    {
+                        for task in &mut self.tasks.tasks {
+                            if task.source.as_deref() == Some(path.as_str()) {
+                                scheduled::sync_task_from_loop(task, &file);
+                            }
+                        }
+                    }
+                    self.tasks.save();
+                    self.reschedule_scheduler();
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Success,
+                        message: "Loop file approved.".into(),
+                    });
+                }
+                self.emit_scheduler_state();
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
+    }
+
+    /// Goal operations that do not need a server connection.
+    async fn handle_goal_action(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::SetGoal {
+                session_id,
+                objective,
+                token_budget,
+                eval_model,
+                arm_with_next_message,
+            } => {
+                let objective = objective.trim();
+                if objective.is_empty() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message: "Write what the goal should achieve.".into(),
+                    });
+                    return Some(Control::Continue);
+                }
+                let now = crate::now_ms() as i64;
+                self.abort_goal_eval(session_id);
+                let mut goal = Goal::armed(objective, *token_budget, eval_model.clone(), now);
+                goal.arm_with_next_message = *arm_with_next_message;
+                goal.epoch = 1;
+                let queued = *arm_with_next_message;
+                self.goals.set(session_id, goal);
+                self.goals.save();
+                self.emit_goals();
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Success,
+                    message: if queued {
+                        "Goal armed. It starts when the next queued message is sent.".into()
+                    } else {
+                        "Goal armed. It starts with the next message.".into()
+                    },
+                });
+                Some(Control::Continue)
+            }
+            Action::GoalCommand {
+                session_id,
+                command,
+            } => {
+                match command {
+                    GoalCommand::Remove => {
+                        self.abort_goal_eval(session_id);
+                        if self.goals.remove(session_id) {
+                            self.goals.save();
+                            self.emit_goals();
+                            self.emit(BackendEvent::Toast {
+                                kind: ToastKind::Info,
+                                message: "Goal removed.".into(),
+                            });
+                        }
+                    }
+                    GoalCommand::Pause | GoalCommand::Resume | GoalCommand::MarkComplete => {
+                        let event = match command {
+                            GoalCommand::Pause => GoalEvent::Pause,
+                            GoalCommand::Resume => GoalEvent::Resume,
+                            GoalCommand::MarkComplete => GoalEvent::MarkComplete,
+                            GoalCommand::Remove => unreachable!(),
+                        };
+                        if self.goals.get(session_id).is_some() {
+                            self.apply_goal_event(session_id, event).await;
+                        } else {
+                            self.emit(BackendEvent::Toast {
+                                kind: ToastKind::Info,
+                                message: "This session has no goal.".into(),
+                            });
+                        }
+                    }
+                }
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
+    }
+
+    fn abort_goal_eval(&mut self, session_id: &str) {
+        if let Some((_, handle)) = self.goal_evals.remove(session_id) {
+            handle.abort();
+        }
+    }
+
+    fn drop_goal(&mut self, session_id: &str) {
+        self.abort_goal_eval(session_id);
+        if self.goals.remove(session_id) {
+            self.goals.save();
+            self.emit_goals();
+        }
+    }
+
+    /// Clears an armed (not yet started) goal that a scheduled task set, so
+    /// deleting or un-queueing the task never leaves a stale arm behind.
+    fn clear_task_goal_arm(&mut self, task_id: &str) {
+        let armed: Vec<String> = self
+            .goals
+            .goals
+            .iter()
+            .filter(|(_, goal)| {
+                goal.source_task.as_deref() == Some(task_id) && goal.status == GoalStatus::Armed
+            })
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        if armed.is_empty() {
+            return;
+        }
+        for session_id in armed {
+            self.abort_goal_eval(&session_id);
+            self.goals.remove(&session_id);
+        }
+        self.goals.save();
+        self.emit_goals();
+    }
+
+    fn goal_prompt_sent(&mut self, session_id: &str, continuation: bool) {
+        if self.goals.get(session_id).is_none() {
+            return;
+        }
+        let now = crate::now_ms() as i64;
+        let Some(goal) = self.goals.get_mut(session_id) else {
+            return;
+        };
+        let before_epoch = goal.epoch;
+        let _ = goals::reduce(goal, GoalEvent::PromptSent { continuation }, now);
+        let epoch = goal.epoch;
+        let status = goal.status;
+        self.goals.save();
+        self.emit_goals();
+        if epoch != before_epoch || status != GoalStatus::Evaluating {
+            self.abort_goal_eval(session_id);
+        }
+    }
+
+    async fn apply_goal_event(&mut self, session_id: &str, event: GoalEvent) {
+        let now = crate::now_ms() as i64;
+        let Some(goal) = self.goals.get_mut(session_id) else {
+            return;
+        };
+        let before_epoch = goal.epoch;
+        let effect = goals::reduce(goal, event, now);
+        let epoch = goal.epoch;
+        let status = goal.status;
+        self.goals.save();
+        self.emit_goals();
+        if status != GoalStatus::Evaluating || epoch != before_epoch {
+            self.abort_goal_eval(session_id);
+        }
+        match effect {
+            GoalEffect::None => {}
+            GoalEffect::Evaluate { epoch } => {
+                self.spawn_goal_eval(session_id, epoch);
+            }
+            GoalEffect::SendContinuation { prompt, .. } => {
+                if status == GoalStatus::Active
+                    && let Some(client) = self.client.clone()
+                {
+                    self.send_goal_continuation(&client, session_id, &prompt)
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn spawn_goal_eval(&mut self, session_id: &str, epoch: u64) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(goal) = self.goals.get(session_id).cloned() else {
+            return;
+        };
+        let models = self.models.clone();
+        let housekeeping = self.housekeeping_model.clone();
+        let tx = self.goal_tx.clone();
+        let sid = session_id.to_string();
+        let handle = tokio::spawn(async move {
+            let result =
+                run_goal_evaluation(&client, &sid, &goal, epoch, &models, housekeeping.as_ref())
+                    .await;
+            let _ = tx.send(result);
+        });
+        self.goal_evals
+            .insert(session_id.to_string(), (epoch, handle));
+    }
+
+    async fn send_goal_continuation(&mut self, client: &Client, session_id: &str, prompt: &str) {
+        match client
+            .prompt_full(session_id, prompt, &[], Some("steer"))
+            .await
+        {
+            Ok(_) => {
+                self.emit(BackendEvent::PromptQueued {
+                    session_id: session_id.to_string(),
+                });
+                let now = crate::now_ms() as i64;
+                if let Some(goal) = self.goals.get_mut(session_id) {
+                    let _ = goals::reduce(goal, GoalEvent::PromptSent { continuation: true }, now);
+                    self.goals.save();
+                }
+                self.emit_goals();
+                tokio::time::sleep(Duration::from_millis(140)).await;
+                self.refresh_messages(client, session_id).await;
+            }
+            Err(err) => {
+                self.error("Could not send the goal continuation", err);
+                let now = crate::now_ms() as i64;
+                if let Some(goal) = self.goals.get_mut(session_id) {
+                    let _ = goals::reduce(
+                        goal,
+                        GoalEvent::TurnFailed(
+                            "The continuation prompt could not be sent; the goal is paused.".into(),
+                        ),
+                        now,
+                    );
+                    self.goals.save();
+                }
+                self.abort_goal_eval(session_id);
+                self.emit_goals();
+            }
+        }
+    }
+
+    async fn handle_goal_result(&mut self, result: GoalEvalResult) {
+        let current = self
+            .goals
+            .get(&result.session_id)
+            .is_some_and(|goal| goal.evaluation_current(result.epoch));
+        if !current {
+            self.goal_evals.remove(&result.session_id);
+            return;
+        }
+        self.goal_evals.remove(&result.session_id);
+        let verdict_label = match &result.verdict {
+            goals::EvalVerdict::Done { .. } => "done",
+            goals::EvalVerdict::Continue { .. } => "continue",
+            goals::EvalVerdict::NeedsUser { .. } => "needs_user",
+            goals::EvalVerdict::Error(_) => "error",
+        };
+        let session_for_audit = result.session_id.clone();
+        self.audit(
+            "agent",
+            "goal-evaluation",
+            format!("Goal evaluator returned {verdict_label}"),
+            verdict_label,
+            json!({
+                "session": session_for_audit,
+                "model": result.model_label,
+                "used_tokens": result.used_tokens,
+            }),
+        );
+        self.apply_goal_event(
+            &result.session_id,
+            GoalEvent::Evaluation {
+                verdict: result.verdict,
+                used_tokens: result.used_tokens,
+            },
+        )
+        .await;
+    }
+
+    async fn on_execution_event(
+        &mut self,
+        session_id: &str,
+        state: &ExecutionState,
+        error: Option<&str>,
+    ) {
+        let Some(status) = self.goals.get(session_id).map(|goal| goal.status) else {
+            return;
+        };
+        match state {
+            ExecutionState::Started => {
+                if status == GoalStatus::Armed {
+                    self.apply_goal_event(
+                        session_id,
+                        GoalEvent::PromptSent {
+                            continuation: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+            ExecutionState::Succeeded => {
+                match status {
+                    GoalStatus::Active => {
+                        self.apply_goal_event(session_id, GoalEvent::TurnSucceeded)
+                            .await;
+                    }
+                    GoalStatus::Armed => {
+                        // The run's turn both started and finished between
+                        // polls; activate and evaluate it now.
+                        self.apply_goal_event(
+                            session_id,
+                            GoalEvent::PromptSent {
+                                continuation: false,
+                            },
+                        )
+                        .await;
+                        self.apply_goal_event(session_id, GoalEvent::TurnSucceeded)
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+            ExecutionState::Failed => {
+                if status.is_running() {
+                    let reason = match error {
+                        Some(message) if !message.trim().is_empty() => {
+                            format!("The turn failed: {message}")
+                        }
+                        _ => "The turn failed.".to_string(),
+                    };
+                    self.apply_goal_event(session_id, GoalEvent::TurnFailed(reason))
+                        .await;
+                }
+            }
+            ExecutionState::Interrupted => {
+                if status.is_running() {
+                    self.apply_goal_event(
+                        session_id,
+                        GoalEvent::TurnFailed("The turn was interrupted.".into()),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn on_inbox_delivered(&mut self, session_id: &str) {
+        let now = crate::now_ms() as i64;
+        if self.tasks.mark_delivered(session_id, now) {
+            self.tasks.save();
+            self.emit_scheduler_state();
+        }
+        if self
+            .goals
+            .get(session_id)
+            .is_some_and(|goal| goal.status == GoalStatus::Armed)
+        {
+            self.apply_goal_event(
+                session_id,
+                GoalEvent::PromptSent {
+                    continuation: false,
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn on_permission_asked(&mut self, session_id: &str, action: &str) {
+        if self
+            .goals
+            .get(session_id)
+            .is_some_and(|goal| goal.status.is_running())
+        {
+            self.apply_goal_event(session_id, GoalEvent::PermissionAsked(action.to_string()))
+                .await;
         }
     }
 
@@ -3984,7 +4857,7 @@ impl Inner {
                 let Some(session) = session.or_else(|| self.active.clone()) else {
                     return Err("no session is open".into());
                 };
-                self.send_prompt(&client, &session, &text, &[], "steer")
+                self.send_prompt(&client, &session, &text, &[], "steer", false)
                     .await;
                 Ok(json!({}))
             }
@@ -4045,7 +4918,7 @@ impl Inner {
                     if let (Some(client), Some(session)) =
                         (self.client.clone(), self.active.clone())
                     {
-                        self.send_prompt(&client, &session, &text, &[], "steer")
+                        self.send_prompt(&client, &session, &text, &[], "steer", false)
                             .await;
                     }
                 } else {
@@ -4057,7 +4930,7 @@ impl Inner {
                     if let (Some(client), Some(session)) =
                         (self.client.clone(), self.active.clone())
                     {
-                        self.send_prompt(&client, &session, &text, &[], "steer")
+                        self.send_prompt(&client, &session, &text, &[], "steer", false)
                             .await;
                     }
                 } else {
@@ -4083,7 +4956,7 @@ impl Inner {
             }
             HostEffect::Answer { text } => {
                 if let (Some(client), Some(session)) = (self.client.clone(), self.active.clone()) {
-                    self.send_prompt(&client, &session, &text, &[], "steer")
+                    self.send_prompt(&client, &session, &text, &[], "steer", false)
                         .await;
                 }
             }
@@ -4135,6 +5008,7 @@ impl Inner {
         Some(path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_prompt(
         &mut self,
         client: &Client,
@@ -4142,6 +5016,7 @@ impl Inner {
         text: &str,
         files: &[rchamber_api::PromptFile],
         delivery: &str,
+        goal_continuation: bool,
     ) {
         let expanded = self.expand_snippets(text, client);
         let active = self.extensions.active();
@@ -4203,6 +5078,12 @@ impl Inner {
                 self.emit(BackendEvent::PromptQueued {
                     session_id: session_id.to_string(),
                 });
+                // A queued prompt has not started its turn yet: leave an
+                // armed goal armed so the running turn's end cannot trigger
+                // the evaluator before the queued message is delivered.
+                if goal_continuation || delivery != "queue" {
+                    self.goal_prompt_sent(session_id, goal_continuation);
+                }
                 tokio::time::sleep(Duration::from_millis(140)).await;
                 self.refresh_messages(client, session_id).await;
                 self.refresh_inbox(client, session_id).await;
@@ -4456,6 +5337,30 @@ impl Inner {
         }
         let event = live::read(&raw);
         match &event {
+            LiveEvent::SessionDeleted { session_id } => self.drop_goal(session_id),
+            LiveEvent::InboxDelivered { session_id } => self.on_inbox_delivered(session_id).await,
+            LiveEvent::Execution {
+                session_id,
+                state,
+                error,
+            } => {
+                let message = error.as_ref().map(|error| {
+                    if error.message.trim().is_empty() {
+                        error.kind.clone()
+                    } else {
+                        error.message.clone()
+                    }
+                });
+                self.on_execution_event(session_id, state, message.as_deref())
+                    .await;
+            }
+            LiveEvent::PermissionAsked(request) => {
+                self.on_permission_asked(&request.session_id, &request.action)
+                    .await;
+            }
+            _ => {}
+        }
+        match &event {
             LiveEvent::TransportConnected => {
                 self.emit(BackendEvent::Connection(Connection::Ready));
                 self.schedule_sessions();
@@ -4702,7 +5607,10 @@ impl Inner {
             let has_providers = matches!(&providers, Ok(list) if !list.is_empty());
             if (has_models && has_providers) || Instant::now() >= deadline {
                 match models {
-                    Ok(models) => self.emit(BackendEvent::Models(models)),
+                    Ok(models) => {
+                        self.models = models.clone();
+                        self.emit(BackendEvent::Models(models));
+                    }
                     Err(err) => self.error("Could not load models", err),
                 }
                 match providers {
@@ -4722,7 +5630,10 @@ impl Inner {
     async fn refresh_catalog(&mut self, client: &Client) {
         let (models, providers) = fetch_catalog(client).await;
         match models {
-            Ok(models) => self.emit(BackendEvent::Models(models)),
+            Ok(models) => {
+                self.models = models.clone();
+                self.emit(BackendEvent::Models(models));
+            }
             Err(err) => self.error("Could not load models", err),
         }
         match providers {
@@ -6872,7 +7783,132 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::RunsFused { .. } => "runs-fused",
         BackendEvent::SessionAnswerLoaded { .. } => "session-answer-loaded",
         BackendEvent::WalkthroughLoaded { .. } => "walkthrough-loaded",
+        BackendEvent::ScheduledTasks { .. } => "scheduled-tasks",
+        BackendEvent::Goals(_) => "goals",
     }
+}
+
+/// Builds a compact user/assistant transcript for the goal evaluator.
+fn eval_transcript(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        match message {
+            Message::User(user) => {
+                let text = user.text.trim();
+                if !text.is_empty() {
+                    out.push_str("User: ");
+                    out.push_str(text);
+                    out.push_str("\n\n");
+                }
+            }
+            Message::Assistant(assistant) => {
+                let text = rchamber_api::models::text_from_parts(&assistant.content);
+                let text = text.trim();
+                if !text.is_empty() {
+                    out.push_str("Assistant: ");
+                    out.push_str(text);
+                    out.push_str("\n\n");
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns the reference when it names an enabled catalog model.
+fn resolve_enabled(
+    reference: &rchamber_api::models::ModelRef,
+    enabled: &[&Model],
+) -> Option<rchamber_api::models::ModelRef> {
+    enabled
+        .iter()
+        .find(|model| model.provider_id == reference.provider_id && model.id == reference.id)
+        .map(|_| reference.clone())
+}
+
+/// Runs one evaluator request. Never called unless a goal was armed by the
+/// user or a scheduled task with "Run as goal".
+async fn run_goal_evaluation(
+    client: &Client,
+    session_id: &str,
+    goal: &Goal,
+    epoch: u64,
+    models: &[Model],
+    housekeeping: Option<&rchamber_api::models::ModelRef>,
+) -> GoalEvalResult {
+    let mut result = GoalEvalResult {
+        session_id: session_id.to_string(),
+        epoch,
+        verdict: goals::EvalVerdict::Error("The evaluator did not run.".into()),
+        used_tokens: goal.used_tokens,
+        model_label: None,
+    };
+    let session = match client.get_session(session_id).await {
+        Ok(session) => session,
+        Err(error) => {
+            result.verdict =
+                goals::EvalVerdict::Error(format!("Could not read the session: {error}"));
+            return result;
+        }
+    };
+    let used = session.tokens.total().round().max(0.0) as u64;
+    result.used_tokens = used;
+    let messages = match client.list_messages(session_id, 40).await {
+        Ok(messages) => messages,
+        Err(error) => {
+            result.verdict =
+                goals::EvalVerdict::Error(format!("Could not read the transcript: {error}"));
+            return result;
+        }
+    };
+    let transcript = eval_transcript(&messages);
+    let enabled: Vec<&Model> = models.iter().filter(|model| model.enabled).collect();
+    let chosen = goal
+        .eval_model
+        .as_ref()
+        .and_then(|reference| resolve_enabled(reference, &enabled))
+        .or_else(|| housekeeping.and_then(|reference| resolve_enabled(reference, &enabled)))
+        .or_else(|| {
+            session
+                .model
+                .as_ref()
+                .and_then(|reference| resolve_enabled(reference, &enabled))
+        })
+        .or_else(|| {
+            enabled.first().map(|model| rchamber_api::models::ModelRef {
+                id: model.id.clone(),
+                provider_id: model.provider_id.clone(),
+                variant: model.variants.last().map(|variant| variant.id.clone()),
+            })
+        });
+    let Some(model) = chosen else {
+        result.verdict = goals::EvalVerdict::Error(
+            "No model is enabled for the goal evaluator. Enable a model or pick an evaluator model."
+                .into(),
+        );
+        return result;
+    };
+    result.model_label = Some(model.key());
+    let directory = session
+        .directory()
+        .map(str::to_string)
+        .unwrap_or_else(|| ".".to_string());
+    let prompt = goals::evaluation_prompt(
+        &goal.objective,
+        &transcript,
+        goal.turns,
+        used,
+        goal.token_budget,
+    );
+    let request = crate::oneshot::OneshotRequest::new(directory, prompt)
+        .with_model(Some(model))
+        .with_timeout(Duration::from_secs(90));
+    result.verdict = match crate::oneshot::complete_once(client, &request).await {
+        Ok(reply) => goals::parse_evaluation(&reply),
+        Err(error) => goals::EvalVerdict::Error(error),
+    };
+    result
 }
 
 impl Drop for Inner {

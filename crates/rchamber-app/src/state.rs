@@ -674,6 +674,22 @@ pub struct AppModel {
     pub search_status: SearchIndexStatus,
     /// Latest palette message-search response.
     pub message_search: MessageSearchState,
+    /// Scheduled tasks, run history and loop approvals from the backend.
+    pub scheduled: ScheduledState,
+    /// Session goals keyed by session id.
+    pub goals: BTreeMap<String, crate::goals::Goal>,
+}
+
+/// UI copy of the backend scheduler store.
+#[derive(Clone, Debug, Default)]
+pub struct ScheduledState {
+    pub tasks: Vec<crate::scheduled::ScheduledTask>,
+    pub runs: Vec<crate::scheduled::ScheduledRun>,
+    pub loops: Vec<crate::scheduled::LoopApproval>,
+    /// True when this window holds the scheduler lease.
+    pub leader: bool,
+    /// True after the first snapshot arrived from the backend.
+    pub loaded: bool,
 }
 
 impl Default for AppModel {
@@ -728,6 +744,8 @@ impl Default for AppModel {
             capability_prompts: Vec::new(),
             search_status: SearchIndexStatus::default(),
             message_search: MessageSearchState::default(),
+            scheduled: ScheduledState::default(),
+            goals: BTreeMap::new(),
         }
     }
 }
@@ -950,6 +968,21 @@ impl AppModel {
                 active,
             } => {
                 self.connections.replace_entries(connections, active);
+            }
+            BackendEvent::ScheduledTasks {
+                tasks,
+                runs,
+                loops,
+                leader,
+            } => {
+                self.scheduled.tasks = tasks;
+                self.scheduled.runs = runs;
+                self.scheduled.loops = loops;
+                self.scheduled.leader = leader;
+                self.scheduled.loaded = true;
+            }
+            BackendEvent::Goals(goals) => {
+                self.goals = goals;
             }
             BackendEvent::WorkspaceChanged(directory) => {
                 self.save_draft();

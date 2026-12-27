@@ -7,9 +7,12 @@ pub mod extensions;
 pub mod files;
 pub mod format;
 pub mod github;
+pub mod goals;
 pub mod live;
 pub mod multirun;
 pub mod oneshot;
+pub mod scheduled;
+pub mod scheduler;
 pub mod search;
 pub mod snippets;
 pub mod state;
@@ -51,7 +54,7 @@ pub use search::{
 };
 pub use state::{
     AppModel, BinaryCheckState, BootState, Chat, CommitDraftView, GitBlob, GitBranchView,
-    GitHubView, GitView, PendingPermission, ProbeState, Startup, Toast, now_ms,
+    GitHubView, GitView, PendingPermission, ProbeState, ScheduledState, Startup, Toast, now_ms,
 };
 pub use walkthrough::{
     StoredWalkthrough, Walkthrough, WalkthroughError, WalkthroughPayload, WalkthroughSource,

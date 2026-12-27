@@ -799,6 +799,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             .insert_temp(Id::unique(("composer-dock", &key)), dock)
     });
 
+    crate::goals::strip(ui, app, session_id.as_deref(), home, &p, &mut actions);
+
     let mut caret_anchor: Option<CaretAnchor> = None;
     let mut editor_height = 0.0;
     let frame = egui::Frame::new()
@@ -1722,6 +1724,13 @@ fn composer_footer(
                         .clicked()
                     {
                         crate::runs::open_launch(app);
+                    }
+                    if !home
+                        && footer_chip(ui, p, "Goal", Some(Icon::Spark))
+                            .on_hover_text("Set a session goal with a token budget and evaluator")
+                            .clicked()
+                    {
+                        crate::goals::open_dialog(app);
                     }
                     if footer_chip(ui, p, "@ Files", None).clicked() {
                         insert_text_at_caret(ui.ctx(), text_id, draft, "@");

@@ -254,6 +254,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .auto_shrink([false, false])
         .max_height(body_height)
         .show(ui, |ui| {
+            crate::schedule::sidebar_entry(ui, app, &p);
             if quiz.is_empty() && !run_groups.is_empty() {
                 caption(ui, &p, "Parallel runs");
                 for group in &run_groups {
@@ -691,6 +692,17 @@ fn header(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             Stroke::new(theme::BORDER, p.border),
         );
         let mut right = rect.right() - HEADER_PAD_X;
+        let scheduled = header_action(
+            ui,
+            p,
+            rect.center().y,
+            &mut right,
+            Icon::CalendarClock,
+            "scheduled-tasks",
+        );
+        if scheduled.on_hover_text("Scheduled tasks").clicked() {
+            crate::schedule::open_list(app);
+        }
         let plus = header_action(
             ui,
             p,
