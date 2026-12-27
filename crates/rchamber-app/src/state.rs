@@ -3352,6 +3352,7 @@ mod tests {
             copied: false,
             mode_change: false,
             submodule: false,
+            submodule_pointer: None,
             line_stageable: true,
         }
     }
@@ -3828,6 +3829,7 @@ mod tests {
                     copied: false,
                     mode_change: false,
                     submodule: false,
+                    submodule_pointer: None,
                     line_stageable: false,
                 }],
                 truncated: false,

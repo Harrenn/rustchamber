@@ -1396,7 +1396,12 @@ fn local_ui(
     ui.add_space(12.0);
 
     if !state.local.binary_initialized {
-        state.local.binary_input = app.settings.opencode_binary.clone().unwrap_or_default();
+        state.local.binary_input = app
+            .policy
+            .opencode_binary
+            .clone()
+            .or_else(|| app.settings.opencode_binary.clone())
+            .unwrap_or_default();
         state.local.binary_initialized = true;
     }
     collapsible_header(
@@ -1408,58 +1413,80 @@ fn local_ui(
     );
     if state.local.binary_open {
         ui.add_space(4.0);
-        let field_id = Id::unique("first-run/local/binary-field");
-        let response = widgets::text_field(
-            ui,
-            &mut state.local.binary_input,
-            "Path to the opencode binary",
-            p,
-            field_id,
-        );
-        if response.changed() {
-            state.local.apply_error = None;
-        }
-        ui.add_space(4.0);
-        body_text(ui, p, COPY_LOCAL_APPLY_HELPER, false);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if widgets::button(
+        if let Some(pinned) = app.policy.opencode_binary.clone() {
+            state.local.binary_input = pinned.clone();
+            let field_id = Id::unique("first-run/local/binary-field");
+            widgets::text_field_ex(
                 ui,
-                "Pick…",
-                Some(Icon::FolderOpen),
-                widgets::ButtonVariant::Outline,
-                widgets::ButtonSize::Md,
+                &mut state.local.binary_input,
+                "Pinned by managed policy",
+                false,
+                false,
                 p,
-            )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_file()
-            {
-                state.local.binary_input = path.to_string_lossy().to_string();
+                field_id,
+            );
+            ui.add_space(4.0);
+            body_text(
+                ui,
+                p,
+                "Your organization pins the OpenCode binary. The custom binary picker is read-only.",
+                false,
+            );
+            alert_line(ui, p, &format!("Pinned binary: {pinned}"));
+        } else {
+            let field_id = Id::unique("first-run/local/binary-field");
+            let response = widgets::text_field(
+                ui,
+                &mut state.local.binary_input,
+                "Path to the opencode binary",
+                p,
+                field_id,
+            );
+            if response.changed() {
                 state.local.apply_error = None;
             }
-            let can_apply =
-                !state.local.binary_input.trim().is_empty() && !state.local.apply_pending;
-            if widgets::button_ex(
-                ui,
-                if state.local.apply_pending {
-                    "Applying…"
-                } else {
-                    "Apply"
-                },
-                Some(Icon::Check),
-                widgets::ButtonVariant::Primary,
-                widgets::ButtonSize::Md,
-                can_apply,
-                p,
-            )
-            .clicked()
-            {
-                *pending = PendingAction::ApplyBinary;
-            }
-        });
-        if let Some(error) = &state.local.apply_error {
+            ui.add_space(4.0);
+            body_text(ui, p, COPY_LOCAL_APPLY_HELPER, false);
             ui.add_space(6.0);
-            alert_line(ui, p, error);
+            ui.horizontal(|ui| {
+                if widgets::button(
+                    ui,
+                    "Pick…",
+                    Some(Icon::FolderOpen),
+                    widgets::ButtonVariant::Outline,
+                    widgets::ButtonSize::Md,
+                    p,
+                )
+                .clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                {
+                    state.local.binary_input = path.to_string_lossy().to_string();
+                    state.local.apply_error = None;
+                }
+                let can_apply =
+                    !state.local.binary_input.trim().is_empty() && !state.local.apply_pending;
+                if widgets::button_ex(
+                    ui,
+                    if state.local.apply_pending {
+                        "Applying…"
+                    } else {
+                        "Apply"
+                    },
+                    Some(Icon::Check),
+                    widgets::ButtonVariant::Primary,
+                    widgets::ButtonSize::Md,
+                    can_apply,
+                    p,
+                )
+                .clicked()
+                {
+                    *pending = PendingAction::ApplyBinary;
+                }
+            });
+            if let Some(error) = &state.local.apply_error {
+                ui.add_space(6.0);
+                alert_line(ui, p, error);
+            }
         }
     }
     ui.add_space(8.0);

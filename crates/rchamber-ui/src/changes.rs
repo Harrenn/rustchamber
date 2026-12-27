@@ -25,6 +25,7 @@ use crate::icons::{self, Icon};
 use crate::surfaces;
 use crate::theme::{self, Palette};
 use crate::widgets;
+use crate::xlsx_diff;
 
 const GATE_LINES: usize = 500;
 const PAGE_LINES: usize = 400;
@@ -3041,6 +3042,19 @@ fn file_block(
 
     let additions = entry.additions();
     let deletions = entry.deletions();
+    if let Some((side, native)) = entry.native_diff() {
+        if native.submodule {
+            submodule_diff_view(ui, p, native, depth);
+            ui.add_space(2.0);
+            return;
+        }
+        if xlsx_diff::is_workbook_path(path)
+            && workbook_diff_section(ui, p, diff, native, side, &key, depth)
+        {
+            ui.add_space(2.0);
+            return;
+        }
+    }
     if let Some((side, native)) = entry.native_diff()
         && (native.binary || diff_media::patch_is_binary(&native.patch))
     {
@@ -3690,6 +3704,281 @@ fn notebook_section(
     });
     ui.add_space(2.0);
     true
+}
+
+enum BlobBytes<'a> {
+    Ready(Option<&'a [u8]>),
+    Loading,
+    Failed(&'a str),
+}
+
+fn read_blob_bytes<'a>(diff: &'a DiffCtx, spec: Option<&str>) -> BlobBytes<'a> {
+    let Some(spec) = spec else {
+        return BlobBytes::Ready(None);
+    };
+    match diff.blobs.get(spec) {
+        Some(GitBlob::Ready(bytes)) => BlobBytes::Ready(Some(bytes.as_slice())),
+        Some(GitBlob::Failed(message)) => BlobBytes::Failed(message.as_str()),
+        _ => BlobBytes::Loading,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workbook_diff_section(
+    ui: &mut Ui,
+    p: &Palette,
+    diff: &mut DiffCtx,
+    native: &NativeFileDiff,
+    side: Option<Side>,
+    key: &str,
+    depth: usize,
+) -> bool {
+    let (before, after) = blob_specs(diff, side, native);
+    for spec in [&before, &after].into_iter().flatten() {
+        ensure_blob(diff, spec);
+    }
+    let raw_id = Id::unique(("diff-workbook-raw", key, diff.workspace));
+    let mut show_raw = ui
+        .memory(|m| m.data.get_temp::<bool>(raw_id))
+        .unwrap_or(false);
+    let before_ref = before.as_deref();
+    let after_ref = after.as_deref();
+    let diff_ref: &DiffCtx = diff;
+    let old_state = read_blob_bytes(diff_ref, before_ref);
+    let new_state = read_blob_bytes(diff_ref, after_ref);
+    let failure = match (&old_state, &new_state) {
+        (BlobBytes::Failed(message), _) | (_, BlobBytes::Failed(message)) => Some(*message),
+        _ => None,
+    };
+    if let Some(message) = failure {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            indent_depth(ui, depth);
+            ui.label(
+                RichText::new(format!(
+                    "Workbook preview unavailable ({message}). Showing the raw diff instead."
+                ))
+                .font(theme::font(12.0))
+                .color(p.warning_text),
+            );
+        });
+        ui.add_space(2.0);
+        return false;
+    }
+    let (BlobBytes::Ready(old), BlobBytes::Ready(new)) = (&old_state, &new_state) else {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            indent_depth(ui, depth);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            widgets::paint_spinner(ui, rect.center(), 12.0, p.primary);
+            ui.label(
+                RichText::new("Loading workbook cells…")
+                    .font(theme::font(12.0))
+                    .color(p.fg_muted),
+            );
+        });
+        ui.add_space(2.0);
+        return true;
+    };
+    match xlsx_diff::diff_workbooks(*old, *new) {
+        Ok(workbook) => {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                indent_depth(ui, depth);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 4.0).max(160.0));
+                    xlsx_diff::workbook_diff_view(ui, p, &workbook);
+                });
+            });
+            ui.horizontal(|ui| {
+                indent_depth(ui, depth);
+                let label = if show_raw {
+                    "Hide raw diff"
+                } else {
+                    "Show raw diff"
+                };
+                if widgets::button_ex(
+                    ui,
+                    label,
+                    Some(Icon::Diff),
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    p,
+                )
+                .clicked()
+                {
+                    show_raw = !show_raw;
+                    ui.memory_mut(|m| m.data.insert_temp(raw_id, show_raw));
+                }
+            });
+            ui.add_space(4.0);
+            show_raw
+        }
+        Err(message) => {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                indent_depth(ui, depth);
+                ui.label(
+                    RichText::new(format!(
+                        "Workbook preview unavailable ({message}). Showing the raw diff instead."
+                    ))
+                    .font(theme::font(12.0))
+                    .color(p.warning_text),
+                );
+            });
+            ui.add_space(2.0);
+            false
+        }
+    }
+}
+
+fn submodule_diff_view(ui: &mut Ui, p: &Palette, native: &NativeFileDiff, depth: usize) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        indent_depth(ui, depth);
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 4.0).max(180.0));
+            egui::Frame::new()
+                .fill(p.card)
+                .stroke(Stroke::new(theme::HAIRLINE, p.border))
+                .corner_radius(CornerRadius::same(theme::radius::MD))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 24.0).max(160.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Submodule pointer")
+                                .font(theme::font_semibold(13.0))
+                                .color(p.fg),
+                        );
+                        let (label, color) = match (
+                            native
+                                .submodule_pointer
+                                .as_ref()
+                                .and_then(|pointer| pointer.old_sha.as_ref()),
+                            native
+                                .submodule_pointer
+                                .as_ref()
+                                .and_then(|pointer| pointer.new_sha.as_ref()),
+                        ) {
+                            (None, Some(_)) => ("Added", p.green),
+                            (Some(_), None) => ("Removed", p.red),
+                            _ => ("Changed", p.coral),
+                        };
+                        ui.label(
+                            RichText::new(format!("{label} · {}", native.status))
+                                .font(theme::font_medium(11.5))
+                                .color(color),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let pointer = native.submodule_pointer.as_ref();
+                    let old_sha = pointer.and_then(|pointer| pointer.old_sha.clone());
+                    let new_sha = pointer.and_then(|pointer| pointer.new_sha.clone());
+                    let old_label = match &old_sha {
+                        Some(sha) => format!(
+                            "before {} {}",
+                            rchamber_git::short_sha(sha),
+                            native.old_path.as_deref().unwrap_or(&native.file)
+                        ),
+                        None => "before (none)".to_string(),
+                    };
+                    let new_label = match &new_sha {
+                        Some(sha) => format!("after {} {}", rchamber_git::short_sha(sha), native.file),
+                        None => "after (none)".to_string(),
+                    };
+                    ui.label(
+                        RichText::new(format!("{old_label} → {new_label}"))
+                            .font(theme::font_mono(11.5))
+                            .color(p.fg),
+                    );
+                    let describe = |sha: &Option<String>, subject: Option<&str>| match sha {
+                        Some(sha) => match subject {
+                            Some(subject) if !subject.is_empty() => {
+                                format!("{} — {subject}", rchamber_git::short_sha(sha))
+                            }
+                            _ => format!(
+                                "{} — commit subject unavailable locally",
+                                rchamber_git::short_sha(sha)
+                            ),
+                        },
+                        None => "no commit".to_string(),
+                    };
+                    ui.add_space(4.0);
+                    if old_sha.is_some() || new_sha.is_some() {
+                        ui.label(
+                            RichText::new(format!(
+                                "From: {}",
+                                describe(
+                                    &old_sha,
+                                    pointer.and_then(|pointer| pointer.old_subject.as_deref())
+                                )
+                            ))
+                            .font(theme::font(12.0))
+                            .color(p.fg_muted),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "To: {}",
+                                describe(
+                                    &new_sha,
+                                    pointer.and_then(|pointer| pointer.new_subject.as_deref())
+                                )
+                            ))
+                            .font(theme::font(12.0))
+                            .color(p.fg_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Submodule commit ids are not available in this diff.")
+                                .font(theme::font(12.0))
+                                .color(p.fg_muted),
+                        );
+                    }
+                    if pointer.is_some_and(|pointer| pointer.dirty) {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "The checked-out submodule also has uncommitted changes (dirty).",
+                            )
+                            .font(theme::font(11.5))
+                            .color(p.warning_text),
+                        );
+                    }
+                    let missing_subject = pointer.is_some_and(|pointer| {
+                        (pointer.old_sha.is_some()
+                            && pointer
+                                .old_subject
+                                .as_deref()
+                                .is_none_or(str::is_empty))
+                            || (pointer.new_sha.is_some()
+                                && pointer
+                                    .new_subject
+                                    .as_deref()
+                                    .is_none_or(str::is_empty))
+                    });
+                    if missing_subject {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Commit subjects are read from local git history only. A commit that has not been fetched or a submodule that is not initialized stays as a short SHA; remote and SSH workspaces do not fetch submodule history.",
+                            )
+                            .font(theme::font(11.5))
+                            .color(p.fg_faint),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Submodule pointer changes are staged or unstaged as a whole file from the header; line-by-line staging is unavailable.",
+                        )
+                        .font(theme::font(11.5))
+                        .color(p.fg_faint),
+                    );
+                });
+        });
+    });
 }
 
 fn indent_depth(ui: &mut Ui, depth: usize) {
@@ -6110,6 +6399,7 @@ mod tests {
             copied: false,
             mode_change: false,
             submodule: false,
+            submodule_pointer: None,
             line_stageable: !binary,
         }
     }

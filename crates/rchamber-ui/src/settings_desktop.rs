@@ -405,7 +405,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             muted(
                 ui,
                 p,
-                "Supported links are rchamber://session/<id> and rchamber://extensions/install?path=<folder> or ?url=<https-url>. Extension links always open a review dialog before anything runs. RustChamber never changes the OS scheme registration from this page.",
+                "Supported links are rchamber://session/<id>, rchamber://extensions/install?path=<folder> or ?url=<https-url>, and rchamber://connect?url=<https-url>[&label=<name>][&token=<secret>]. Extension links always open a review dialog before anything runs. Connect links probe the server and show a confirmation sheet listing the origin and whether a token is present; they never auto-connect and only save on confirm. RustChamber never changes the OS scheme registration from this page.",
             );
         });
 

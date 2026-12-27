@@ -56,4 +56,5 @@ pub mod update;
 pub mod walkthrough;
 pub mod widgets;
 pub mod worktrees;
+pub mod xlsx_diff;
 pub use app::RustChamber;

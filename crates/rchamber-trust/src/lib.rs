@@ -7,6 +7,7 @@ mod atomic;
 pub mod audit;
 pub mod grants;
 pub mod origin;
+pub mod policy;
 pub mod sealed;
 pub mod secrets;
 
@@ -23,6 +24,7 @@ pub use origin::{
     NETWORK_PREFIX, canonical_capability, canonical_network_capability, canonical_network_origin,
     canonical_origin, is_network_capability,
 };
+pub use policy::{POLICY_BYTES_LIMIT, POLICY_ENV, Policy};
 pub use sealed::{
     Aad, Cipher, ENVELOPE_FORMAT, ENVELOPE_VERSION, Envelope, KEY_LEN, KdfKind, KdfParams,
     MASTER_KEY_ACCOUNT, MasterKey, NONCE_LEN, ProtectionStatus, SALT_LEN, SealError, derive_key,

@@ -180,6 +180,7 @@ fn validate_request(request: &Request) -> Result<(), FrameError> {
             }
             if rchamber_ext::parse_install_link(value).is_none()
                 && rchamber_ext::parse_session_link(value).is_none()
+                && rchamber_ext::parse_connect_link(value).is_err()
             {
                 return Err(FrameError::InvalidValue);
             }

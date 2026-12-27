@@ -1042,3 +1042,83 @@ fn branch_base_info_prefers_the_upstream_and_lists_local_branches() {
     assert!(crate::branch_diff(root, "   ").is_err());
     assert!(crate::branch_diff(root, "missing-base").is_err());
 }
+
+#[test]
+fn submodule_pointer_reports_from_to_sha_and_local_subjects() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "core.autocrlf", "false"]);
+    write(&sub, "lib.txt", "one\n");
+    commit_all(&sub, "sub first");
+    let first = git(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&sub, "lib.txt", "two\n");
+    commit_all(&sub, "sub second");
+    let second = git(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let super_dir = root.path().join("super");
+    std::fs::create_dir_all(&super_dir).unwrap();
+    git(&super_dir, &["init", "-q"]);
+    git(&super_dir, &["config", "user.email", "test@example.com"]);
+    git(&super_dir, &["config", "user.name", "Test"]);
+    git(&super_dir, &["config", "core.autocrlf", "false"]);
+    write(&super_dir, "readme.md", "root\n");
+    commit_all(&super_dir, "root initial");
+    let sub_arg = sub.to_string_lossy().to_string();
+    git(
+        &super_dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_arg,
+            "libs/sub",
+        ],
+    );
+    commit_all(&super_dir, "add submodule");
+    // `submodule add` checks out the sub repository's HEAD (the second
+    // commit); move the submodule back to the first commit so the superproject
+    // records a pointer change.
+    let submodule_dir = super_dir.join("libs").join("sub");
+    git(&submodule_dir, &["checkout", "-q", &first]);
+
+    let diff = worktree_diff(&super_dir, None).unwrap();
+    let entry = diff
+        .files
+        .iter()
+        .find(|file| file.file == "libs/sub")
+        .expect("submodule entry present");
+    assert!(entry.submodule);
+    let pointer = entry.submodule_pointer.as_ref().expect("pointer summary");
+    assert_eq!(pointer.old_sha.as_deref(), Some(second.as_str()));
+    assert_eq!(pointer.new_sha.as_deref(), Some(first.as_str()));
+    assert_eq!(pointer.old_subject.as_deref(), Some("sub second"));
+    assert_eq!(pointer.new_subject.as_deref(), Some("sub first"));
+    assert_eq!(pointer.short_old().unwrap(), second[..7]);
+    assert_eq!(pointer.short_new().unwrap(), first[..7]);
+
+    git(&super_dir, &["add", "libs/sub"]);
+    let staged = cached_diff(&super_dir, None).unwrap();
+    let staged_entry = staged
+        .files
+        .iter()
+        .find(|file| file.file == "libs/sub")
+        .expect("staged submodule entry");
+    let staged_pointer = staged_entry.submodule_pointer.as_ref().unwrap();
+    assert_eq!(staged_pointer.old_subject.as_deref(), Some("sub second"));
+    assert_eq!(staged_pointer.new_subject.as_deref(), Some("sub first"));
+
+    let parsed = crate::parse_submodule_pointer(
+        "-Subproject commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n+Subproject commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dirty\n",
+    )
+    .unwrap();
+    assert!(parsed.dirty);
+    assert_eq!(parsed.short_old().as_deref(), Some("aaaaaaa"));
+    assert_eq!(parsed.short_new().as_deref(), Some("bbbbbbb"));
+    assert!(crate::parse_submodule_pointer("+regular line\n").is_none());
+}

@@ -2011,6 +2011,37 @@ fn commit_appearance(app: &mut RustChamber, ctx: &egui::Context) {
     app.settings.save();
 }
 
+fn import_theme_from_file(app: &mut RustChamber, ctx: &egui::Context) -> Result<(), String> {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Color theme", &["json", "jsonc"])
+        .pick_file()
+    else {
+        return Ok(());
+    };
+    let mut file = std::fs::File::open(&path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    file.by_ref()
+        .take((theme_store::MAX_IMPORTED_THEME_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("theme.json");
+    let imported = theme_store::import_vscode_theme(file_name, &bytes)?;
+    app.settings.appearance.dark_theme = imported.dark_id.clone();
+    app.settings.appearance.light_theme = imported.light_id.clone();
+    app.ui.theme_import_error = None;
+    app.ui.theme_import_notice = Some(format!(
+        "Imported \"{}\" and selected its dark and light themes.",
+        imported.name
+    ));
+    commit_appearance(app, ctx);
+    Ok(())
+}
+
 fn brightness_control(ui: &mut Ui, value: &mut f32, p: &Palette) -> egui::Response {
     let width = ui.available_width();
     let (rect, _) =
@@ -2129,6 +2160,48 @@ fn appearance(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         }
         if theme_changed {
             commit_appearance(app, ui.ctx());
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if widgets::button_ex(
+                ui,
+                "Import theme…",
+                Some(Icon::Download),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Sm,
+                true,
+                p,
+            )
+            .clicked()
+                && let Err(error) = import_theme_from_file(app, ui.ctx())
+            {
+                app.ui.theme_import_error = Some(error);
+                app.ui.theme_import_notice = None;
+            }
+            ui.label(
+                RichText::new(
+                    "VS Code-style .json/.jsonc color theme; saved as a light/dark pair.",
+                )
+                .font(theme::font(theme::TEXT_MICRO))
+                .color(p.fg_faint),
+            );
+        });
+        if let Some(error) = &app.ui.theme_import_error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(error)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.error_text),
+            );
+        }
+        if let Some(notice) = &app.ui.theme_import_notice {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(notice)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.success_text),
+            );
         }
     });
 
@@ -3748,6 +3821,8 @@ fn quick_links(ui: &mut Ui, p: &Palette) {
 
 fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     let mut dialog: Option<ConnectionKind> = None;
+    let policy_network = app.policy.network_allowed();
+    let policy_ssh = app.policy.ssh_allowed();
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.label(
@@ -3762,20 +3837,45 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 "Managed OpenCode server, saved endpoints, and remote SSH hosts.",
                 theme::font(theme::TEXT_META),
             );
+            if app.policy.is_present() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let badge = match &app.policy.organization {
+                        Some(organization) if app.policy.is_valid() => {
+                            format!("Managed by {organization}")
+                        }
+                        _ => "Managed policy active".to_string(),
+                    };
+                    widgets::tag_chip(ui, &badge, p);
+                });
+            }
         });
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if let Some(kind) = add_server_button(ui, p) {
+            if let Some(kind) = add_server_button(ui, p, policy_network, policy_ssh) {
                 dialog = Some(kind);
             }
         });
     });
     ui.add_space(PAGE_HEADER_GAP);
+    if !policy_network || !policy_ssh {
+        muted(
+            ui,
+            p,
+            if !policy_network {
+                "Managed policy disables remote endpoint and SSH connections. Saved servers are kept read-only so you can remove them."
+            } else {
+                "Managed policy disables SSH connections. Saved SSH servers are kept read-only so you can remove them."
+            },
+        );
+        ui.add_space(8.0);
+    }
 
     quick_links(ui, p);
 
     let active = app.model.connections.active_id().map(str::to_string);
     let mut action: Option<ServerAction> = None;
-    if let Some(next) = connection_card(ui, p, None, active.is_none(), &app.model.connection) {
+    if let Some(next) = connection_card(ui, p, None, active.is_none(), &app.model.connection, None)
+    {
         action = Some(next);
     }
     ui.add_space(CARD_GAP);
@@ -3787,7 +3887,8 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         } else {
             &disconnected
         };
-        if let Some(next) = connection_card(ui, p, Some(connection), is_active, state) {
+        let blocked = connection_policy_block(&app.policy, connection);
+        if let Some(next) = connection_card(ui, p, Some(connection), is_active, state, blocked) {
             action = Some(next);
         }
         ui.add_space(CARD_GAP);
@@ -3809,9 +3910,28 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     });
 
     match action {
-        Some(ServerAction::Connect(id)) => app.connect_server(id),
+        Some(ServerAction::Connect(id)) => {
+            let blocked = id
+                .as_deref()
+                .and_then(|id| app.model.connections.find(id))
+                .and_then(|connection| connection_policy_block(&app.policy, connection));
+            if let Some(reason) = blocked {
+                app.model
+                    .toast(ToastKind::Error, format!("Connection blocked: {reason}."));
+            } else {
+                app.connect_server(id);
+            }
+        }
         Some(ServerAction::Edit(id)) => {
-            if let Some(connection) = app.model.connections.find(&id).cloned() {
+            let blocked = app
+                .model
+                .connections
+                .find(&id)
+                .and_then(|connection| connection_policy_block(&app.policy, connection));
+            if let Some(reason) = blocked {
+                app.model
+                    .toast(ToastKind::Error, format!("Connection is locked: {reason}."));
+            } else if let Some(connection) = app.model.connections.find(&id).cloned() {
                 app.open_connection_dialog(ConnectionDialogState::edit(&connection));
             }
         }
@@ -3820,8 +3940,38 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         }
         None => {}
     }
-    if let Some(kind) = dialog {
+    if let Some(kind) = dialog
+        && let Some(reason) = connection_kind_policy_block(&app.policy, kind)
+    {
+        app.model
+            .toast(ToastKind::Error, format!("Connections blocked: {reason}."));
+    } else if let Some(kind) = dialog {
         app.open_connection_dialog(ConnectionDialogState::add(kind));
+    }
+}
+
+fn connection_policy_block(
+    policy: &rchamber_trust::Policy,
+    connection: &SavedConnection,
+) -> Option<&'static str> {
+    connection_kind_policy_block(policy, connection.kind)
+}
+
+fn connection_kind_policy_block(
+    policy: &rchamber_trust::Policy,
+    kind: ConnectionKind,
+) -> Option<&'static str> {
+    match kind {
+        ConnectionKind::Endpoint if !policy.network_allowed() => {
+            Some("managed policy disables remote endpoint connections")
+        }
+        ConnectionKind::Ssh if !policy.network_allowed() => {
+            Some("managed policy disables remote SSH connections")
+        }
+        ConnectionKind::Ssh if !policy.ssh_allowed() => {
+            Some("managed policy disables SSH connections")
+        }
+        _ => None,
     }
 }
 
@@ -3842,45 +3992,78 @@ enum ServerAction {
     Remove(String),
 }
 
-fn add_server_button(ui: &mut Ui, p: &Palette) -> Option<ConnectionKind> {
+fn add_server_button(
+    ui: &mut Ui,
+    p: &Palette,
+    allow_endpoint: bool,
+    allow_ssh: bool,
+) -> Option<ConnectionKind> {
     let mut chosen = None;
     ui.horizontal(|ui| {
-        let add = widgets::primary_button(ui, "Add server", Some(Icon::Plus), p);
+        let add = widgets::button_ex(
+            ui,
+            "Add server",
+            Some(Icon::Plus),
+            widgets::ButtonVariant::Primary,
+            widgets::ButtonSize::App,
+            allow_endpoint,
+            p,
+        );
+        let add = if allow_endpoint {
+            add
+        } else {
+            add.on_hover_text("Managed policy disables remote server connections.")
+        };
         let menu_id = Id::unique("settings/server/add-menu");
         let mut open: bool = ui
             .ctx()
             .data(|data| data.get_temp::<bool>(menu_id))
             .unwrap_or(false);
-        if add.clicked() {
+        if add.clicked() && allow_endpoint {
             open = !open;
         }
         let mut items = Vec::new();
-        crate::app::menu_popup(ui.ctx(), &add, menu_id, &mut open, p, 4.0, |ui, _| {
-            ui.set_width(210.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            items.push(widgets::button(
-                ui,
-                "Add server",
-                Some(Icon::Link),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Sm,
-                p,
-            ));
-            if items[0].clicked() {
-                chosen = Some(ConnectionKind::Endpoint);
-            }
-            items.push(widgets::button(
-                ui,
-                "Add SSH server",
-                Some(Icon::Terminal),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Sm,
-                p,
-            ));
-            if items[1].clicked() {
-                chosen = Some(ConnectionKind::Ssh);
-            }
-        });
+        if allow_endpoint {
+            crate::app::menu_popup(ui.ctx(), &add, menu_id, &mut open, p, 4.0, |ui, _| {
+                ui.set_width(210.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                items.push(widgets::button(
+                    ui,
+                    "Add server",
+                    Some(Icon::Link),
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Sm,
+                    p,
+                ));
+                if items[0].clicked() {
+                    chosen = Some(ConnectionKind::Endpoint);
+                }
+                if allow_ssh {
+                    items.push(widgets::button(
+                        ui,
+                        "Add SSH server",
+                        Some(Icon::Terminal),
+                        widgets::ButtonVariant::Ghost,
+                        widgets::ButtonSize::Sm,
+                        p,
+                    ));
+                    if items[1].clicked() {
+                        chosen = Some(ConnectionKind::Ssh);
+                    }
+                } else {
+                    let ssh = widgets::button_ex(
+                        ui,
+                        "Add SSH server (disabled by policy)",
+                        Some(Icon::Terminal),
+                        widgets::ButtonVariant::Ghost,
+                        widgets::ButtonSize::Sm,
+                        false,
+                        p,
+                    );
+                    items.push(ssh);
+                }
+            });
+        }
         crate::app::menu_nav_focus(ui.ctx(), menu_id, open, &items);
         if chosen.is_some() {
             open = false;
@@ -3898,6 +4081,7 @@ fn connection_card(
     connection: Option<&SavedConnection>,
     active: bool,
     state: &Connection,
+    blocked: Option<&'static str>,
 ) -> Option<ServerAction> {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), CONNECTION_CARD_HEIGHT),
@@ -3939,7 +4123,9 @@ fn connection_card(
         &theme::font_mono(theme::TEXT_MICRO),
         text_width,
     );
-    let (status, status_color) = if active {
+    let (status, status_color) = if blocked.is_some() {
+        ("Locked", p.warning_text)
+    } else if active {
         connection_state(state, p)
     } else {
         ("Inactive", p.fg_muted)
@@ -5245,6 +5431,9 @@ fn text_link(ui: &mut Ui, p: &Palette, label: &str, url: &str, icon: Icon) {
 
 fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     page_header(ui, p, "About", "Version, links, and build details.");
+    if app.policy.is_present() {
+        policy_section(ui, p, &app.policy);
+    }
     section(ui, p, "", "", None, false, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
@@ -5419,6 +5608,73 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             app.model
                 .toast(ToastKind::Success, "Diagnostics copied to the clipboard.");
         }
+    });
+}
+
+fn policy_section(ui: &mut Ui, p: &Palette, policy: &rchamber_trust::Policy) {
+    section(ui, p, "Managed policy", "", None, true, |ui| {
+        ui.horizontal(|ui| {
+            let badge = match &policy.organization {
+                Some(organization) if policy.is_valid() => format!("Managed by {organization}"),
+                _ if policy.is_valid() => "Managed policy active".into(),
+                _ => "Managed policy invalid (fail-closed)".into(),
+            };
+            widgets::tag_chip(ui, &badge, p);
+        });
+        ui.add_space(8.0);
+        if let Some(source) = &policy.source {
+            value_row(ui, p, "Policy file", &source.display().to_string());
+        }
+        if let Some(error) = &policy.error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(error)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.error_text),
+            );
+            return;
+        }
+        if let Some(allow) = policy.allow_network {
+            value_row(
+                ui,
+                p,
+                "Network connections",
+                if allow { "Allowed" } else { "Blocked" },
+            );
+        }
+        if let Some(allow) = policy.allow_ssh {
+            value_row(
+                ui,
+                p,
+                "SSH connections",
+                if allow { "Allowed" } else { "Blocked" },
+            );
+        }
+        if let Some(allow) = policy.allow_local_extensions {
+            value_row(
+                ui,
+                p,
+                "Folder/archive extensions",
+                if allow { "Allowed" } else { "Blocked" },
+            );
+        }
+        if let Some(list) = &policy.allowed_extensions {
+            let text = if list.is_empty() {
+                "No extensions allowed".to_string()
+            } else {
+                list.join(", ")
+            };
+            value_row(ui, p, "Allowed extensions", &text);
+        }
+        if let Some(binary) = &policy.opencode_binary {
+            value_row(ui, p, "Pinned OpenCode binary", binary);
+        }
+        ui.add_space(8.0);
+        muted(
+            ui,
+            p,
+            "This read-only policy file locks the matching controls. Invalid or unreadable policy files fail closed for network, SSH and extensions.",
+        );
     });
 }
 
