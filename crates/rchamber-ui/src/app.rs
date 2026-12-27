@@ -453,6 +453,8 @@ pub struct UiState {
     pub schedule: crate::schedule::ScheduleUi,
     /// Session goal dialog state.
     pub goals: crate::goals::GoalUi,
+    /// Integrations page filter, consent sheet and trust prompt state.
+    pub integrations: crate::settings_integrations::IntegrationsUi,
     /// Temporarily show the terminal panel in a worktree directory (setup or
     /// teardown commands). Cleared when the panel closes or the session changes.
     pub terminal_cwd_override: Option<String>,
@@ -2682,6 +2684,7 @@ impl eframe::App for RustChamber {
         self.rename_dialog(&ctx);
         crate::add_project::show(&ctx, self);
         settings::connection_dialogs(&ctx, self);
+        crate::settings_integrations::show_project_trust_prompt(&ctx, self);
         self.toasts(&ctx, layout.rail);
         self.sync_viewer_selection(&ctx);
 

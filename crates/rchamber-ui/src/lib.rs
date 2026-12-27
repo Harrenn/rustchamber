@@ -42,6 +42,7 @@ pub mod settings_desktop;
 pub mod settings_editor;
 pub mod settings_extensions;
 pub mod settings_git;
+pub mod settings_integrations;
 pub mod settings_transfer;
 pub mod settings_trust;
 pub mod shell_run;

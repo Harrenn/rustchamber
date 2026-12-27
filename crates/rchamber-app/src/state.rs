@@ -678,6 +678,51 @@ pub struct AppModel {
     pub scheduled: ScheduledState,
     /// Session goals keyed by session id.
     pub goals: BTreeMap<String, crate::goals::Goal>,
+    /// Project OpenCode config trust decisions and active project status.
+    pub project_trust: ProjectTrustState,
+    /// Last confirmed MCP config write result (newest wins).
+    pub mcp_result: Option<McpConfigResultView>,
+    pub mcp_result_seq: u64,
+}
+
+/// One stored project config trust decision for Settings → Trust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectTrustEntry {
+    /// Canonical project folder key.
+    pub directory: String,
+    pub decision: rchamber_trust::ProjectConfigDecision,
+}
+
+/// Trust snapshot of the active local project's OpenCode config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveProjectConfigTrust {
+    /// Canonical project folder key.
+    pub directory: String,
+    /// Config file path (existing or intended).
+    pub path: String,
+    pub status: rchamber_trust::ProjectConfigStatus,
+    /// Parse/read error for the config file, if any.
+    pub parse_error: Option<String>,
+}
+
+/// UI copy of the project config trust store.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectTrustState {
+    pub active: Option<ActiveProjectConfigTrust>,
+    pub entries: Vec<ProjectTrustEntry>,
+    pub loaded: bool,
+}
+
+/// UI copy of the last MCP config write result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpConfigResultView {
+    pub seq: u64,
+    pub request_id: u64,
+    pub operation: String,
+    pub entry_id: String,
+    pub label: String,
+    pub scope: crate::opencode_config::ConfigScope,
+    pub result: Result<crate::McpConfigOutcomeView, String>,
 }
 
 /// UI copy of the backend scheduler store.
@@ -746,6 +791,9 @@ impl Default for AppModel {
             message_search: MessageSearchState::default(),
             scheduled: ScheduledState::default(),
             goals: BTreeMap::new(),
+            project_trust: ProjectTrustState::default(),
+            mcp_result: None,
+            mcp_result_seq: 0,
         }
     }
 }
@@ -983,6 +1031,30 @@ impl AppModel {
             }
             BackendEvent::Goals(goals) => {
                 self.goals = goals;
+            }
+            BackendEvent::ProjectTrust { active, entries } => {
+                self.project_trust.active = active;
+                self.project_trust.entries = entries;
+                self.project_trust.loaded = true;
+            }
+            BackendEvent::McpConfigResult {
+                request_id,
+                operation,
+                entry_id,
+                label,
+                scope,
+                result,
+            } => {
+                self.mcp_result_seq += 1;
+                self.mcp_result = Some(McpConfigResultView {
+                    seq: self.mcp_result_seq,
+                    request_id,
+                    operation,
+                    entry_id,
+                    label,
+                    scope,
+                    result,
+                });
             }
             BackendEvent::WorkspaceChanged(directory) => {
                 self.save_draft();

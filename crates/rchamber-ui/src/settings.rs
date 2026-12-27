@@ -102,6 +102,7 @@ enum Section {
     Transfer,
     Editor,
     Git,
+    Integrations,
 }
 
 impl Section {
@@ -124,6 +125,7 @@ impl Section {
             Section::Transfer => Icon::FolderInput,
             Section::Editor => Icon::Pencil,
             Section::Git => Icon::Branch,
+            Section::Integrations => Icon::Link,
         }
     }
 }
@@ -142,6 +144,7 @@ fn nav_title(section: Section) -> &'static str {
         Section::Transfer => "Import & Export",
         Section::Editor => "Editor",
         Section::Git => "Git & GitHub",
+        Section::Integrations => "Integrations (Remote MCP)",
         _ => "",
     }
 }
@@ -173,7 +176,7 @@ pub struct Page {
     keywords: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 17] = [
+pub static PAGES: [Page; 18] = [
     Page {
         section: Section::General,
         label: "General",
@@ -479,6 +482,33 @@ pub static PAGES: [Page; 17] = [
             "remote",
         ],
     },
+    Page {
+        section: Section::Integrations,
+        label: "Integrations",
+        description: "Curated remote MCP servers and consented installs into the local OpenCode config.",
+        group: Group::OpenCode,
+        keywords: &[
+            "integrations",
+            "integration",
+            "mcp",
+            "model context protocol",
+            "remote",
+            "servers",
+            "connectors",
+            "github",
+            "linear",
+            "notion",
+            "sentry",
+            "stripe",
+            "figma",
+            "atlassian",
+            "oauth",
+            "token",
+            "install",
+            "uninstall",
+            "opencode config",
+        ],
+    },
 ];
 
 pub fn open_page(ctx: &egui::Context, index: usize) {
@@ -497,6 +527,10 @@ pub fn open_extensions(ctx: &egui::Context) {
 
 pub fn open_providers(ctx: &egui::Context) {
     set(ctx, Id::unique("settings.section"), Section::Providers);
+}
+
+pub fn open_integrations(ctx: &egui::Context) {
+    set(ctx, Id::unique("settings.section"), Section::Integrations);
 }
 
 fn current_section(ctx: &egui::Context) -> Section {
@@ -527,6 +561,7 @@ fn nav_rank(section: Section) -> u8 {
         Section::Transfer => 5,
         Section::Editor => 7,
         Section::Git => 8,
+        Section::Integrations => 11,
     }
 }
 
@@ -900,6 +935,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Transfer => crate::settings_transfer::show(ui, app, &p),
                         Section::Editor => crate::settings_editor::show(ui, app, &p),
                         Section::Git => crate::settings_git::show(ui, app, &p),
+                        Section::Integrations => crate::settings_integrations::show(ui, app, &p),
                     });
                 });
 
@@ -5504,9 +5540,14 @@ mod tests {
 
     #[test]
     fn compute_lands_after_appearance_without_shifting_extensions() {
-        assert_eq!(PAGES.len(), 17);
+        assert_eq!(PAGES.len(), 18);
         assert_eq!(PAGES[5].section, Section::Extensions);
         assert!(PAGES.iter().any(|page| page.section == Section::Compute));
+        assert!(
+            PAGES
+                .iter()
+                .any(|page| page.section == Section::Integrations)
+        );
         let order: Vec<Section> = nav_pages(Group::General)
             .iter()
             .map(|page| page.section)
@@ -5532,6 +5573,8 @@ mod tests {
             ("accessibility", Section::Accessibility),
             ("editor", Section::Editor),
             ("import", Section::Transfer),
+            ("mcp", Section::Integrations),
+            ("integrations", Section::Integrations),
         ] {
             let results = super::search_results(query);
             assert!(!results.is_empty(), "{query} returned no pages");

@@ -8,9 +8,11 @@ pub mod files;
 pub mod format;
 pub mod github;
 pub mod goals;
+pub mod integrations;
 pub mod live;
 pub mod multirun;
 pub mod oneshot;
+pub mod opencode_config;
 pub mod scheduled;
 pub mod scheduler;
 pub mod search;
@@ -23,8 +25,8 @@ pub mod worktree;
 
 pub use action::{
     Action, BackendEvent, BootConnection, BootOutcome, BootTarget, CapabilityPrompt, CliStatus,
-    Connection, ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig, LiveEvent, ToastKind,
-    TrackedProject,
+    Connection, ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig, LiveEvent,
+    McpConfigOutcomeView, ToastKind, TrackedProject,
 };
 pub use backend::{ActionSink, Backend, Wake};
 pub use commit_message::{
@@ -48,13 +50,21 @@ pub use github::{
     HttpTransport, PullStatus, ReviewComment, build_failed_checks_context,
     build_review_comments_context, parse_github_remote,
 };
+pub use integrations::{
+    Integration, IntegrationAuth, IntegrationCatalog, catalog, filter_entries, validate_catalog,
+};
+pub use opencode_config::{
+    ConfigEditOutcome, ConfigEditPlan, ConfigError, ConfigFileScan, ConfigScope, DiffKind,
+    DiffLine, EditOperation, LocalScan, McpSummary,
+};
 pub use search::{
     IndexedMessage, IndexedSession, SearchHit, SearchIndexStatus, SearchScope, SearchStore,
     default_search_path, extract_indexed_messages, snippet_around,
 };
 pub use state::{
-    AppModel, BinaryCheckState, BootState, Chat, CommitDraftView, GitBlob, GitBranchView,
-    GitHubView, GitView, PendingPermission, ProbeState, ScheduledState, Startup, Toast, now_ms,
+    ActiveProjectConfigTrust, AppModel, BinaryCheckState, BootState, Chat, CommitDraftView,
+    GitBlob, GitBranchView, GitHubView, GitView, PendingPermission, ProbeState, ProjectTrustEntry,
+    ProjectTrustState, ScheduledState, Startup, Toast, now_ms,
 };
 pub use walkthrough::{
     StoredWalkthrough, Walkthrough, WalkthroughError, WalkthroughPayload, WalkthroughSource,
