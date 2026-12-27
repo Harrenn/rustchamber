@@ -492,6 +492,8 @@ pub struct RustChamber {
     last_active_project: Option<String>,
     last_viewer_selection: Option<String>,
     pub os: crate::os_integration::State,
+    pub voice: crate::voice::VoiceRuntime,
+    pub quick_chat: crate::quick_chat::State,
 }
 
 /// Returns the action to send when the viewer selection JSON published by the
@@ -803,6 +805,8 @@ impl RustChamber {
             last_active_project: initial_workspace,
             last_viewer_selection: None,
             os,
+            voice: crate::voice::VoiceRuntime::default(),
+            quick_chat: crate::quick_chat::State::default(),
         };
         // Network Git operations that were still running when the app last
         // stopped are marked outcome_unknown so the Git panel can show the
@@ -1527,7 +1531,11 @@ impl RustChamber {
         self.ui.palette_index = 0;
     }
 
-    pub(crate) fn run_command(&mut self, command: crate::keybindings::Command) {
+    pub(crate) fn run_command(
+        &mut self,
+        ctx: &egui::Context,
+        command: crate::keybindings::Command,
+    ) {
         use crate::keybindings::Command;
         match command {
             Command::NewSession => self.begin_new_session(None),
@@ -1635,6 +1643,25 @@ impl RustChamber {
                 self.ui.show_settings = false;
                 crate::tour::open(self, true);
             }
+            Command::QuickChat => crate::quick_chat::toggle(ctx, self),
+            Command::Dictation => {
+                let key = self
+                    .model
+                    .active_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::voice::HOME_COMPOSER_KEY.to_string());
+                crate::voice::toggle_dictation(self, ctx, &key);
+            }
+            Command::StopSpeaking => {
+                if self.voice.is_speaking() {
+                    crate::voice::stop_speaking(self, ctx);
+                } else {
+                    self.model.toast(
+                        rchamber_app::ToastKind::Info,
+                        "Nothing is being read aloud.",
+                    );
+                }
+            }
         }
     }
 
@@ -1719,7 +1746,7 @@ impl RustChamber {
         }
         ctx.data_mut(|data| data.insert_temp(state_id, state));
         for command in commands {
-            self.run_command(command);
+            self.run_command(ctx, command);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && !self.ui.palette_open
@@ -1823,7 +1850,7 @@ impl RustChamber {
         }
     }
 
-    fn cycle_session(&mut self, delta: i32) {
+    pub(crate) fn cycle_session(&mut self, delta: i32) {
         let sessions: Vec<String> = self
             .model
             .sorted_sessions()
@@ -2156,6 +2183,7 @@ impl eframe::App for RustChamber {
     }
 
     fn on_exit(&mut self) {
+        crate::voice::shutdown(self);
         crate::os_integration::shutdown(self);
         self.model.save_draft();
         self.save_home_draft();
@@ -2173,6 +2201,7 @@ impl eframe::App for RustChamber {
         // RustChamber sits minimized or hidden in the tray.
         self.poll_events(ctx);
         crate::os_integration::logic(ctx, self);
+        crate::voice::logic(ctx, self);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2683,6 +2712,8 @@ impl eframe::App for RustChamber {
         crate::add_project::show(&ctx, self);
         settings::connection_dialogs(&ctx, self);
         self.toasts(&ctx, layout.rail);
+        crate::voice::overlay(&ctx, self, &p);
+        crate::quick_chat::show(&ctx, self);
         self.sync_viewer_selection(&ctx);
 
         self.frames += 1;

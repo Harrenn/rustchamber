@@ -9,6 +9,8 @@ RustChamber behaves like a native desktop app on Windows, macOS, and Linux.
 - A tray icon on Windows and macOS shows server connection, active session work, and pending permission requests from any session. Its menu opens RustChamber, starts a new session, and quits.
 - Closing the window can hide it to the tray instead of exiting.
 - A global summon shortcut (Windows and macOS) or `rchamber --summon` (Linux) shows and focuses the running window.
+- An opt-in second global shortcut (or `rchamber --quake` on Linux) drops the window from the top of the current display and hides it again, restoring its previous geometry.
+- A compact Quick Chat viewport (tray entry, palette, shortcut, or `rchamber --quick-chat`) shares the active session with the main window. Details and platform limits are in [`voice-and-quick-chat.md`](voice-and-quick-chat.md).
 - Desktop notifications report finished background turns, permission requests from any session, and lost server connections. Permission alerts offer Allow once, Deny, and Open, and keep working while the window is minimized or hidden in the tray.
 - `rchamber` accepts session and extension links, opens sessions by id, forwards work to the running instance, and can start extra windows as separate processes.
 - Settings → Desktop Integration owns every toggle, shortcut, test button, and CLI hint.
@@ -56,7 +58,7 @@ Invalid options, session ids, or links print a readable error and exit with code
 
 The first GUI process binds `127.0.0.1:0` on a background thread and writes `instance.json` into the config directory with `{pid, port, token}` atomically and `0600` on Unix.
 
-Later invocations read the file and send newline-terminated JSON frames: `{ "token": "...", "kind": "link" | "summon" | "focus", "value": "..." }`.
+Later invocations read the file and send newline-terminated JSON frames: `{ "token": "...", "kind": "link" | "summon" | "focus" | "quick-chat" | "quake", "value": "..." }`.
 
 Frame rules:
 

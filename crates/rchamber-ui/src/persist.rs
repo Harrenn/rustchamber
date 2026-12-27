@@ -49,6 +49,83 @@ impl Default for NotificationSettings {
     }
 }
 
+/// Speech-synthesis provider for read-aloud.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsProvider {
+    /// Offline OS voice (`System.Speech`, `say`, `espeak-ng`/`spd-say`).
+    #[default]
+    System,
+    /// OpenAI-compatible `/audio/speech` endpoint.
+    Http,
+}
+
+impl TtsProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System voice",
+            Self::Http => "HTTP endpoint",
+        }
+    }
+}
+
+/// Opt-in voice settings. API keys are never stored here; they live in the OS
+/// keychain through [`rchamber_app::voice`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSettings {
+    #[serde(default)]
+    pub dictation_enabled: bool,
+    #[serde(default = "default_stt_base_url")]
+    pub stt_base_url: String,
+    #[serde(default = "default_stt_model")]
+    pub stt_model: String,
+    #[serde(default)]
+    pub read_aloud_enabled: bool,
+    #[serde(default)]
+    pub tts_provider: TtsProvider,
+    #[serde(default = "default_tts_base_url")]
+    pub tts_base_url: String,
+    #[serde(default = "default_tts_model")]
+    pub tts_model: String,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+}
+
+fn default_stt_base_url() -> String {
+    rchamber_app::voice::DEFAULT_STT_BASE_URL.to_string()
+}
+
+fn default_stt_model() -> String {
+    rchamber_app::voice::DEFAULT_STT_MODEL.to_string()
+}
+
+fn default_tts_base_url() -> String {
+    rchamber_app::voice::DEFAULT_TTS_BASE_URL.to_string()
+}
+
+fn default_tts_model() -> String {
+    rchamber_app::voice::DEFAULT_TTS_MODEL.to_string()
+}
+
+fn default_tts_voice() -> String {
+    rchamber_app::voice::DEFAULT_TTS_VOICE.to_string()
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            dictation_enabled: false,
+            stt_base_url: default_stt_base_url(),
+            stt_model: default_stt_model(),
+            read_aloud_enabled: false,
+            tts_provider: TtsProvider::System,
+            tts_base_url: default_tts_base_url(),
+            tts_model: default_tts_model(),
+            tts_voice: default_tts_voice(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_theme")]
@@ -98,6 +175,18 @@ pub struct Settings {
     pub close_to_tray: bool,
     #[serde(default)]
     pub summon_hotkey: Option<String>,
+    /// Opt-in second global shortcut that drops the main window from the top
+    /// of the current display and hides it again.
+    #[serde(default)]
+    pub quake_enabled: bool,
+    #[serde(default)]
+    pub quake_hotkey: Option<String>,
+    /// Keep the compact Quick Chat viewport above other windows.
+    #[serde(default = "default_true")]
+    pub quick_chat_pinned: bool,
+    /// Opt-in dictation and read-aloud settings.
+    #[serde(default)]
+    pub voice: VoiceSettings,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
     #[serde(default)]
@@ -212,6 +301,10 @@ impl Default for Settings {
             desktop_tray: false,
             close_to_tray: false,
             summon_hotkey: None,
+            quake_enabled: false,
+            quake_hotkey: None,
+            quick_chat_pinned: true,
+            voice: VoiceSettings::default(),
             desktop_notifications: true,
             notifications: NotificationSettings::default(),
             vault_enabled: false,

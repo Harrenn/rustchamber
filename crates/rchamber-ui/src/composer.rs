@@ -631,6 +631,11 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             _ => draft,
         };
     }
+    // A finished dictation lands in the editable draft; it is never sent here.
+    let dictation_arrived = app.voice.take_transcript(&key).is_some_and(|transcript| {
+        draft = rchamber_app::voice::append_transcript(&draft, &transcript);
+        true
+    });
     let pending: Vec<rchamber_app::PendingPermission> =
         app.model.pending_asks().into_iter().cloned().collect();
     let pending_index =
@@ -974,6 +979,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             });
         }
 
+        dictation_status_row(ui, app, &p, &key);
         composer_footer(
             ui,
             app,
@@ -987,6 +993,9 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             &mut actions,
             &mut send,
         );
+        if dictation_arrived {
+            ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
+        }
     });
     let composer_rect = box_response.response.rect;
     ui.memory_mut(|memory| memory.data.insert_temp(box_rect_id, composer_rect));
@@ -1718,6 +1727,7 @@ fn composer_footer(
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
                 let compact = ui.available_width() < 560.0;
                 composer_attachment_controls(ui, app, p, key);
+                dictation_controls(ui, app, p, key);
                 if !compact {
                     if footer_chip(ui, p, "Run on several models", Some(Icon::Layers))
                         .on_hover_text("Send one prompt to several models in parallel")
@@ -2058,6 +2068,213 @@ fn permission_pill(
         ink,
     );
     response
+}
+
+/// Dictation chip in the composer footer. Hidden until dictation is enabled in
+/// Settings → Voice. Its label always says what a click will do.
+fn dictation_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
+    if !app.settings.voice.dictation_enabled {
+        return;
+    }
+    let view = app.voice.dictation_view(key);
+    let (label, icon, active, enabled, hover) = match &view {
+        crate::voice::DictationView::Idle => {
+            if crate::voice_capture::capture_supported() {
+                (
+                    "Dictate",
+                    Icon::Mic,
+                    false,
+                    true,
+                    "Dictate: start recording, then click Stop to transcribe into this draft. Nothing is sent automatically.",
+                )
+            } else {
+                (
+                    "Dictate",
+                    Icon::Mic,
+                    false,
+                    true,
+                    "Microphone capture is unavailable in this build. Click to choose an audio file to transcribe.",
+                )
+            }
+        }
+        crate::voice::DictationView::Recording { .. } => (
+            "Stop",
+            Icon::Stop,
+            true,
+            true,
+            "Stop recording and transcribe. The transcript is inserted into this draft for editing.",
+        ),
+        crate::voice::DictationView::Transcribing => (
+            "Transcribing…",
+            Icon::Clock,
+            false,
+            false,
+            "Waiting for the speech-to-text service.",
+        ),
+        crate::voice::DictationView::Error(_) => (
+            "Retry dictation",
+            Icon::Warning,
+            false,
+            true,
+            "The last dictation attempt failed. See the message above the footer, then try again.",
+        ),
+    };
+    let response = dictation_chip(ui, p, label, icon, active, enabled);
+    if enabled && response.clicked() {
+        crate::voice::toggle_dictation(app, ui.ctx(), key);
+    }
+    response.on_hover_text(hover);
+}
+
+fn dictation_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    icon: Icon,
+    active: bool,
+    enabled: bool,
+) -> Response {
+    let font = theme::font_mono(theme::TEXT_TAG);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let width = galley.size().x + 14.0 + 16.0;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, FOOTER_CHIP),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled {
+        crate::widgets::pointer(ui, &response);
+    }
+    let (fill, border, ink) = if active {
+        (p.error_soft, Some(p.error_border), p.error_text)
+    } else if response.hovered() && enabled {
+        (p.hover, None, p.fg)
+    } else {
+        (
+            p.tag_bg,
+            None,
+            if enabled { p.fg_muted } else { p.fg_faint },
+        )
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::radius::XS), fill);
+    if let Some(border) = border {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(theme::radius::XS),
+            Stroke::new(theme::HAIRLINE, border),
+            StrokeKind::Inside,
+        );
+    }
+    let mut x = rect.left() + 7.0;
+    icons::paint(
+        ui,
+        icon,
+        Rect::from_center_size(Pos2::new(x + 5.5, rect.center().y), Vec2::splat(11.0)),
+        ink,
+    );
+    x += 14.0;
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        ink,
+    );
+    response
+}
+
+/// Status row above the composer footer while dictation is recording,
+/// transcribing, or showing an actionable error.
+fn dictation_status_row(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
+    if !app.settings.voice.dictation_enabled {
+        return;
+    }
+    match app.voice.dictation_view(key) {
+        crate::voice::DictationView::Idle => {}
+        crate::voice::DictationView::Recording { elapsed } => {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        icons::paint(
+                            ui,
+                            Icon::Circle,
+                            Rect::from_min_size(ui.cursor().min, Vec2::splat(9.0)),
+                            p.error_text,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Recording… {}s — click Stop to transcribe. The transcript goes into this draft and is never sent automatically.",
+                                elapsed.as_secs()
+                            ))
+                            .font(theme::font(theme::TEXT_META))
+                            .color(p.error_text),
+                        );
+                    });
+                });
+        }
+        crate::voice::DictationView::Transcribing => {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Transcribing audio…")
+                                .font(theme::font(theme::TEXT_META))
+                                .color(p.info_text),
+                        );
+                    });
+                });
+        }
+        crate::voice::DictationView::Error(message) => {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        icons::paint(
+                            ui,
+                            Icon::Warning,
+                            Rect::from_min_size(ui.cursor().min, Vec2::splat(12.0)),
+                            p.error_text,
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&message)
+                                    .font(theme::font(theme::TEXT_META))
+                                    .color(p.error_text),
+                            )
+                            .wrap(),
+                        );
+                        if widgets::ghost_button(ui, "Dismiss", None, p).clicked() {
+                            app.voice.dismiss_dictation_error();
+                        }
+                    });
+                });
+        }
+    }
 }
 
 fn composer_attachment_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {

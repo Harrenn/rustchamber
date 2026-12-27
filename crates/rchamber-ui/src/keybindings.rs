@@ -126,10 +126,13 @@ pub enum Command {
     Timeline,
     Overview,
     ReplayTour,
+    QuickChat,
+    Dictation,
+    StopSpeaking,
 }
 
 impl Command {
-    pub const ALL: [Command; 27] = [
+    pub const ALL: [Command; 30] = [
         Command::NewSession,
         Command::Palette,
         Command::Settings,
@@ -157,6 +160,9 @@ impl Command {
         Command::Timeline,
         Command::Overview,
         Command::ReplayTour,
+        Command::QuickChat,
+        Command::Dictation,
+        Command::StopSpeaking,
     ];
 
     pub fn id(self) -> &'static str {
@@ -188,6 +194,9 @@ impl Command {
             Command::Timeline => "timeline",
             Command::Overview => "overview",
             Command::ReplayTour => "replay-tour",
+            Command::QuickChat => "quick-chat",
+            Command::Dictation => "dictation",
+            Command::StopSpeaking => "stop-speaking",
         }
     }
 
@@ -224,6 +233,9 @@ impl Command {
             Command::Timeline => "Open message timeline",
             Command::Overview => "Open overview",
             Command::ReplayTour => "Replay tour",
+            Command::QuickChat => "Open Quick Chat",
+            Command::Dictation => "Start or stop dictation",
+            Command::StopSpeaking => "Stop reading aloud",
         }
     }
 
@@ -254,6 +266,9 @@ impl Command {
                 | Command::QuickFiles
                 | Command::QuickBranches
                 | Command::QuickActions
+                | Command::QuickChat
+                | Command::Dictation
+                | Command::StopSpeaking
         )
     }
 
@@ -287,9 +302,13 @@ impl Command {
             Command::CycleModelForward => chord(Key::Period, true, false, false, true),
             Command::CycleModelBackward => chord(Key::Comma, true, false, false, true),
             Command::Timeline => chord(Key::L, true, false, true, false),
-            // Overview and replay are available from the palette; the commands
-            // exist so users can bind optional chords themselves.
-            Command::Overview | Command::ReplayTour => Binding { chords: Vec::new() },
+            Command::QuickChat => chord(Key::Q, true, false, true, false),
+            Command::Dictation => chord(Key::D, true, false, true, false),
+            // Overview, replay and stop-speaking are available from the palette;
+            // the commands exist so users can bind optional chords themselves.
+            Command::Overview | Command::ReplayTour | Command::StopSpeaking => {
+                Binding { chords: Vec::new() }
+            }
         }
     }
 }
@@ -1410,7 +1429,10 @@ mod tests {
         );
         for command in Command::ALL {
             let binding = command.default_binding();
-            if matches!(command, Command::ReplayTour | Command::Overview) {
+            if matches!(
+                command,
+                Command::ReplayTour | Command::Overview | Command::StopSpeaking
+            ) {
                 assert!(
                     binding.chords.is_empty(),
                     "{} is unbound by default",

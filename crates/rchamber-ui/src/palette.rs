@@ -90,6 +90,11 @@ enum PaletteCommand {
     OpenScheduledTasks,
     NewScheduledTask,
     SetSessionGoal,
+    OpenQuickChat,
+    ToggleDropDown,
+    TranscribeAudioFile,
+    ReadLastAnswer,
+    StopSpeaking,
 }
 
 #[derive(Clone, Debug)]
@@ -1436,6 +1441,9 @@ fn key_command_icon(command: keybindings::Command) -> Icon {
         Command::Timeline => Icon::Clock,
         Command::Overview => Icon::Layers,
         Command::ReplayTour => Icon::Spark,
+        Command::QuickChat => Icon::MessageSquare,
+        Command::Dictation => Icon::Mic,
+        Command::StopSpeaking => Icon::Volume,
         Command::Palette | Command::QuickOpen | Command::QuickActions => Icon::Command,
     }
 }
@@ -1470,6 +1478,9 @@ fn key_command_detail(command: keybindings::Command) -> &'static str {
         Command::Timeline => "jump to a message in this conversation",
         Command::Overview => "sessions that need you, are running, or look done",
         Command::ReplayTour => "walk through the tour again",
+        Command::QuickChat => "open the compact always-on-top chat window",
+        Command::Dictation => "start or stop dictation in the message composer",
+        Command::StopSpeaking => "stop reading the current answer aloud",
     }
 }
 
@@ -1615,6 +1626,41 @@ fn action_entries(
         icon: Icon::Spark,
         shortcut: None,
         command: PaletteCommand::SetSessionGoal,
+    });
+    entries.push(Entry {
+        label: "Open Quick Chat".into(),
+        detail: "compact always-on-top window for the active session".into(),
+        icon: Icon::MessageSquare,
+        shortcut: None,
+        command: PaletteCommand::OpenQuickChat,
+    });
+    entries.push(Entry {
+        label: "Toggle drop-down window".into(),
+        detail: "drop the main window from the top of the display (Quake style)".into(),
+        icon: Icon::ArrowDown,
+        shortcut: None,
+        command: PaletteCommand::ToggleDropDown,
+    });
+    entries.push(Entry {
+        label: "Transcribe audio file…".into(),
+        detail: "speech to text into the composer draft".into(),
+        icon: Icon::Mic,
+        shortcut: None,
+        command: PaletteCommand::TranscribeAudioFile,
+    });
+    entries.push(Entry {
+        label: "Read last answer aloud".into(),
+        detail: "speak the newest assistant answer in the active session".into(),
+        icon: Icon::Volume,
+        shortcut: None,
+        command: PaletteCommand::ReadLastAnswer,
+    });
+    entries.push(Entry {
+        label: "Stop reading aloud".into(),
+        detail: "stop the current read-aloud voice".into(),
+        icon: Icon::Volume,
+        shortcut: None,
+        command: PaletteCommand::StopSpeaking,
     });
     rank_entries(entries, needle, has_query, limit)
 }
@@ -2124,7 +2170,7 @@ fn open_file(app: &mut RustChamber, path: &str) {
 
 fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) {
     match command {
-        PaletteCommand::Key(command) => app.run_command(command),
+        PaletteCommand::Key(command) => app.run_command(ctx, command),
         PaletteCommand::SettingsPage(index) => {
             settings::open_page(ctx, index);
             app.open_settings();
@@ -2179,6 +2225,31 @@ fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) 
         PaletteCommand::OpenScheduledTasks => crate::schedule::open_list(app),
         PaletteCommand::NewScheduledTask => crate::schedule::open_new(app),
         PaletteCommand::SetSessionGoal => crate::goals::open_dialog(app),
+        PaletteCommand::OpenQuickChat => crate::quick_chat::toggle(ctx, app),
+        PaletteCommand::ToggleDropDown => crate::os_integration::toggle_dropdown(ctx, app),
+        PaletteCommand::TranscribeAudioFile => crate::voice::transcribe_file_dialog(app, ctx, None),
+        PaletteCommand::ReadLastAnswer => {
+            let latest = app
+                .model
+                .active
+                .as_ref()
+                .and_then(|chat| crate::chat::last_assistant_text(&chat.messages));
+            match latest {
+                Some((id, text)) => crate::voice::start_speak(app, ctx, &text, Some(&id)),
+                None => app.model.toast(
+                    ToastKind::Info,
+                    "No assistant answer to read aloud yet. Open a session with an answer first.",
+                ),
+            }
+        }
+        PaletteCommand::StopSpeaking => {
+            if app.voice.is_speaking() {
+                crate::voice::stop_speaking(app, ctx);
+            } else {
+                app.model
+                    .toast(ToastKind::Info, "Nothing is being read aloud.");
+            }
+        }
     }
 }
 

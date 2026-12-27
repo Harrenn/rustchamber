@@ -167,6 +167,12 @@ fn main() -> eframe::Result<()> {
     for link in launch.links_with_session() {
         rchamber_ui::os_integration::enqueue_link(link);
     }
+    if launch.quick_chat {
+        rchamber_ui::os_integration::request_quick_chat();
+    }
+    if launch.quake {
+        rchamber_ui::os_integration::request_quake_toggle();
+    }
 
     platform::apply_scale_override();
     let mut size = [1320.0, 860.0];
