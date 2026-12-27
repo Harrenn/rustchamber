@@ -556,6 +556,71 @@ pub enum Action {
     QuotaRefresh {
         providers: Vec<String>,
     },
+    /// Install (or replace) a curated remote MCP server in the local OpenCode
+    /// config after the user confirmed the consent sheet. Only allowed while
+    /// the managed local server is active; project-scope writes require a
+    /// current trusted snapshot of the project config.
+    InstallMcpServer {
+        request_id: u64,
+        scope: crate::opencode_config::ConfigScope,
+        entry_id: String,
+    },
+    /// Remove an exact `mcp.<id>` entry from the local OpenCode config after
+    /// the user confirmed the removal sheet. Project-scope writes require trust.
+    UninstallMcpServer {
+        request_id: u64,
+        scope: crate::opencode_config::ConfigScope,
+        id: String,
+    },
+    /// Restore a backup of the local OpenCode config by plain backup file name.
+    RestoreMcpConfigBackup {
+        request_id: u64,
+        scope: crate::opencode_config::ConfigScope,
+        backup: String,
+    },
+    /// Record the user's trust decision for the current snapshot of a project's
+    /// local OpenCode config. `directory` is the canonical project folder.
+    SetProjectConfigTrust {
+        directory: String,
+        trusted: bool,
+        request_id: u64,
+    },
+    /// Forget a stored project config trust decision.
+    RevokeProjectConfigTrust {
+        directory: String,
+        request_id: u64,
+    },
+    /// Re-evaluate the active local project's OpenCode config against the
+    /// trust store and emit a fresh `ProjectTrust` snapshot (read-only).
+    RefreshProjectTrust,
+}
+
+/// UI-safe summary of an applied OpenCode config edit. Never carries config
+/// values or secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpConfigOutcomeView {
+    pub path: String,
+    pub key: String,
+    pub keys: Vec<String>,
+    pub operation: String,
+    pub before_existed: bool,
+    pub backup: Option<String>,
+}
+
+impl From<&crate::opencode_config::ConfigEditOutcome> for McpConfigOutcomeView {
+    fn from(outcome: &crate::opencode_config::ConfigEditOutcome) -> Self {
+        Self {
+            path: outcome.path.to_string_lossy().into_owned(),
+            key: outcome.key.clone(),
+            keys: outcome.keys.clone(),
+            operation: outcome.operation.label().to_string(),
+            before_existed: outcome.existed_before,
+            backup: outcome
+                .backup
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
 }
 
 /// One model selected in the parallel launch dialog.
@@ -916,6 +981,22 @@ pub enum BackendEvent {
     /// Cached quota snapshots (last-known values), keyed by provider id.
     QuotaLoaded {
         snapshots: Vec<crate::quota::CachedQuota>,
+    },
+    /// Project OpenCode config trust snapshot: the active local project's
+    /// status (for the trust prompt) plus every stored decision (for Settings
+    /// → Trust). Remote/SSH targets emit `active: None` without reading files.
+    ProjectTrust {
+        active: Option<crate::state::ActiveProjectConfigTrust>,
+        entries: Vec<crate::state::ProjectTrustEntry>,
+    },
+    /// Result of a confirmed MCP config install/uninstall/backup restore.
+    McpConfigResult {
+        request_id: u64,
+        operation: String,
+        entry_id: String,
+        label: String,
+        scope: crate::opencode_config::ConfigScope,
+        result: Result<McpConfigOutcomeView, String>,
     },
 }
 

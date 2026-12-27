@@ -15,7 +15,8 @@ use tokio::time::Instant;
 
 use crate::action::{
     Action, BackendEvent, BootConnection, BootOutcome, BootTarget, CliStatus, Connection,
-    ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig, LiveEvent, ToastKind, TrackedProject,
+    ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig, LiveEvent, McpConfigOutcomeView,
+    ToastKind, TrackedProject,
 };
 use crate::connections::{
     ConnectionDraft, ConnectionKind, ConnectionSecrets, ConnectionsStore, SavedConnection,
@@ -24,7 +25,9 @@ use crate::connections::{
 use crate::extensions::{BridgeMessage, ExtensionHost};
 use crate::files::{self, ContentHit};
 use crate::goals::{self, Goal, GoalCommand, GoalEffect, GoalEvent, GoalStatus, GoalsStore};
+use crate::integrations;
 use crate::live;
+use crate::opencode_config::{self, ConfigScope};
 use crate::quota::{self, CachedQuota, QuotaCache, QuotaProvider, QuotaRequest, QuotaStatus};
 use crate::scheduled::{
     self, DueRun, RunOutcome, RunTrigger, ScheduledRun, ScheduledTask, TaskRunStatus, TaskStore,
@@ -256,6 +259,9 @@ struct Inner {
     known_usage: HashMap<String, UsageSyncMeta>,
     next_usage_flush: Option<Instant>,
     usage_in_flight: Arc<AtomicBool>,
+    /// Per-project OpenCode config trust decisions.
+    project_trust: rchamber_trust::ProjectTrustStore,
+    project_trust_path: Option<PathBuf>,
 }
 
 /// Result sent from a background goal evaluator task back to the actor.
@@ -824,6 +830,12 @@ impl Inner {
         let scheduler_holder = scheduler::holder_id();
         let housekeeping_model = config.housekeeping_model.clone();
         let worktree_root = config.worktree_root.clone();
+        let project_trust_path =
+            crate::connections::config_dir().map(|dir| dir.join("project-trust.json"));
+        let project_trust = project_trust_path
+            .as_deref()
+            .map(rchamber_trust::ProjectTrustStore::load)
+            .unwrap_or_default();
         let mut inner = Self {
             tx,
             wake,
@@ -898,6 +910,8 @@ impl Inner {
             known_usage: HashMap::new(),
             next_usage_flush: None,
             usage_in_flight: Arc::new(AtomicBool::new(false)),
+            project_trust,
+            project_trust_path,
         };
         inner
             .extensions
@@ -945,9 +959,11 @@ impl Inner {
     async fn run(&mut self, mut actions: UnboundedReceiver<Action>) {
         self.emit_connections();
         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+        self.emit_project_trust();
         let mut queued_actions: VecDeque<Action> = VecDeque::new();
         loop {
             self.connect().await;
+            self.emit_project_trust();
             // Requests that arrived while the boot was in flight are already
             // stale for the target that just finished; coalesce identical
             // ResolveBoot requests into the fresh outcome just emitted.
@@ -1643,6 +1659,9 @@ impl Inner {
         if let Some(control) = self.handle_goal_action(&action).await {
             return control;
         }
+        if let Some(control) = self.handle_integrations_action(&action) {
+            return control;
+        }
         let Some(client) = self.client.clone() else {
             match action {
                 Action::Reconnect => return Control::Reconnect,
@@ -2233,7 +2252,13 @@ impl Inner {
             | Action::UsageReset
             | Action::UsageSyncNow
             | Action::QuotaLoad
-            | Action::QuotaRefresh { .. } => {}
+            | Action::QuotaRefresh { .. }
+            | Action::InstallMcpServer { .. }
+            | Action::UninstallMcpServer { .. }
+            | Action::RestoreMcpConfigBackup { .. }
+            | Action::SetProjectConfigTrust { .. }
+            | Action::RevokeProjectConfigTrust { .. }
+            | Action::RefreshProjectTrust => {}
             Action::SearchMessages { .. }
             | Action::RefreshSearchStatus
             | Action::ReindexSearch
@@ -2744,6 +2769,590 @@ impl Inner {
                     });
                 }
                 self.emit_scheduler_state();
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
+    }
+
+    /// True only while the managed local server is the active target.
+    fn is_managed_local(&self) -> bool {
+        matches!(self.boot_identity().0, BootTarget::Local)
+    }
+
+    /// Canonical key for a project trust decision (the project folder path).
+    fn canonical_trust_key(directory: &str) -> String {
+        let trimmed = directory.trim();
+        std::fs::canonicalize(trimmed)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string())
+    }
+
+    fn active_local_project(&self) -> Option<String> {
+        self.active_project_path
+            .clone()
+            .filter(|dir| !dir.trim().is_empty())
+    }
+
+    fn trust_entries(&self) -> Vec<crate::state::ProjectTrustEntry> {
+        self.project_trust
+            .projects
+            .iter()
+            .map(|(directory, decision)| crate::state::ProjectTrustEntry {
+                directory: directory.clone(),
+                decision: decision.clone(),
+            })
+            .collect()
+    }
+
+    /// Evaluate the active local project's OpenCode config. Remote/SSH targets
+    /// return `None` without reading any file.
+    fn active_project_trust(&self) -> Option<crate::state::ActiveProjectConfigTrust> {
+        if !self.is_managed_local() {
+            return None;
+        }
+        let directory = self.active_local_project()?;
+        let key = Self::canonical_trust_key(&directory);
+        let (scan, status) =
+            opencode_config::evaluate_project(Path::new(&key), &key, &self.project_trust);
+        Some(crate::state::ActiveProjectConfigTrust {
+            directory: key,
+            path: scan.path.to_string_lossy().into_owned(),
+            status,
+            parse_error: scan.error,
+        })
+    }
+
+    fn emit_project_trust(&self) {
+        self.emit(BackendEvent::ProjectTrust {
+            active: self.active_project_trust(),
+            entries: self.trust_entries(),
+        });
+    }
+
+    fn save_project_trust(&mut self) -> bool {
+        let Some(path) = self.project_trust_path.clone() else {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message:
+                    "No per-user config folder was found; project trust decisions cannot be saved."
+                        .into(),
+            });
+            return false;
+        };
+        match self.project_trust.save(&path) {
+            Ok(()) => true,
+            Err(error) => {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Could not save project trust decisions: {error}"),
+                });
+                false
+            }
+        }
+    }
+
+    /// Local project folder for project-scope config writes, refusing paths
+    /// that do not exist on this machine.
+    fn project_write_dir(&self) -> Result<PathBuf, String> {
+        let directory = self.active_local_project().ok_or_else(|| {
+            "No local project is open, so the project OpenCode config is unavailable.".to_string()
+        })?;
+        let key = Self::canonical_trust_key(&directory);
+        let path = PathBuf::from(&key);
+        if !path.is_dir() {
+            return Err("The active project folder is not available on this machine.".into());
+        }
+        Ok(path)
+    }
+
+    fn emit_mcp_result(
+        &self,
+        request_id: u64,
+        operation: &str,
+        entry_id: &str,
+        label: &str,
+        scope: ConfigScope,
+        result: Result<McpConfigOutcomeView, String>,
+    ) {
+        self.emit(BackendEvent::McpConfigResult {
+            request_id,
+            operation: operation.to_string(),
+            entry_id: entry_id.to_string(),
+            label: label.to_string(),
+            scope,
+            result,
+        });
+    }
+
+    /// Refuse an MCP config write with a visible reason and an audit record.
+    fn refuse_mcp_write(
+        &mut self,
+        request_id: u64,
+        operation: &str,
+        entry_id: &str,
+        label: &str,
+        scope: ConfigScope,
+        message: String,
+    ) {
+        let audit_kind = if operation == "uninstall" {
+            "mcp-config-uninstall"
+        } else {
+            "mcp-config-write"
+        };
+        self.audit(
+            "user",
+            audit_kind,
+            message.clone(),
+            "blocked",
+            json!({
+                "operation": operation,
+                "entry": entry_id,
+                "name": label,
+                "scope": scope.key(),
+                "request_id": request_id,
+                "outcome": "refused",
+            }),
+        );
+        self.emit_mcp_result(request_id, operation, entry_id, label, scope, Err(message));
+    }
+
+    /// Integrations: curated remote MCP install/uninstall/restore and the
+    /// per-project OpenCode config trust gate. All of these work without a
+    /// server connection, but writes are refused while a remote/SSH target is
+    /// active and project-config writes require a current trusted snapshot.
+    fn handle_integrations_action(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::InstallMcpServer {
+                request_id,
+                scope,
+                entry_id,
+            } => {
+                let (request_id, scope) = (*request_id, *scope);
+                let Some(entry) = integrations::find(entry_id) else {
+                    self.emit_mcp_result(
+                        request_id,
+                        "install",
+                        entry_id,
+                        entry_id,
+                        scope,
+                        Err(format!("Unknown integration \"{entry_id}\".")),
+                    );
+                    return Some(Control::Continue);
+                };
+                let label = entry.name.clone();
+                if !self.is_managed_local() {
+                    self.refuse_mcp_write(
+                        request_id,
+                        "install",
+                        &entry.id,
+                        &label,
+                        scope,
+                        "Integrations are read-only while connected to a remote or SSH server. RustChamber only writes the local OpenCode config."
+                            .into(),
+                    );
+                    return Some(Control::Continue);
+                }
+                let project_dir = match scope {
+                    ConfigScope::Global => None,
+                    ConfigScope::Project => match self.project_write_dir() {
+                        Ok(dir) => Some(dir),
+                        Err(message) => {
+                            self.refuse_mcp_write(
+                                request_id, "install", &entry.id, &label, scope, message,
+                            );
+                            return Some(Control::Continue);
+                        }
+                    },
+                };
+                if let Some(dir) = project_dir.as_deref() {
+                    let key = Self::canonical_trust_key(&dir.to_string_lossy());
+                    if let Err(reason) =
+                        opencode_config::check_project_write(dir, &key, &self.project_trust)
+                    {
+                        self.refuse_mcp_write(
+                            request_id, "install", &entry.id, &label, scope, reason,
+                        );
+                        return Some(Control::Continue);
+                    }
+                }
+                let now = crate::state::now_ms() as i64;
+                match opencode_config::apply_install(scope, project_dir.as_deref(), entry, now) {
+                    Ok(outcome) => {
+                        let view = McpConfigOutcomeView::from(&outcome);
+                        self.audit(
+                            "user",
+                            "mcp-config-write",
+                            format!(
+                                "Installed MCP server \"{}\" in {}",
+                                entry.name,
+                                scope.label().to_lowercase()
+                            ),
+                            "allowed",
+                            json!({
+                                "operation": outcome.operation.audit_verb(),
+                                "entry": entry.id,
+                                "name": entry.name,
+                                "scope": scope.key(),
+                                "file": view.path,
+                                "key": view.key,
+                                "keys": view.keys,
+                                "url": entry.url,
+                                "auth": entry.auth.key(),
+                                "backup": view.backup,
+                                "request_id": request_id,
+                            }),
+                        );
+                        self.emit_mcp_result(
+                            request_id,
+                            "install",
+                            &entry.id,
+                            &label,
+                            scope,
+                            Ok(view),
+                        );
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.audit(
+                            "user",
+                            "mcp-config-write",
+                            format!("Could not install MCP server \"{}\"", entry.name),
+                            "failed",
+                            json!({
+                                "operation": "install",
+                                "entry": entry.id,
+                                "scope": scope.key(),
+                                "request_id": request_id,
+                                "error": message,
+                            }),
+                        );
+                        self.emit_mcp_result(
+                            request_id,
+                            "install",
+                            &entry.id,
+                            &label,
+                            scope,
+                            Err(message),
+                        );
+                    }
+                }
+                self.emit_project_trust();
+                Some(Control::Continue)
+            }
+            Action::UninstallMcpServer {
+                request_id,
+                scope,
+                id,
+            } => {
+                let (request_id, scope) = (*request_id, *scope);
+                let label = integrations::find(id)
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                if !self.is_managed_local() {
+                    self.refuse_mcp_write(
+                        request_id,
+                        "uninstall",
+                        id,
+                        &label,
+                        scope,
+                        "Integrations are read-only while connected to a remote or SSH server. RustChamber only writes the local OpenCode config."
+                            .into(),
+                    );
+                    return Some(Control::Continue);
+                }
+                let project_dir = match scope {
+                    ConfigScope::Global => None,
+                    ConfigScope::Project => match self.project_write_dir() {
+                        Ok(dir) => Some(dir),
+                        Err(message) => {
+                            self.refuse_mcp_write(
+                                request_id,
+                                "uninstall",
+                                id,
+                                &label,
+                                scope,
+                                message,
+                            );
+                            return Some(Control::Continue);
+                        }
+                    },
+                };
+                if let Some(dir) = project_dir.as_deref() {
+                    let key = Self::canonical_trust_key(&dir.to_string_lossy());
+                    if let Err(reason) =
+                        opencode_config::check_project_write(dir, &key, &self.project_trust)
+                    {
+                        self.refuse_mcp_write(request_id, "uninstall", id, &label, scope, reason);
+                        return Some(Control::Continue);
+                    }
+                }
+                let now = crate::state::now_ms() as i64;
+                match opencode_config::apply_uninstall(scope, project_dir.as_deref(), id, now) {
+                    Ok(outcome) => {
+                        let view = McpConfigOutcomeView::from(&outcome);
+                        self.audit(
+                            "user",
+                            "mcp-config-uninstall",
+                            format!(
+                                "Removed MCP server \"{label}\" from {}",
+                                scope.label().to_lowercase()
+                            ),
+                            "allowed",
+                            json!({
+                                "operation": outcome.operation.audit_verb(),
+                                "entry": id,
+                                "name": label,
+                                "scope": scope.key(),
+                                "file": view.path,
+                                "key": view.key,
+                                "keys": view.keys,
+                                "backup": view.backup,
+                                "request_id": request_id,
+                            }),
+                        );
+                        self.emit_mcp_result(request_id, "uninstall", id, &label, scope, Ok(view));
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.audit(
+                            "user",
+                            "mcp-config-uninstall",
+                            format!("Could not remove MCP server \"{label}\""),
+                            "failed",
+                            json!({
+                                "operation": "uninstall",
+                                "entry": id,
+                                "scope": scope.key(),
+                                "request_id": request_id,
+                                "error": message,
+                            }),
+                        );
+                        self.emit_mcp_result(
+                            request_id,
+                            "uninstall",
+                            id,
+                            &label,
+                            scope,
+                            Err(message),
+                        );
+                    }
+                }
+                self.emit_project_trust();
+                Some(Control::Continue)
+            }
+            Action::RestoreMcpConfigBackup {
+                request_id,
+                scope,
+                backup,
+            } => {
+                let (request_id, scope) = (*request_id, *scope);
+                let label = backup.clone();
+                if !self.is_managed_local() {
+                    self.refuse_mcp_write(
+                        request_id,
+                        "restore",
+                        backup,
+                        &label,
+                        scope,
+                        "Integrations are read-only while connected to a remote or SSH server. RustChamber only writes the local OpenCode config."
+                            .into(),
+                    );
+                    return Some(Control::Continue);
+                }
+                let project_dir = match scope {
+                    ConfigScope::Global => None,
+                    ConfigScope::Project => match self.project_write_dir() {
+                        Ok(dir) => Some(dir),
+                        Err(message) => {
+                            self.refuse_mcp_write(
+                                request_id, "restore", backup, &label, scope, message,
+                            );
+                            return Some(Control::Continue);
+                        }
+                    },
+                };
+                if let Some(dir) = project_dir.as_deref() {
+                    let key = Self::canonical_trust_key(&dir.to_string_lossy());
+                    if let Err(reason) =
+                        opencode_config::check_project_write(dir, &key, &self.project_trust)
+                    {
+                        self.refuse_mcp_write(request_id, "restore", backup, &label, scope, reason);
+                        return Some(Control::Continue);
+                    }
+                }
+                let now = crate::state::now_ms() as i64;
+                match opencode_config::apply_restore(scope, project_dir.as_deref(), backup, now) {
+                    Ok(outcome) => {
+                        let view = McpConfigOutcomeView::from(&outcome);
+                        self.audit(
+                            "user",
+                            "mcp-config-write",
+                            format!(
+                                "Restored OpenCode config backup in {}",
+                                scope.label().to_lowercase()
+                            ),
+                            "allowed",
+                            json!({
+                                "operation": "restored",
+                                "entry": backup,
+                                "scope": scope.key(),
+                                "file": view.path,
+                                "backup": view.backup,
+                                "request_id": request_id,
+                            }),
+                        );
+                        self.emit_mcp_result(
+                            request_id,
+                            "restore",
+                            backup,
+                            &label,
+                            scope,
+                            Ok(view),
+                        );
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.audit(
+                            "user",
+                            "mcp-config-write",
+                            "Could not restore OpenCode config backup",
+                            "failed",
+                            json!({
+                                "operation": "restore",
+                                "entry": backup,
+                                "scope": scope.key(),
+                                "request_id": request_id,
+                                "error": message,
+                            }),
+                        );
+                        self.emit_mcp_result(
+                            request_id,
+                            "restore",
+                            backup,
+                            &label,
+                            scope,
+                            Err(message),
+                        );
+                    }
+                }
+                self.emit_project_trust();
+                Some(Control::Continue)
+            }
+            Action::SetProjectConfigTrust {
+                directory,
+                trusted,
+                request_id,
+            } => {
+                let _ = request_id;
+                if !self.is_managed_local() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message: "Project config trust applies to local projects only; remote and SSH files are never read."
+                            .into(),
+                    });
+                    self.emit_project_trust();
+                    return Some(Control::Continue);
+                }
+                let key = Self::canonical_trust_key(directory);
+                let path = Path::new(&key);
+                if !path.is_dir() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: "That project folder is not available on this machine.".into(),
+                    });
+                    return Some(Control::Continue);
+                }
+                let (scan, status) =
+                    opencode_config::evaluate_project(path, &key, &self.project_trust);
+                if let Some(error) = &scan.error {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!(
+                            "The project's OpenCode config cannot be parsed ({error}). Fix it before trusting it."
+                        ),
+                    });
+                    return Some(Control::Continue);
+                }
+                let fingerprint = opencode_config::fingerprint_from_scan(&scan);
+                let decision = if *trusted {
+                    rchamber_trust::TrustDecision::Trusted
+                } else {
+                    rchamber_trust::TrustDecision::Blocked
+                };
+                let previous = self.project_trust.clone();
+                self.project_trust.record(
+                    &key,
+                    &fingerprint,
+                    decision,
+                    crate::state::now_ms() as i64,
+                );
+                if !self.save_project_trust() {
+                    self.project_trust = previous;
+                    return Some(Control::Continue);
+                }
+                let decision_label = decision.label().to_lowercase();
+                self.audit(
+                    "user",
+                    "project-trust",
+                    format!("Project OpenCode config {decision_label} for {key}"),
+                    &decision_label,
+                    json!({
+                        "project": key,
+                        "config_path": fingerprint.path,
+                        "config_hash": fingerprint.hash,
+                        "previous_status": status.label(),
+                        "decision": decision_label,
+                        "mcp_servers": fingerprint.mcp_servers,
+                        "plugins": fingerprint.plugins,
+                    }),
+                );
+                self.emit_project_trust();
+                Some(Control::Continue)
+            }
+            Action::RefreshProjectTrust => {
+                self.emit_project_trust();
+                Some(Control::Continue)
+            }
+            Action::RevokeProjectConfigTrust { directory, .. } => {
+                if !self.is_managed_local() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message: "Project config trust applies to local projects only; remote and SSH files are never read."
+                            .into(),
+                    });
+                    self.emit_project_trust();
+                    return Some(Control::Continue);
+                }
+                let key = Self::canonical_trust_key(directory);
+                let previous = self.project_trust.clone();
+                let removed = self.project_trust.decision_for(&key).cloned();
+                if !self.project_trust.revoke(&key) {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Info,
+                        message: "No stored trust decision matched that project.".into(),
+                    });
+                    return Some(Control::Continue);
+                }
+                if !self.save_project_trust() {
+                    self.project_trust = previous;
+                    return Some(Control::Continue);
+                }
+                let config_hash = removed
+                    .as_ref()
+                    .map(|decision| decision.config_hash.clone())
+                    .unwrap_or_default();
+                self.audit(
+                    "user",
+                    "project-trust",
+                    format!("Revoked project OpenCode config trust for {key}"),
+                    "revoked",
+                    json!({
+                        "project": key,
+                        "config_hash": config_hash,
+                    }),
+                );
+                self.emit_project_trust();
                 Some(Control::Continue)
             }
             _ => None,
@@ -6441,6 +7050,7 @@ impl Inner {
         );
         if changed {
             self.sync_extension_context();
+            self.emit_project_trust();
         }
     }
 
@@ -8255,6 +8865,8 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::Goals(_) => "goals",
         BackendEvent::UsageLoaded { .. } => "usage-loaded",
         BackendEvent::QuotaLoaded { .. } => "quota-loaded",
+        BackendEvent::ProjectTrust { .. } => "project-trust",
+        BackendEvent::McpConfigResult { .. } => "mcp-config-result",
     }
 }
 
