@@ -456,6 +456,8 @@ pub struct UiState {
     /// Temporarily show the terminal panel in a worktree directory (setup or
     /// teardown commands). Cleared when the panel closes or the session changes.
     pub terminal_cwd_override: Option<String>,
+    /// Sessions that already showed their one-time running cost notice.
+    pub cost_notice_seen: HashSet<String>,
 }
 
 impl UiState {
@@ -477,6 +479,8 @@ pub struct RustChamber {
     pub settings: Settings,
     pub palette: Palette,
     pub ui: UiState,
+    /// Local lead-lite store (lead briefs, child mapping, declined suggestions).
+    pub leads: rchamber_app::LeadStore,
     pub md: Markdown,
     system_theme: crate::system_theme::SystemTheme,
     system_dark: bool,
@@ -788,6 +792,7 @@ impl RustChamber {
             settings,
             palette,
             ui,
+            leads: rchamber_app::LeadStore::load(),
             md: Markdown::default(),
             system_theme,
             system_dark,

@@ -25,12 +25,14 @@ use crate::extensions::{BridgeMessage, ExtensionHost};
 use crate::files::{self, ContentHit};
 use crate::goals::{self, Goal, GoalCommand, GoalEffect, GoalEvent, GoalStatus, GoalsStore};
 use crate::live;
+use crate::quota::{self, CachedQuota, QuotaCache, QuotaProvider, QuotaRequest, QuotaStatus};
 use crate::scheduled::{
     self, DueRun, RunOutcome, RunTrigger, ScheduledRun, ScheduledTask, TaskRunStatus, TaskStore,
 };
 use crate::scheduler;
 use crate::search::{self, IndexedSession, SearchIndexStatus, SearchStore};
 use crate::snippets;
+use crate::usage::{self, UsageRow, UsageStore, UsageSyncMeta};
 use crate::walkthrough;
 use crate::workspace::paths_match;
 use rchamber_ext::{HostCall, HostContext, SessionContext, WorkerEvent, WorkerRequest};
@@ -56,6 +58,22 @@ const STORE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const EXTENSION_WATCH_INTERVAL: Duration = Duration::from_millis(700);
 const STORE_URL_ENV: &str = "RCHAMBER_EXTENSION_STORE_URL";
 const STORE_KEY_ENV: &str = "RCHAMBER_EXTENSION_STORE_KEY";
+/// Sessions fetched and folded into the usage roll-up per background pass.
+const USAGE_SYNC_BATCH: usize = 4;
+/// Messages requested per page while reading a session for usage.
+const USAGE_SYNC_PAGE: u32 = 200;
+/// Hard cap of messages read per session for usage (oldest are kept).
+const USAGE_SYNC_MAX_MESSAGES: usize = 4_000;
+const USAGE_SYNC_DELAY: Duration = Duration::from_millis(1_200);
+const USAGE_SYNC_RETRY: Duration = Duration::from_millis(200);
+const USAGE_SYNC_BUSY_RETRY: Duration = Duration::from_millis(800);
+
+/// One queued usage sync item.
+struct PendingUsage {
+    meta: UsageSyncMeta,
+    /// Re-read messages even when the session timestamp is unchanged.
+    force: bool,
+}
 
 struct StoreCache {
     index_url: String,
@@ -232,6 +250,12 @@ struct Inner {
     models: Vec<Model>,
     housekeeping_model: Option<rchamber_api::models::ModelRef>,
     worktree_root: Option<String>,
+    /// Sessions queued for the usage roll-up sync.
+    pending_usage: HashMap<String, PendingUsage>,
+    /// Last session metadata seen for usage attribution, keyed by session id.
+    known_usage: HashMap<String, UsageSyncMeta>,
+    next_usage_flush: Option<Instant>,
+    usage_in_flight: Arc<AtomicBool>,
 }
 
 /// Result sent from a background goal evaluator task back to the actor.
@@ -262,6 +286,253 @@ impl Drop for SearchActivity {
 fn search_store_path() -> Result<PathBuf, String> {
     search::default_search_path()
         .ok_or_else(|| "No configuration folder is available on this system.".to_string())
+}
+
+fn usage_store_path() -> Option<PathBuf> {
+    usage::default_usage_path()
+}
+
+/// Reads the usage roll-up on a blocking thread and emits `UsageLoaded`.
+fn spawn_usage_load(tx: UnboundedSender<BackendEvent>, wake: Wake) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(|| -> Result<(Vec<UsageRow>, usize), String> {
+            let store = UsageStore::open_default()?;
+            let rows = store.rollup()?;
+            Ok((rows, store.project_count()))
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("usage task failed: {error}")));
+        match result {
+            Ok((rows, projects)) => emit_index_event(
+                &tx,
+                &wake,
+                BackendEvent::UsageLoaded {
+                    rows,
+                    projects,
+                    error: None,
+                },
+            ),
+            Err(error) => emit_index_event(
+                &tx,
+                &wake,
+                BackendEvent::UsageLoaded {
+                    rows: Vec::new(),
+                    projects: 0,
+                    error: Some(error),
+                },
+            ),
+        }
+    });
+}
+
+/// Fetches every page (up to [`USAGE_SYNC_MAX_MESSAGES`]) of a session's
+/// messages in chronological order.
+async fn fetch_usage_messages(client: &Client, session_id: &str) -> Result<Vec<Message>, ApiError> {
+    let page = client.messages_page(session_id, USAGE_SYNC_PAGE).await?;
+    let mut messages = page.data;
+    let mut cursor = page.cursor.and_then(|cursor| cursor.next);
+    while let Some(next) = cursor.take() {
+        if messages.len() >= USAGE_SYNC_MAX_MESSAGES {
+            break;
+        }
+        let (mut older, next_cursor) = client
+            .list_messages_before(session_id, USAGE_SYNC_PAGE, &next)
+            .await?;
+        if older.is_empty() {
+            break;
+        }
+        older.append(&mut messages);
+        if older.len() > USAGE_SYNC_MAX_MESSAGES {
+            let drop = older.len() - USAGE_SYNC_MAX_MESSAGES;
+            older.drain(..drop);
+        }
+        messages = older;
+        cursor = next_cursor;
+    }
+    Ok(messages)
+}
+
+/// Runs one bounded usage pass: skips sessions already synced at the same
+/// timestamp, fetches messages, then folds them into `usage.sqlite` inside a
+/// blocking task (never on the UI thread).
+async fn run_usage_pass(
+    client: Option<Client>,
+    path: PathBuf,
+    batch: Vec<PendingUsage>,
+    tx: UnboundedSender<BackendEvent>,
+    wake: Wake,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let check_path = path.clone();
+    let checks: Vec<(String, i64, bool)> = batch
+        .iter()
+        .map(|item| {
+            (
+                item.meta.session_id.clone(),
+                item.meta.updated_ms,
+                item.force,
+            )
+        })
+        .collect();
+    let mut skipped: HashSet<String> = tokio::task::spawn_blocking(move || {
+        let Ok(store) = UsageStore::open(&check_path) else {
+            return HashSet::new();
+        };
+        checks
+            .into_iter()
+            .filter(|(id, updated, force)| {
+                !force
+                    && store
+                        .session_updated(id)
+                        .is_some_and(|seen| seen >= *updated)
+            })
+            .map(|(id, _, _)| id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut synced: Vec<(UsageSyncMeta, Vec<Message>)> = Vec::new();
+    for item in batch {
+        if skipped.remove(&item.meta.session_id) {
+            continue;
+        }
+        let Some(client) = client.as_ref() else {
+            continue;
+        };
+        match fetch_usage_messages(client, &item.meta.session_id).await {
+            Ok(messages) => synced.push((item.meta, messages)),
+            Err(error) => {
+                tracing::debug!(session = %item.meta.session_id, %error, "usage sync fetch skipped");
+            }
+        }
+    }
+    if synced.is_empty() {
+        return;
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<(Vec<UsageRow>, usize), String> {
+        let mut store = UsageStore::open(&path)?;
+        for (meta, messages) in synced {
+            store.sync_session(&meta, &messages)?;
+        }
+        let rows = store.rollup()?;
+        Ok((rows, store.project_count()))
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("usage sync task failed: {error}")));
+    match result {
+        Ok((rows, projects)) => emit_index_event(
+            &tx,
+            &wake,
+            BackendEvent::UsageLoaded {
+                rows,
+                projects,
+                error: None,
+            },
+        ),
+        Err(error) => emit_index_event(
+            &tx,
+            &wake,
+            BackendEvent::UsageLoaded {
+                rows: Vec::new(),
+                projects: 0,
+                error: Some(error),
+            },
+        ),
+    }
+}
+
+/// Performs a quota HTTP GET for one provider request. Only called for
+/// providers the user enabled; headers (which carry the token) are never
+/// logged or returned in errors.
+async fn quota_http_get(request: &QuotaRequest) -> Result<(u16, Result<Value, String>), String> {
+    let client = reqwest::Client::builder()
+        .timeout(quota::QUOTA_TIMEOUT)
+        .build()
+        .map_err(|_| "Could not start the quota request.".to_string())?;
+    let mut builder = client.get(&request.url);
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the provider ({}).", error.without_url()))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Ok((status, Err(String::new())));
+    }
+    match response.json::<Value>().await {
+        Ok(payload) => Ok((status, Ok(payload))),
+        Err(_) => Ok((status, Err("unreadable response".into()))),
+    }
+}
+
+fn quota_now_ms() -> i64 {
+    crate::state::now_ms() as i64
+}
+
+/// Loads cached quota snapshots from disk and emits them.
+fn spawn_quota_cache_load(tx: UnboundedSender<BackendEvent>, wake: Wake) {
+    tokio::spawn(async move {
+        let snapshots = tokio::task::spawn_blocking(|| -> Vec<CachedQuota> {
+            QuotaCache::load().snapshots.into_values().collect()
+        })
+        .await
+        .unwrap_or_default();
+        emit_index_event(&tx, &wake, BackendEvent::QuotaLoaded { snapshots });
+    });
+}
+
+/// Fetches quota windows for the given providers, records the result in the
+/// local cache and emits the updated snapshots.
+fn spawn_quota_refresh(
+    providers: Vec<QuotaProvider>,
+    tx: UnboundedSender<BackendEvent>,
+    wake: Wake,
+) {
+    tokio::spawn(async move {
+        let now = quota_now_ms();
+        let mut fetched: Vec<(QuotaProvider, QuotaStatus)> = Vec::new();
+        for provider in providers {
+            let request =
+                tokio::task::spawn_blocking(move || -> Result<QuotaRequest, QuotaStatus> {
+                    match quota::resolve_credentials(provider) {
+                        Ok(credentials) => quota::adapter(provider).build_request(&credentials),
+                        Err(detail) => Err(QuotaStatus::Unknown { detail }),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(QuotaStatus::Unknown {
+                        detail: "Credential lookup failed.".into(),
+                    })
+                });
+            let status = match request {
+                Ok(request) => match quota_http_get(&request).await {
+                    Ok((code, payload)) => {
+                        quota::status_from_response(provider, code, payload, now)
+                    }
+                    Err(detail) => QuotaStatus::Unknown { detail },
+                },
+                Err(status) => status,
+            };
+            fetched.push((provider, status));
+        }
+        let snapshots = tokio::task::spawn_blocking(move || -> Vec<CachedQuota> {
+            let mut cache = QuotaCache::load();
+            for (provider, status) in fetched {
+                cache.record(provider, status, now);
+            }
+            let _ = cache.save();
+            cache.snapshots.into_values().collect()
+        })
+        .await
+        .unwrap_or_default();
+        emit_index_event(&tx, &wake, BackendEvent::QuotaLoaded { snapshots });
+    });
 }
 
 fn session_index_meta(session: &Session, server_key: &str) -> IndexedSession {
@@ -623,6 +894,10 @@ impl Inner {
             models: Vec::new(),
             housekeeping_model,
             worktree_root,
+            pending_usage: HashMap::new(),
+            known_usage: HashMap::new(),
+            next_usage_flush: None,
+            usage_in_flight: Arc::new(AtomicBool::new(false)),
         };
         inner
             .extensions
@@ -749,6 +1024,10 @@ impl Inner {
                     Some(result) = self.goal_rx.recv() => {
                         self.handle_goal_result(result).await;
                     }
+                    _ = tokio::time::sleep_until(self.next_usage_flush.unwrap_or_else(Instant::now)), if self.next_usage_flush.is_some() => {
+                        self.next_usage_flush = None;
+                        self.flush_usage_sync();
+                    }
                 }
             }
             if let Some(sub) = sub.take() {
@@ -819,6 +1098,7 @@ impl Inner {
         self.emit_scheduler_state();
         self.emit_goals();
         self.next_scheduler_tick = Some(Instant::now());
+        self.schedule_usage_all(false);
     }
 
     async fn connect(&mut self) {
@@ -1342,6 +1622,9 @@ impl Inner {
         if let Some(control) = self.handle_walkthrough_action(&action) {
             return control;
         }
+        if let Some(control) = self.handle_usage_action(&action).await {
+            return control;
+        }
         if let Some(control) = self.handle_search_action(&action).await {
             return control;
         }
@@ -1530,6 +1813,9 @@ impl Inner {
             Action::DeleteSession(id) => match client.delete_session(&id).await {
                 Ok(()) => {
                     self.known_sessions.remove(&id);
+                    // Usage roll-up rows are never removed for a deleted session.
+                    self.pending_usage.remove(&id);
+                    self.known_usage.remove(&id);
                     self.schedule_search_removal(&id);
                     self.emit(BackendEvent::SessionRemoved(id));
                     self.schedule_sessions();
@@ -1942,7 +2228,12 @@ impl Inner {
             | Action::CancelFuse { .. }
             | Action::WalkthroughLookup { .. }
             | Action::WalkthroughGenerate { .. }
-            | Action::WalkthroughCancel { .. } => {}
+            | Action::WalkthroughCancel { .. }
+            | Action::UsageLoad
+            | Action::UsageReset
+            | Action::UsageSyncNow
+            | Action::QuotaLoad
+            | Action::QuotaRefresh { .. } => {}
             Action::SearchMessages { .. }
             | Action::RefreshSearchStatus
             | Action::ReindexSearch
@@ -3566,6 +3857,109 @@ impl Inner {
         if !self.pending_search_sessions.is_empty() {
             self.arm_search_flush(Duration::from_millis(450));
         }
+        self.remember_usage_sessions(sessions, &server_key);
+    }
+
+    /// Records session metadata for the usage roll-up and queues sessions
+    /// whose metadata changed since the last time they were seen.
+    fn remember_usage_sessions(&mut self, sessions: &[Session], server_key: &str) {
+        let mut queued = false;
+        for session in sessions {
+            let project_key = if !session.project_id.trim().is_empty() {
+                session.project_id.clone()
+            } else {
+                session
+                    .location
+                    .as_ref()
+                    .map(|location| location.directory.clone())
+                    .unwrap_or_default()
+            };
+            let meta = UsageSyncMeta {
+                session_id: session.id.clone(),
+                server_key: server_key.to_string(),
+                project_key,
+                updated_ms: session.time.updated.round() as i64,
+                created_ms: session.time.created.round() as i64,
+            };
+            if self.known_usage.get(&meta.session_id) == Some(&meta) {
+                continue;
+            }
+            self.known_usage
+                .insert(meta.session_id.clone(), meta.clone());
+            self.pending_usage
+                .insert(meta.session_id.clone(), PendingUsage { meta, force: false });
+            queued = true;
+        }
+        if queued {
+            self.arm_usage_flush(USAGE_SYNC_DELAY);
+        }
+    }
+
+    fn schedule_usage_all(&mut self, force: bool) {
+        let metas: Vec<UsageSyncMeta> = self.known_usage.values().cloned().collect();
+        if metas.is_empty() {
+            return;
+        }
+        for meta in metas {
+            self.pending_usage
+                .insert(meta.session_id.clone(), PendingUsage { meta, force });
+        }
+        self.arm_usage_flush(USAGE_SYNC_DELAY);
+    }
+
+    fn schedule_usage_session(&mut self, session_id: &str, force: bool) {
+        if let Some(meta) = self.known_usage.get(session_id).cloned() {
+            self.pending_usage
+                .insert(meta.session_id.clone(), PendingUsage { meta, force });
+            self.arm_usage_flush(USAGE_SYNC_DELAY);
+        }
+    }
+
+    fn arm_usage_flush(&mut self, delay: Duration) {
+        let due = Instant::now() + delay;
+        self.next_usage_flush = Some(match self.next_usage_flush {
+            Some(current) => current.min(due),
+            None => due,
+        });
+    }
+
+    /// Starts one bounded background usage pass (at most [`USAGE_SYNC_BATCH`]
+    /// sessions). More pending sessions re-arm the timer instead of running
+    /// unbounded work in a single tick.
+    fn flush_usage_sync(&mut self) {
+        if self.pending_usage.is_empty() {
+            return;
+        }
+        if self.usage_in_flight.swap(true, Ordering::SeqCst) {
+            self.arm_usage_flush(USAGE_SYNC_BUSY_RETRY);
+            return;
+        }
+        let mut batch: Vec<PendingUsage> = Vec::new();
+        let mut ids: Vec<String> = self.pending_usage.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            if batch.len() >= USAGE_SYNC_BATCH {
+                break;
+            }
+            if let Some(item) = self.pending_usage.remove(&id) {
+                batch.push(item);
+            }
+        }
+        if !self.pending_usage.is_empty() {
+            self.arm_usage_flush(USAGE_SYNC_RETRY);
+        }
+        let Some(path) = usage_store_path() else {
+            self.usage_in_flight.store(false, Ordering::SeqCst);
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let in_flight = self.usage_in_flight.clone();
+        tokio::spawn(async move {
+            run_usage_pass(client, path, batch, tx, wake).await;
+            in_flight.store(false, Ordering::SeqCst);
+        });
     }
 
     fn schedule_search_removal(&mut self, session_id: &str) {
@@ -3703,6 +4097,72 @@ impl Inner {
                 .connections
                 .active_connection()
                 .is_some_and(|connection| connection.is_ssh())
+    }
+
+    async fn handle_usage_action(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::UsageLoad => {
+                spawn_usage_load(self.tx.clone(), self.wake.clone());
+                Some(Control::Continue)
+            }
+            Action::UsageReset => {
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(
+                        || -> Result<(Vec<UsageRow>, usize), String> {
+                            let mut store = UsageStore::open_default()?;
+                            store.reset()?;
+                            let rows = store.rollup()?;
+                            Ok((rows, store.project_count()))
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| Err(format!("usage reset task failed: {error}")));
+                    match result {
+                        Ok((rows, projects)) => emit_index_event(
+                            &tx,
+                            &wake,
+                            BackendEvent::UsageLoaded {
+                                rows,
+                                projects,
+                                error: None,
+                            },
+                        ),
+                        Err(error) => emit_index_event(
+                            &tx,
+                            &wake,
+                            BackendEvent::UsageLoaded {
+                                rows: Vec::new(),
+                                projects: 0,
+                                error: Some(error),
+                            },
+                        ),
+                    }
+                });
+                self.pending_usage.clear();
+                self.schedule_usage_all(true);
+                Some(Control::Continue)
+            }
+            Action::UsageSyncNow => {
+                self.schedule_usage_all(true);
+                spawn_usage_load(self.tx.clone(), self.wake.clone());
+                Some(Control::Continue)
+            }
+            Action::QuotaLoad => {
+                spawn_quota_cache_load(self.tx.clone(), self.wake.clone());
+                Some(Control::Continue)
+            }
+            Action::QuotaRefresh { providers } => {
+                let wanted: Vec<QuotaProvider> = providers
+                    .iter()
+                    .filter_map(|id| QuotaProvider::parse(id))
+                    .collect();
+                spawn_quota_refresh(wanted, self.tx.clone(), self.wake.clone());
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
     }
 
     async fn handle_search_action(&mut self, action: &Action) -> Option<Control> {
@@ -5365,6 +5825,9 @@ impl Inner {
                 self.emit(BackendEvent::Connection(Connection::Ready));
                 self.schedule_sessions();
                 self.schedule_messages();
+                // Re-queue any usage syncs that were dropped while offline;
+                // already-synced sessions are skipped cheaply on a worker.
+                self.schedule_usage_all(false);
             }
             LiveEvent::TransportDisconnected(reason) => {
                 self.emit(BackendEvent::Connection(Connection::Reconnecting(
@@ -5376,6 +5839,9 @@ impl Inner {
             }
             LiveEvent::SessionDeleted { session_id } => {
                 self.known_sessions.remove(session_id);
+                // Usage roll-up rows are never removed for a deleted session.
+                self.pending_usage.remove(session_id);
+                self.known_usage.remove(session_id);
                 self.schedule_search_removal(session_id);
                 self.schedule_sessions();
             }
@@ -5454,6 +5920,8 @@ impl Inner {
             self.pending_search_sessions
                 .insert(session_id.clone(), meta);
             self.arm_search_flush(Duration::from_millis(700));
+            // Re-read this session for the usage roll-up once the turn settles.
+            self.schedule_usage_session(session_id, true);
         }
         self.emit(BackendEvent::Live(event));
     }
@@ -7785,6 +8253,8 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::WalkthroughLoaded { .. } => "walkthrough-loaded",
         BackendEvent::ScheduledTasks { .. } => "scheduled-tasks",
         BackendEvent::Goals(_) => "goals",
+        BackendEvent::UsageLoaded { .. } => "usage-loaded",
+        BackendEvent::QuotaLoaded { .. } => "quota-loaded",
     }
 }
 

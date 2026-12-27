@@ -96,7 +96,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .show(ui, |ui| transcript(ui, app, &p, &session_id, area_rect))
         .inner;
 
+    let ctx = ui.ctx().clone();
     composer::floating(ui, app, Some(session_id.clone()), false, area_rect);
+    // Lead-lite strip (brief + digest) and one-time running cost notice.
+    crate::leads_ui::overlay(&ctx, app, &session_id, &p, area_rect);
     app.md.scale = 1.0;
 
     let dock = dock_metrics(ui.ctx(), &session_id, area_rect);

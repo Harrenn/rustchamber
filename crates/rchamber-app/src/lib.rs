@@ -8,14 +8,17 @@ pub mod files;
 pub mod format;
 pub mod github;
 pub mod goals;
+pub mod leads;
 pub mod live;
 pub mod multirun;
 pub mod oneshot;
+pub mod quota;
 pub mod scheduled;
 pub mod scheduler;
 pub mod search;
 pub mod snippets;
 pub mod state;
+pub mod usage;
 pub mod vault;
 pub mod walkthrough;
 pub mod workspace;
@@ -48,13 +51,26 @@ pub use github::{
     HttpTransport, PullStatus, ReviewComment, build_failed_checks_context,
     build_review_comments_context, parse_github_remote,
 };
+pub use leads::{
+    ChildSignal, Digest, DigestInput, DigestItem, DigestKind, LEADS_FILE, Lead, LeadBrief,
+    LeadStore, MAX_BRIEF_CHARS, build_digest, format_elapsed,
+};
+pub use quota::{
+    CachedQuota, Pace, QuotaAdapter, QuotaCache, QuotaCredentials, QuotaProvider, QuotaStatus,
+    QuotaUnit, QuotaWindow,
+};
 pub use search::{
     IndexedMessage, IndexedSession, SearchHit, SearchIndexStatus, SearchScope, SearchStore,
     default_search_path, extract_indexed_messages, snippet_around,
 };
 pub use state::{
     AppModel, BinaryCheckState, BootState, Chat, CommitDraftView, GitBlob, GitBranchView,
-    GitHubView, GitView, PendingPermission, ProbeState, ScheduledState, Startup, Toast, now_ms,
+    GitHubView, GitView, PendingPermission, ProbeState, QuotaView, ScheduledState, Startup, Toast,
+    UsageView, now_ms,
+};
+pub use usage::{
+    CostLevel, DayUsage, ModelUsage, UsageRange, UsageRow, UsageStore, UsageSummary, UsageSyncMeta,
+    classify_cost, default_usage_path, export_csv, summarize, validate_cost_thresholds,
 };
 pub use walkthrough::{
     StoredWalkthrough, Walkthrough, WalkthroughError, WalkthroughPayload, WalkthroughSource,
