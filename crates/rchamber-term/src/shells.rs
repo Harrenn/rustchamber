@@ -232,6 +232,7 @@ fn push(shells: &mut Vec<ShellOption>, path: String) {
     shells.push(ShellOption { path, label });
 }
 
+#[cfg(target_os = "windows")]
 fn find_in_path(names: &[&str]) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
