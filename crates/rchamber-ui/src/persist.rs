@@ -7,6 +7,7 @@ use crate::theme_store::ThemeSettings;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)] pub simple:crate::simple::Options,
     #[serde(default = "default_theme")]
     pub theme: ThemeMode,
     #[serde(default)]
@@ -97,6 +98,7 @@ impl Default for Settings {
             endpoint: None,
             password: None,
             ui_scale: 1.0,
+            simple:Default::default(),
             compact_density: false,
             reduce_motion: false,
             accent: None,

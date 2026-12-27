@@ -44,6 +44,7 @@ pub enum Action {
     SetViewerSelection(Option<Value>),
     SelectSession(String),
     CreateSession {
+        swarm: bool,
         directory: String,
         prompt: Option<String>,
         files: Vec<PromptFile>,
@@ -52,6 +53,7 @@ pub enum Action {
         allow_all: bool,
     },
     Send {
+        swarm: bool,
         session_id: String,
         text: String,
         files: Vec<PromptFile>,

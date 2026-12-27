@@ -796,6 +796,7 @@ impl Inner {
                 self.activate(client, id).await;
             }
             Action::CreateSession {
+                swarm,
                 directory,
                 prompt,
                 files,
@@ -830,7 +831,7 @@ impl Inner {
                         self.emit(BackendEvent::SessionUpsert(Box::new(session)));
                         self.activate(client.clone(), id.clone()).await;
                         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
-                            self.send_prompt(&client, &id, &prompt, &files, "steer")
+                            self.send_prompt_mode(&client, &id, &prompt, &files, "steer",swarm)
                                 .await;
                         }
                     }
@@ -840,6 +841,7 @@ impl Inner {
                 }
             }
             Action::Send {
+                swarm,
                 session_id,
                 text,
                 files,
@@ -848,7 +850,7 @@ impl Inner {
                 if text.trim().is_empty() && files.is_empty() {
                     return Control::Continue;
                 }
-                self.send_prompt(&client, &session_id, &text, &files, &delivery)
+                self.send_prompt_mode(&client, &session_id, &text, &files, &delivery,swarm)
                     .await;
             }
             Action::LoadInbox(session_id) => {
@@ -2441,6 +2443,17 @@ impl Inner {
         files: &[rchamber_api::PromptFile],
         delivery: &str,
     ) {
+        self.send_prompt_mode(client,session_id,text,files,delivery,false).await;
+    }
+    async fn send_prompt_mode(
+        &mut self,
+        client: &Client,
+        session_id: &str,
+        text: &str,
+        files: &[rchamber_api::PromptFile],
+        delivery: &str,
+        swarm: bool,
+    ) {
         let expanded = self.expand_snippets(text, client);
         let active = self.extensions.active();
         let blocks: Vec<String> = active
@@ -2493,7 +2506,7 @@ impl Inner {
         }
         let text = expanded.as_str();
         match client
-            .prompt_full(session_id, text, &files, Some(delivery))
+            .prompt_mode(session_id, text, &files, Some(delivery),swarm)
             .await
         {
             Ok(_) => {

@@ -3376,6 +3376,8 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     });
     ui.add_space(PAGE_HEADER_GAP);
 
+    settings_card(ui,p,|ui|crate::simple::settings(ui,app));
+    ui.add_space(CARD_GAP);
     let active = app.model.connections.active_id().map(str::to_string);
     let mut action: Option<ServerAction> = None;
     if let Some(next) = connection_card(ui, p, None, active.is_none(), &app.model.connection) {

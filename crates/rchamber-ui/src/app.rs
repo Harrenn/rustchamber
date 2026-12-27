@@ -342,6 +342,8 @@ impl ConnectionDialogState {
 
 #[derive(Default)]
 pub struct UiState {
+    pub swarm_enabled:bool,
+    pub neon:crate::simple::Run,
     pub show_settings: bool,
     pub show_changes: bool,
     pub surface: Surface,

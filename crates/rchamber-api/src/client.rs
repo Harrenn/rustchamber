@@ -515,8 +515,20 @@ impl Client {
         files: &[PromptFile],
         delivery: Option<&str>,
     ) -> Result<Value, ApiError> {
+        self.prompt_mode(session,text,files,delivery,false).await
+    }
+    pub async fn prompt_mode(
+        &self,
+        session: &str,
+        text: &str,
+        files: &[PromptFile],
+        delivery: Option<&str>,
+        swarm:bool,
+    ) -> Result<Value, ApiError> {
         #[derive(Serialize)]
         struct Body<'a> {
+            #[serde(skip_serializing_if="Option::is_none")]
+            skills: Option<Value>,
             text: &'a str,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             files: Vec<&'a PromptFile>,
@@ -526,6 +538,7 @@ impl Client {
         self.post(
             &format!("/api/session/{session}/prompt"),
             &Body {
+                skills:swarm.then(||serde_json::json!([{"id":"swarm"}])),
                 text,
                 files: files.iter().collect(),
                 delivery,

@@ -162,6 +162,7 @@ fn block_host(app: &RustChamber, session_id: &str) -> crate::blocks::BlockHost {
                 return;
             }
             let _ = send_actions.send(rchamber_app::Action::Send {
+                    swarm: false,
                 session_id: send_session.clone(),
                 text,
                 files: Vec::new(),
@@ -357,6 +358,8 @@ fn transcript(
     let mut load_older = false;
     let mut open_file: Option<String> = None;
     let mut approvals: Vec<Action> = Vec::new();
+    let local=app.model.connections.active_id().is_none();
+    let agy_plan=app.settings.simple.neon_plan;
     let mut md = std::mem::take(&mut app.md);
 
     if let Some(timeline) = &held {
@@ -405,8 +408,19 @@ fn transcript(
                 } else {
                     let turns = build_turns(&messages);
                     let retired = retired_turns(&turns);
+                    let last_request=turns.iter().rposition(|t|t.user.is_some()||!t.steps.is_empty());
                     for (index, turn) in turns.iter().enumerate() {
                         turn_view(ui, p, &mut md, turn, retired[index], &mut open_file);
+                        if agy_plan && last_request==Some(index) && !chat.busy && chat.pending.is_empty() && chat.agent.as_deref()==Some("plan") && let Some(i)=final_step(turn) && turn.steps[i].agent.as_deref()==Some("plan") && turn.steps[i].error.is_none(){
+                            let step=turn.steps[i];let dir=chat.session.directory().unwrap_or_default();
+                            let runnable=local && std::path::Path::new(dir).is_absolute() && !app.ui.neon.running() && app.ui.neon.message!=step.id;
+                            if ui.add_enabled(runnable,egui::Button::new("Implement with Neon Orchestrator")).on_hover_text("Send this plan to sandboxed AGY in this local project. Bypasses Swarm.").clicked(){
+                                let answer=step.content.iter().filter_map(|p|if let Part::Text(t)=p{Some(t.text.as_str())}else{None}).collect::<Vec<_>>().join("\n");
+                                let request=turn.user.map(|u|u.text.as_str()).unwrap_or_default();
+                                let plan=format!("Request: {request}\nApproved plan:\n{answer}");
+                                app.ui.neon.start(ui.ctx().clone(),session_id.into(),step.id.clone(),dir.into(),plan);
+                            }
+                        }
                     }
                 }
                 if let Some(error) = &chat.error {
@@ -418,7 +432,8 @@ fn transcript(
                     ui.add_space(12.0);
                     approval_card(ui, p, request, index, pending.len(), &mut approvals);
                 }
-                tail_space(ui, session_id, area_rect, busy);
+                app.ui.neon.render(ui,session_id);
+                tail_space(ui, session_id, area_rect, busy || agy_plan);
                 if pinned {
                     ui.scroll_to_cursor_animation(
                         Some(Align::BOTTOM),

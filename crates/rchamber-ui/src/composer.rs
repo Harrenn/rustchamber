@@ -1084,6 +1084,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         }
         if !handled {
             let (text, guide) = expand_extension_command(&raw);
+            let opts=&app.settings.simple;
+            let decorated=opts.prompt(&text,app.ui.swarm_enabled,current_agent(app).as_deref()==Some("plan"));
+            let swarm=decorated!=text;
+            let text=decorated;
             let mut files = app.model.attachments_for(&key);
             if let Some(guide) = guide {
                 files.push(guide);
@@ -1103,6 +1107,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 }
                 app.model.workspace_store.save();
                 actions.push(Action::CreateSession {
+                    swarm,
                     directory,
                     prompt: Some(text),
                     files,
@@ -1122,6 +1127,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                     });
                 }
                 actions.push(Action::Send {
+                    swarm,
                     session_id: id.clone(),
                     text,
                     files,
@@ -1670,7 +1676,7 @@ fn agent_label(app: &RustChamber) -> String {
     current_agent(app)
         .and_then(|id| app.model.agents.iter().find(|entry| entry.id == id))
         .map(|entry| entry.name.clone())
-        .unwrap_or_else(|| "Build".into())
+        .unwrap_or_else(|| if current_agent(app).as_deref()==Some("plan"){"Plan".into()}else{"Build".into()})
 }
 
 fn effort_label(app: &RustChamber) -> Option<String> {
@@ -1745,7 +1751,12 @@ fn composer_footer(
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
                 let compact = ui.available_width() < 560.0;
                 composer_attachment_controls(ui, app, p, key);
-                if !compact {
+                let plan=current_agent(app).as_deref()==Some("plan");
+                let swarm=&app.settings.simple;
+                let disabled=plan || swarm.worker().is_empty();
+                let label=if app.ui.swarm_enabled && !disabled {"Swarm ✓"}else{"Swarm"};
+                if ui.add_enabled(!disabled,egui::Button::new(label).selected(app.ui.swarm_enabled && !disabled)).on_hover_text(if plan {"Plan takes priority".into()}else if disabled {"Choose a model in Settings → General".into()}else{format!("Use the swarm skill · up to {} × {}",swarm.limit,swarm.worker())}).clicked(){app.ui.swarm_enabled=!app.ui.swarm_enabled;}
+                if !compact && ui.available_width()>600.0 {
                     if footer_chip(ui, p, "@ Files", None).clicked() {
                         insert_text_at_caret(ui.ctx(), text_id, draft, "@");
                         ui.memory_mut(|memory| memory.request_focus(text_id));
