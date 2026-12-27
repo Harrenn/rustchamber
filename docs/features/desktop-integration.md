@@ -45,7 +45,7 @@ Options:
 - `--workspace <folder>`: start with this project folder. Read by `RustChamber::new` when `RCHAMBER_WORKSPACE` is unset.
 - `--summon`: show and focus the running window.
 - `--new-instance`: start another window without contacting or joining the single-instance bridge.
-- Positional `rchamber://...`: validated with `rchamber_ext::parse_session_link` or `parse_install_link`.
+- Positional `rchamber://...`: validated with `rchamber_ext::parse_session_link`, `parse_install_link`, or `parse_connect_link` (see [`platform-appetite.md`](platform-appetite.md) for the `rchamber://connect` format).
 - `-V`, `--version`, `-h`, `--help`, `ext check <folder>` keep their previous behavior.
 
 Invalid options, session ids, or links print a readable error and exit with code 2. The extension worker flag is still checked before parsing.
@@ -63,7 +63,7 @@ Frame rules:
 - Cap request frames at 8 KiB, responses at 1 KiB, link values at 2 KiB, and tokens at 128 characters.
 - Tokens are 32 random bytes hex-encoded (OS RNG, with a hashed process-entropy fallback).
 - Every request must carry a valid hex token; the server compares it in constant time and answers `{"ok":false,"error":"unauthorized"}` on mismatch.
-- Unknown JSON fields, wrong `kind`, value on `summon`/`focus`, missing value on `link`, and links that fail `parse_install_link`/`parse_session_link` are rejected before anything is queued.
+- Unknown JSON fields, wrong `kind`, value on `summon`/`focus`, missing value on `link`, and links that fail `parse_install_link`/`parse_session_link`/`parse_connect_link` are rejected before anything is queued. Connect links can carry a token, so validation errors never echo the raw link.
 - Reads have an 800 ms socket timeout and a 2 s overall deadline so a local client cannot pin the listener thread.
 
 `link` enqueues through `os_integration::enqueue_link` and requests a wake. `summon` requests a summon with attention. `focus` requests a wake. A plain launch forwards `focus`; `--open-session` and links forward as `link`; `--summon` forwards `summon`; combinations send links first and then `summon`.

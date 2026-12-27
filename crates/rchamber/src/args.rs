@@ -1,6 +1,6 @@
 //! Pure command-line parser for the RustChamber binary.
 
-use rchamber_ext::{parse_install_link, parse_session_link};
+use rchamber_ext::{parse_connect_link, parse_install_link, parse_session_link};
 
 pub const IMPORT_USAGE: &str = "usage: rchamber import <path> [--apply] [--replace] [--merge] [--include-drafts] [--copy-snippets] [--keep-missing] [--json]";
 pub const EXPORT_USAGE: &str = "usage: rchamber export <dir> [--json]";
@@ -54,6 +54,9 @@ Links:
   rchamber://session/<id>                      Open a session
   rchamber://extensions/install?path=<folder>  Review an extension folder
   rchamber://extensions/install?url=<https>    Review an extension archive
+  rchamber://connect?url=<https-url>[&label=<name>][&token=<secret>]
+                                               Review a server link (never auto-connects;
+                                               http is limited to loopback/private hosts)
 ";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -433,14 +436,22 @@ pub fn validate_session_id(value: &str) -> Result<String, String> {
     }
 }
 
-/// Deep links must be either an extension install link or a session link.
+/// Deep links must be a session link, an extension install link, or a
+/// connect link. Connect links may carry a token, so never echo the full link
+/// on error (it could contain a secret).
 pub fn validate_link(link: &str) -> Result<(), String> {
     if parse_install_link(link).is_some() || parse_session_link(link).is_some() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Invalid link \"{link}\": expected rchamber://session/<id> or rchamber://extensions/install?path=<folder>|url=<https-url>."
-        ))
+        return Ok(());
+    }
+    match parse_connect_link(link) {
+        Ok(_) => Ok(()),
+        Err(error) if link.to_ascii_lowercase().starts_with("rchamber://connect") => Err(format!(
+            "Invalid connect link: {error}"
+        )),
+        Err(_) => Err(
+            "Invalid link: expected rchamber://session/<id>, rchamber://extensions/install?path=<folder>|url=<https-url>, or rchamber://connect?url=<https-url>[&label=<name>][&token=<secret>]."
+                .to_string(),
+        ),
     }
 }
 
@@ -540,6 +551,24 @@ mod tests {
         assert!(parse_args(&["--open-session", "ses_../evil"]).is_err());
         assert!(parse_args(&["--open-session", "ses_has space"]).is_err());
         assert!(parse_args(&["--open-session", &format!("ses_{}", "a".repeat(130))]).is_err());
+    }
+
+    #[test]
+    fn accepts_connect_links_and_never_echoes_tokens_in_errors() {
+        let link = "rchamber://connect?url=https%3A%2F%2Fexample.com&label=Team&token=topsecret";
+        let parsed = launch(&[link]);
+        assert_eq!(parsed.links, vec![link.to_string()]);
+        assert!(
+            parse_args(&["rchamber://connect?url=http%3A%2F%2Fexample.com&token=topsecret"])
+                .is_err()
+        );
+        let error =
+            parse_args(&["rchamber://connect?url=http%3A%2F%2Fexample.com&token=topsecret"])
+                .unwrap_err();
+        assert!(!error.contains("topsecret"), "{error}");
+        let error =
+            parse_args(&["rchamber://connect?header=Authorization&token=topsecret"]).unwrap_err();
+        assert!(!error.contains("topsecret"), "{error}");
     }
 
     #[test]

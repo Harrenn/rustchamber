@@ -302,6 +302,71 @@ fn zone_card_fill(p: &Palette) -> Color32 {
     }
 }
 
+fn connect_link_save_allowed(status: &rchamber_api::ProbeStatus) -> bool {
+    matches!(
+        status,
+        rchamber_api::ProbeStatus::Ok { .. }
+            | rchamber_api::ProbeStatus::UpdateRecommended { .. }
+            | rchamber_api::ProbeStatus::Auth
+    )
+}
+
+fn connect_link_probe_message(status: &rchamber_api::ProbeStatus, has_token: bool) -> String {
+    match status {
+        rchamber_api::ProbeStatus::Ok { latency_ms } => {
+            format!("Server answered as a compatible OpenCode server in {latency_ms} ms.")
+        }
+        rchamber_api::ProbeStatus::UpdateRecommended { version } => format!(
+            "Server answered with OpenCode {version}; RustChamber targets OpenCode 2.0 and recommends updating."
+        ),
+        rchamber_api::ProbeStatus::Auth => {
+            if has_token {
+                "The server still asks for authentication; the token in this link may be wrong or expired.".into()
+            } else {
+                "The server asks for a password or token, but this link does not include one. You can save it and add credentials when editing the connection.".into()
+            }
+        }
+        rchamber_api::ProbeStatus::Incompatible { version } => format!(
+            "The server reports OpenCode {version}, which this app cannot use. Saving is disabled."
+        ),
+        rchamber_api::ProbeStatus::WrongService => {
+            "Something answered, but it is not an OpenCode server. Saving is disabled.".into()
+        }
+        rchamber_api::ProbeStatus::Unreachable { reason } => format!(
+            "Could not reach the server: {reason}. Saving is disabled; check the address and try again."
+        ),
+    }
+}
+
+fn connect_link_field(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [104.0, 18.0],
+            egui::Label::new(
+                RichText::new(label)
+                    .font(theme::font_medium(11.5))
+                    .color(p.fg_muted),
+            ),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(value)
+                    .font(theme::font_mono(11.5))
+                    .color(p.fg),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// A pending `rchamber://connect` confirmation. The link's token, if any, is
+/// kept only in memory for the probe/save flow and is never displayed.
+#[derive(Clone)]
+pub struct PendingConnectLink {
+    pub link: rchamber_ext::ConnectLink,
+    pub probe_request: u64,
+}
+
 #[derive(Clone)]
 pub struct ConnectionDialogState {
     pub id: Option<String>,
@@ -416,6 +481,10 @@ pub struct UiState {
     pub extension_widths: HashMap<String, f32>,
     pub extension_user_widths: HashSet<String>,
     pub pending_extension_install: Option<rchamber_ext::InstallLink>,
+    pub pending_connect_link: Option<crate::app::PendingConnectLink>,
+    pub connect_probe_request: u64,
+    pub theme_import_error: Option<String>,
+    pub theme_import_notice: Option<String>,
     pub extension_path: String,
     pub extension_approval: Option<String>,
     pub extension_remove: Option<String>,
@@ -498,6 +567,7 @@ pub struct RustChamber {
     last_active_project: Option<String>,
     last_viewer_selection: Option<String>,
     pub os: crate::os_integration::State,
+    pub policy: rchamber_trust::Policy,
 }
 
 /// Returns the action to send when the viewer selection JSON published by the
@@ -522,6 +592,17 @@ impl RustChamber {
         theme::install_fonts(&cc.egui_ctx);
         let mut settings = Settings::load();
         crate::perf::startup_checkpoint("settings_loaded");
+        let policy = rchamber_trust::Policy::load();
+        for line in policy.override_summary() {
+            if policy.error.is_some() {
+                tracing::warn!(target: "rchamber_ui::policy", "{line}");
+            } else {
+                tracing::info!(target: "rchamber_ui::policy", "{line}");
+            }
+        }
+        if let Some(pinned) = &policy.opencode_binary {
+            settings.opencode_binary = Some(pinned.clone());
+        }
         let system_dark = matches!(cc.egui_ctx.system_theme(), Some(egui::Theme::Dark));
         let migrated = settings.theme_migrated;
         settings.resolve_theme_migration(system_dark);
@@ -734,28 +815,46 @@ impl RustChamber {
         let (endpoint, password, ssh, ssh_directory) = {
             let keychain = rchamber_app::vault::keychain_store();
             let connection_secrets = rchamber_app::ConnectionSecrets::load();
-            match model.connections.active_connection() {
-                Some(connection) if connection.is_ssh() => (
-                    None,
-                    None,
-                    Some(connection.ssh.clone()),
-                    Some(if connection.remote_directory.trim().is_empty() {
-                        ".".to_string()
-                    } else {
-                        connection.remote_directory.clone()
-                    }),
-                ),
-                Some(connection) => (
-                    Some(connection.endpoint.clone()),
-                    rchamber_app::resolve_connection_password(
-                        connection,
-                        &connection_secrets,
-                        keychain,
+            let blocked = model
+                .connections
+                .active_connection()
+                .filter(|connection| match connection.kind {
+                    rchamber_app::ConnectionKind::Endpoint => !policy.network_allowed(),
+                    rchamber_app::ConnectionKind::Ssh => !policy.ssh_allowed(),
+                })
+                .map(|connection| connection.display_name());
+            if let Some(name) = blocked {
+                model.toast(
+                    ToastKind::Warning,
+                    format!(
+                        "{name} is blocked by managed policy. Starting with the managed local server instead."
                     ),
-                    None,
-                    None,
-                ),
-                None => (None, None, None, None),
+                );
+                (None, None, None, None)
+            } else {
+                match model.connections.active_connection() {
+                    Some(connection) if connection.is_ssh() => (
+                        None,
+                        None,
+                        Some(connection.ssh.clone()),
+                        Some(if connection.remote_directory.trim().is_empty() {
+                            ".".to_string()
+                        } else {
+                            connection.remote_directory.clone()
+                        }),
+                    ),
+                    Some(connection) => (
+                        Some(connection.endpoint.clone()),
+                        rchamber_app::resolve_connection_password(
+                            connection,
+                            &connection_secrets,
+                            keychain,
+                        ),
+                        None,
+                        None,
+                    ),
+                    None => (None, None, None, None),
+                }
             }
         };
         let config = LaunchConfig {
@@ -787,7 +886,7 @@ impl RustChamber {
         let mut os = crate::os_integration::State::default();
         crate::os_integration::init(&cc.egui_ctx, &mut os, &settings);
 
-        let this = Self {
+        let mut this = Self {
             model,
             backend,
             updates,
@@ -810,7 +909,11 @@ impl RustChamber {
             last_active_project: initial_workspace,
             last_viewer_selection: None,
             os,
+            policy,
         };
+        if let Some(error) = this.policy.error.clone() {
+            this.model.toast(ToastKind::Warning, error);
+        }
         // Network Git operations that were still running when the app last
         // stopped are marked outcome_unknown so the Git panel can show the
         // banner. Nothing is retried automatically.
@@ -1244,8 +1347,187 @@ impl RustChamber {
                 self.open_session(id);
                 continue;
             }
+            match rchamber_ext::parse_connect_link(&link) {
+                Ok(connect) => {
+                    if !self.policy.network_allowed() {
+                        self.model.toast(
+                            ToastKind::Warning,
+                            "Server links are disabled by managed policy (allow_network is false).",
+                        );
+                        continue;
+                    }
+                    self.ui.connect_probe_request =
+                        self.ui.connect_probe_request.wrapping_add(1).max(1);
+                    let request_id = self.ui.connect_probe_request;
+                    let draft = rchamber_app::ConnectionDraft {
+                        id: None,
+                        name: connect.label.clone().unwrap_or_default(),
+                        kind: rchamber_app::ConnectionKind::Endpoint,
+                        value: connect.url.clone(),
+                        remote_directory: String::new(),
+                        password: connect.token.clone(),
+                    };
+                    self.ui.pending_connect_link = Some(PendingConnectLink {
+                        link: connect,
+                        probe_request: request_id,
+                    });
+                    self.backend
+                        .send(Action::ProbeConnection { draft, request_id });
+                    continue;
+                }
+                Err(error) if link.to_ascii_lowercase().starts_with("rchamber://connect") => {
+                    self.model.toast(
+                        ToastKind::Warning,
+                        format!("Could not open server link: {error}"),
+                    );
+                    continue;
+                }
+                Err(_) => {}
+            }
             self.model
-                .toast(ToastKind::Warning, format!("Unknown link: {link}"));
+                .toast(ToastKind::Warning, "Unknown link received.");
+        }
+    }
+
+    fn connect_link_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.ui.pending_connect_link.clone() else {
+            return;
+        };
+        let p = self.palette.clone();
+        let status = self
+            .model
+            .boot
+            .probe
+            .as_ref()
+            .filter(|probe| probe.request_id == pending.probe_request)
+            .and_then(|probe| probe.result.clone());
+        let can_confirm = status.as_ref().is_some_and(connect_link_save_allowed);
+        let mut close = false;
+        let mut confirm = false;
+        let link = &pending.link;
+        let id = Id::unique("connect-link-modal");
+        let outcome = crate::overlay::Modal::new(id, "Connect to a server?")
+            .width(520.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Connect to a server?")
+                        .font(theme::font_semibold(16.0))
+                        .color(p.fg),
+                );
+                ui.label(
+                    RichText::new(
+                        "This link asks RustChamber to save a server connection. Nothing connects until you choose it later.",
+                    )
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.fg_muted),
+                );
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(theme::HAIRLINE, p.border))
+                    .corner_radius(CornerRadius::same(theme::radius::MD))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 24.0).max(160.0));
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        connect_link_field(ui, &p, "Origin", &link.origin());
+                        connect_link_field(ui, &p, "Server URL", &link.url);
+                        connect_link_field(ui, &p, "Name", &link.display_name());
+                        connect_link_field(
+                            ui,
+                            &p,
+                            "Authentication",
+                            if link.has_token() {
+                                "Token included in the link (hidden; stored in the OS keychain when possible)"
+                            } else {
+                                "No token or password in this link"
+                            },
+                        );
+                    });
+                ui.add_space(6.0);
+                let (probe_text, probe_color) = match &status {
+                    None => (
+                        "Checking the server before saving…".to_string(),
+                        p.fg_muted,
+                    ),
+                    Some(status) => (
+                        connect_link_probe_message(status, link.has_token()),
+                        if connect_link_save_allowed(status) {
+                            p.success_text
+                        } else {
+                            p.warning_text
+                        },
+                    ),
+                };
+                ui.label(
+                    RichText::new(probe_text)
+                        .font(theme::font(theme::TEXT_UI_LABEL))
+                        .color(probe_color),
+                );
+                ui.label(
+                    RichText::new(
+                        "Only https URLs and http URLs on loopback or private networks are accepted. Credential headers in links are refused.",
+                    )
+                    .font(theme::font(theme::TEXT_MICRO))
+                    .color(p.fg_faint),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::button_ex(
+                        ui,
+                        "Save server",
+                        Some(Icon::Check),
+                        widgets::ButtonVariant::Primary,
+                        widgets::ButtonSize::App,
+                        can_confirm,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if outcome.result.cancel_reason().is_some() || close {
+            close = true;
+        }
+        if confirm && can_confirm {
+            let existing = self
+                .model
+                .connections
+                .connections()
+                .iter()
+                .find(|connection| {
+                    connection.kind == rchamber_app::ConnectionKind::Endpoint
+                        && connection.endpoint.trim().trim_end_matches('/')
+                            == link.url.trim().trim_end_matches('/')
+                })
+                .cloned();
+            let draft = rchamber_app::ConnectionDraft {
+                id: existing.as_ref().map(|connection| connection.id.clone()),
+                name: link
+                    .label
+                    .clone()
+                    .or_else(|| existing.as_ref().map(|connection| connection.name.clone()))
+                    .unwrap_or_default(),
+                kind: rchamber_app::ConnectionKind::Endpoint,
+                value: link.url.clone(),
+                remote_directory: String::new(),
+                password: link.token.clone().or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|connection| connection.password.clone())
+                }),
+            };
+            self.backend.send(Action::SaveConnection { draft });
+            close = true;
+        }
+        if close {
+            self.ui.pending_connect_link = None;
+            crate::overlay::forget(ctx, id);
         }
     }
 
@@ -1362,6 +1644,8 @@ impl RustChamber {
         }
     }
 
+    /// Modal prompt for one per-project capability request. Closing the modal
+    /// with Escape counts as "Not now" (deny).
     /// Modal prompt for one per-project capability request. Closing the modal
     /// with Escape counts as "Not now" (deny).
     fn capability_dialog(&mut self, ctx: &egui::Context) {
@@ -2665,6 +2949,7 @@ impl eframe::App for RustChamber {
         crate::chrome::titlebar_controls(&ctx, self, &p);
 
         self.extension_install_dialog(&ctx);
+        self.connect_link_dialog(&ctx);
         self.capability_dialog(&ctx);
         crate::first_run::show(&ctx, self);
         crate::tour::show(&ctx, self);

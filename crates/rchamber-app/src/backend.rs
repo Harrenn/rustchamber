@@ -262,6 +262,7 @@ struct Inner {
     /// Per-project OpenCode config trust decisions.
     project_trust: rchamber_trust::ProjectTrustStore,
     project_trust_path: Option<PathBuf>,
+    policy: rchamber_trust::Policy,
 }
 
 /// Result sent from a background goal evaluator task back to the actor.
@@ -836,6 +837,13 @@ impl Inner {
             .as_deref()
             .map(rchamber_trust::ProjectTrustStore::load)
             .unwrap_or_default();
+        let policy = rchamber_trust::Policy::load();
+        let mut config = config;
+        if let Some(pinned) = &policy.opencode_binary {
+            config.opencode_binary = Some(pinned.clone());
+        }
+        let extension_allowlist = policy.allowed_extensions.clone();
+        let allow_local_extensions = policy.local_extensions_allowed();
         let mut inner = Self {
             tx,
             wake,
@@ -866,7 +874,7 @@ impl Inner {
                     locale: "en".into(),
                     ..HostContext::default()
                 });
-                extensions.ensure_workers();
+                extensions.apply_policy(extension_allowlist, allow_local_extensions);
                 extensions
             },
             next_extension_status: Some(Instant::now() + Duration::from_millis(1_200)),
@@ -912,6 +920,7 @@ impl Inner {
             usage_in_flight: Arc::new(AtomicBool::new(false)),
             project_trust,
             project_trust_path,
+            policy,
         };
         inner
             .extensions
@@ -1119,6 +1128,23 @@ impl Inner {
 
     async fn connect(&mut self) {
         self.emit(BackendEvent::Connection(Connection::Connecting));
+        if (self.config.endpoint.is_some() && !self.policy.network_allowed())
+            || (self.config.ssh.is_some() && !self.policy.ssh_allowed())
+        {
+            let reason = if self.config.ssh.is_some() && !self.policy.ssh_allowed() {
+                "SSH connections are disabled by managed policy."
+            } else {
+                "Remote network connections are disabled by managed policy."
+            };
+            self.config.endpoint = None;
+            self.config.ssh = None;
+            self.config.password = None;
+            self.ssh_directory = None;
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Warning,
+                message: format!("{reason} Using the managed local server instead."),
+            });
+        }
         let started = Instant::now();
         let (target, connection) = self.boot_identity();
         self.last_boot_target = Some(target.clone());
@@ -1472,6 +1498,15 @@ impl Inner {
                 });
                 return Control::Continue;
             }
+            if let Some(connection) = &target
+                && let Some(reason) = self.connection_policy_error(connection.kind)
+            {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: reason.to_string(),
+                });
+                return Control::Continue;
+            }
             match target {
                 Some(connection) => self.use_connection(&connection),
                 None => {
@@ -1536,6 +1571,33 @@ impl Inner {
                         })));
                         return Control::Continue;
                     };
+                    if let Some(reason) = self.connection_policy_error(connection.kind) {
+                        let reason = reason.to_string();
+                        self.client = None;
+                        self.server = None;
+                        self.config.endpoint = None;
+                        self.config.ssh = None;
+                        self.config.password = None;
+                        self.ssh_directory = None;
+                        self.emit(BackendEvent::Connection(Connection::Failed(reason.clone())));
+                        self.emit(BackendEvent::BootOutcome(Box::new(BootOutcome {
+                            target: BootTarget::Connection(id.clone()),
+                            connection: Some(BootConnection {
+                                id: connection.id.clone(),
+                                name: connection.display_name(),
+                                kind: connection.kind,
+                                endpoint: (connection.kind == ConnectionKind::Endpoint)
+                                    .then(|| connection.endpoint.clone()),
+                                ssh: (connection.kind == ConnectionKind::Ssh)
+                                    .then(|| connection.ssh.clone()),
+                            }),
+                            missing: false,
+                            status: ProbeStatus::Unreachable { reason },
+                            cli: CliStatus::Missing,
+                            server_version: None,
+                        })));
+                        return Control::Continue;
+                    }
                     self.use_connection(&connection);
                     self.connections
                         .set_active(Some(id), crate::state::now_ms());
@@ -1548,11 +1610,30 @@ impl Inner {
         if let Action::ProbeConnection { draft, request_id } = &action {
             let request_id = *request_id;
             let draft = draft.clone();
-            let status = self.probe_draft(&draft).await;
+            let status = if let Some(reason) = self.connection_policy_error(draft.kind) {
+                ProbeStatus::Unreachable {
+                    reason: reason.to_string(),
+                }
+            } else {
+                self.probe_draft(&draft).await
+            };
             self.emit(BackendEvent::ProbeResult { request_id, status });
             return Control::Continue;
         }
         if let Action::ValidateBinary { path, request_id } = &action {
+            if let Some(pinned) = &self.policy.opencode_binary
+                && path.trim() != pinned
+            {
+                let request_id = *request_id;
+                self.emit(BackendEvent::BinaryValidated {
+                    request_id,
+                    path: path.clone(),
+                    result: Err(format!(
+                        "The OpenCode binary is pinned by managed policy to {pinned}."
+                    )),
+                });
+                return Control::Continue;
+            }
             let path = path.clone();
             let validation_path = path.clone();
             let request_id = *request_id;
@@ -1571,10 +1652,22 @@ impl Inner {
             return Control::Continue;
         }
         if let Action::SetOpencodeBinary { path } = &action {
-            self.config.opencode_binary = path
-                .as_ref()
-                .map(|path| path.trim().to_string())
-                .filter(|path| !path.is_empty());
+            if let Some(pinned) = &self.policy.opencode_binary {
+                self.config.opencode_binary = Some(pinned.clone());
+                if path.as_deref().map(str::trim) != Some(pinned.as_str()) {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Warning,
+                        message: format!(
+                            "The OpenCode binary is pinned by managed policy to {pinned}."
+                        ),
+                    });
+                }
+            } else {
+                self.config.opencode_binary = path
+                    .as_ref()
+                    .map(|path| path.trim().to_string())
+                    .filter(|path| !path.is_empty());
+            }
             if self.config.endpoint.is_none() && self.config.ssh.is_none() {
                 return Control::Reconnect;
             }
@@ -5040,6 +5133,15 @@ impl Inner {
     async fn handle_extension_action(&mut self, action: &Action) -> Option<Control> {
         match action {
             Action::InstallExtension { path } => {
+                if !self.policy.local_extensions_allowed() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message:
+                            "Installing folder or archive extensions is disabled by managed policy."
+                                .into(),
+                    });
+                    return Some(Control::Continue);
+                }
                 let path = std::path::PathBuf::from(path);
                 let result = if path
                     .extension()
@@ -5053,6 +5155,26 @@ impl Inner {
                     Ok(extension) => {
                         let name = extension.manifest.name.clone();
                         let id = extension.manifest.id.clone();
+                        if !self.policy.extension_allowed(&id) {
+                            let _ = self.extensions.remove(&id);
+                            self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+                            self.emit(BackendEvent::Toast {
+                                kind: ToastKind::Error,
+                                message: format!(
+                                    "{name} ({id}) is not allowed by managed policy and was not installed."
+                                ),
+                            });
+                            self.audit(
+                                "user",
+                                "extension",
+                                format!(
+                                    "Blocked install of extension {name} ({id}) by managed policy"
+                                ),
+                                "denied",
+                                json!({"extension": id}),
+                            );
+                            return Some(Control::Continue);
+                        }
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.emit(BackendEvent::ExtensionInstalled {
                             extension_id: id.clone(),
@@ -5087,10 +5209,39 @@ impl Inner {
                 Some(Control::Continue)
             }
             Action::InstallExtensionUrl { url } => {
+                if !self.policy.local_extensions_allowed() {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message:
+                            "Installing folder or archive extensions is disabled by managed policy."
+                                .into(),
+                    });
+                    return Some(Control::Continue);
+                }
                 match self.install_extension_from_url(url).await {
                     Ok(extension) => {
                         let name = extension.manifest.name.clone();
                         let id = extension.manifest.id.clone();
+                        if !self.policy.extension_allowed(&id) {
+                            let _ = self.extensions.remove(&id);
+                            self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+                            self.emit(BackendEvent::Toast {
+                                kind: ToastKind::Error,
+                                message: format!(
+                                    "{name} ({id}) is not allowed by managed policy and was not installed."
+                                ),
+                            });
+                            self.audit(
+                                "user",
+                                "extension",
+                                format!(
+                                    "Blocked install of extension {name} ({id}) by managed policy"
+                                ),
+                                "denied",
+                                json!({"extension": id}),
+                            );
+                            return Some(Control::Continue);
+                        }
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.emit(BackendEvent::ExtensionInstalled {
                             extension_id: id.clone(),
@@ -5125,6 +5276,13 @@ impl Inner {
                 Some(Control::Continue)
             }
             Action::ApproveExtension { id, grants } => {
+                if !self.policy.extension_allowed(id) || !self.extensions.extension_permitted(id) {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("{id} is not allowed by managed policy."),
+                    });
+                    return Some(Control::Continue);
+                }
                 match self.extensions.approve(id, grants.clone()) {
                     Ok(()) => {
                         let name = self.extension_name(id);
@@ -5317,6 +5475,16 @@ impl Inner {
                 Some(Control::Continue)
             }
             Action::SetExtensionEnabled { id, enabled } => {
+                if *enabled
+                    && (!self.policy.extension_allowed(id)
+                        || !self.extensions.extension_permitted(id))
+                {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("{id} is not allowed by managed policy."),
+                    });
+                    return Some(Control::Continue);
+                }
                 match self.extensions.set_enabled(id, *enabled) {
                     Ok(()) => {
                         if !*enabled {
@@ -5460,10 +5628,24 @@ impl Inner {
                 Some(Control::Continue)
             }
             Action::InstallStoreExtension { id } => {
+                if !self.policy.extension_allowed(id) {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Extension {id} is not allowed by managed policy."),
+                    });
+                    return Some(Control::Continue);
+                }
                 self.store_install(id, false).await;
                 Some(Control::Continue)
             }
             Action::UpdateStoreExtension { id } => {
+                if !self.policy.extension_allowed(id) {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Extension {id} is not allowed by managed policy."),
+                    });
+                    return Some(Control::Continue);
+                }
                 self.store_install(id, true).await;
                 Some(Control::Continue)
             }
@@ -6768,7 +6950,29 @@ impl Inner {
         }
     }
 
+    fn connection_policy_error(&self, kind: ConnectionKind) -> Option<&'static str> {
+        match kind {
+            ConnectionKind::Endpoint if !self.policy.network_allowed() => Some(
+                "Remote server connections are disabled by managed policy (allow_network is false).",
+            ),
+            ConnectionKind::Ssh if !self.policy.network_allowed() => Some(
+                "SSH server connections are disabled by managed policy (allow_network is false).",
+            ),
+            ConnectionKind::Ssh if !self.policy.ssh_allowed() => {
+                Some("SSH server connections are disabled by managed policy (allow_ssh is false).")
+            }
+            _ => None,
+        }
+    }
+
     fn handle_save_connection(&mut self, draft: ConnectionDraft, activate: bool) -> Control {
+        if let Some(reason) = self.connection_policy_error(draft.kind) {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message: reason.to_string(),
+            });
+            return Control::Continue;
+        }
         if let Err(message) = validate_connection_draft(&draft) {
             self.emit(BackendEvent::Toast {
                 kind: ToastKind::Error,
