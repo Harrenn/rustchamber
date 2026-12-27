@@ -14,7 +14,7 @@ use rchamber_term::TerminalOptions;
 
 use crate::app::RustChamber;
 use crate::icons::Icon;
-use crate::surfaces::Surface;
+use crate::surfaces::{self, Surface};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
@@ -772,9 +772,7 @@ fn ensure_listing(app: &mut RustChamber, repo: &str) {
     if !is_local(app) || app.ui.worktrees.listing_request.is_some() {
         return;
     }
-    let root = rchamber_git::discover(Path::new(repo))
-        .map(|root| root.to_string_lossy().to_string())
-        .unwrap_or_else(|| repo.to_string());
+    let root = repo.trim_end_matches(['/', '\\']).to_string();
     if app.ui.worktrees.listing_for.as_deref() == Some(root.as_str())
         && app.ui.worktrees.listing.is_some()
     {
@@ -789,15 +787,51 @@ fn ensure_listing(app: &mut RustChamber, repo: &str) {
     });
 }
 
+fn section_header(ui: &mut Ui, p: &Palette, title: &str, buttons: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(12.0);
+        widgets::section_label(ui, title, p);
+        ui.add_space(4.0);
+        buttons(ui);
+    });
+}
+
+fn truncated_line(
+    ui: &mut Ui,
+    text: String,
+    font: egui::FontId,
+    color: egui::Color32,
+    indent: f32,
+) {
+    let width = (ui.available_width() - indent).max(40.0);
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        let galley = surfaces::truncated_galley(ui, text, font, color, width);
+        let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+        ui.painter().galley(rect.min, galley, color);
+    });
+}
+
+fn right_actions(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 26.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.add_space(12.0);
+            add(ui);
+        },
+    );
+}
+
 /// Renders the Worktrees section inside the Git panel.
 pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     if !is_local(app) {
         return;
     }
-    let Some(root) = rchamber_git::discover(Path::new(repo)) else {
+    if repo.is_empty() {
         return;
-    };
-    let discovered_text = root.to_string_lossy().to_string();
+    }
+    let discovered_text = repo.to_string();
     let root_text = app
         .model
         .workspace_store
@@ -847,51 +881,45 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     ui.add_space(12.0);
     surfaces_hline(ui, &p);
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        widgets::section_label(ui, "Worktrees", &p);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
-            if widgets::button_ex(
-                ui,
-                "New worktree",
-                Some(Icon::Plus),
-                widgets::ButtonVariant::Neutral,
-                widgets::ButtonSize::Xs,
-                true,
-                &p,
-            )
-            .clicked()
-            {
-                open_dialog = true;
-            }
-            if widgets::button_ex(
-                ui,
-                "New session here",
-                Some(Icon::MessageSquare),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Xs,
-                true,
-                &p,
-            )
-            .clicked()
-            {
-                open_new_session = true;
-            }
-        });
+    section_header(ui, &p, "Worktrees", |ui| {
+        if widgets::button_ex(
+            ui,
+            "New worktree",
+            Some(Icon::Plus),
+            widgets::ButtonVariant::Neutral,
+            widgets::ButtonSize::Xs,
+            true,
+            &p,
+        )
+        .clicked()
+        {
+            open_dialog = true;
+        }
+        if widgets::button_ex(
+            ui,
+            "New session here",
+            Some(Icon::MessageSquare),
+            widgets::ButtonVariant::Ghost,
+            widgets::ButtonSize::Xs,
+            true,
+            &p,
+        )
+        .clicked()
+        {
+            open_new_session = true;
+        }
     });
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(format!("Root: {}", root_for(app, &root_text)))
-                .font(theme::font_mono(theme::TEXT_MICRO))
-                .color(p.fg_muted),
-        );
-    });
+    truncated_line(
+        ui,
+        format!("Root: {}", root_for(app, &root_text)),
+        theme::font_mono(theme::TEXT_MICRO),
+        p.fg_muted,
+        12.0,
+    );
 
     if records.is_empty() && archived.is_empty() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
             ui.label(
                 RichText::new("No worktrees yet.")
@@ -910,8 +938,8 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
         });
         let exists = Path::new(&record.path).is_dir();
         let mut row_action = None;
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
             ui.add_space(12.0);
             crate::icons::paint(
                 ui,
@@ -923,71 +951,85 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
                 p.fg_muted,
             );
             ui.add_space(18.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(format!("{} · {}", record.name, record.branch))
-                        .font(theme::font_medium(theme::TEXT_UI_LABEL))
-                        .color(p.fg),
-                );
-                let status = if !exists {
-                    "folder missing".to_string()
-                } else if let Some(checkout) = checkout {
-                    if let Some(head) = checkout.head.as_deref() {
-                        let short: String = head.chars().take(7).collect();
-                        match checkout.branch.as_deref() {
-                            Some(branch) => format!("on {branch} · {short}"),
-                            None => format!("detached at {short}"),
+            let text_width = (ui.available_width() - 6.0).max(60.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(text_width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(text_width);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{} · {}", record.name, record.branch))
+                                .font(theme::font_medium(theme::TEXT_UI_LABEL))
+                                .color(p.fg),
+                        )
+                        .truncate(),
+                    );
+                    let status = if !exists {
+                        "folder missing".to_string()
+                    } else if let Some(checkout) = checkout {
+                        if let Some(head) = checkout.head.as_deref() {
+                            let short: String = head.chars().take(7).collect();
+                            match checkout.branch.as_deref() {
+                                Some(branch) => format!("on {branch} · {short}"),
+                                None => format!("detached at {short}"),
+                            }
+                        } else {
+                            "checked out".to_string()
                         }
                     } else {
-                        "checked out".to_string()
-                    }
-                } else {
-                    "Registered".to_string()
-                };
-                ui.label(
-                    RichText::new(format!("{status} · {}", record.path))
-                        .font(theme::font_mono(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                );
-                if let Some(error) = app.ui.worktrees.archive_errors.get(&record.id) {
-                    ui.label(
-                        RichText::new(error)
-                            .font(theme::font(theme::TEXT_MICRO))
-                            .color(p.error_text),
+                        "Registered".to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{status} · {}", record.path))
+                                .font(theme::font_mono(theme::TEXT_MICRO))
+                                .color(p.fg_muted),
+                        )
+                        .truncate(),
                     );
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                if widgets::button_ex(
-                    ui,
-                    "Archive",
-                    Some(Icon::Archive),
-                    widgets::ButtonVariant::Ghost,
-                    widgets::ButtonSize::Xs,
-                    exists,
-                    &p,
-                )
-                .on_hover_text("Remove the folder and keep branch + sessions in the archive")
-                .clicked()
-                {
-                    row_action = Some("archive");
-                }
-                if widgets::button_ex(
-                    ui,
-                    "Session",
-                    Some(Icon::MessageSquare),
-                    widgets::ButtonVariant::Ghost,
-                    widgets::ButtonSize::Xs,
-                    exists,
-                    &p,
-                )
-                .on_hover_text("Start a new session in this worktree")
-                .clicked()
-                {
-                    row_action = Some("session");
-                }
-            });
+                    if let Some(error) = app.ui.worktrees.archive_errors.get(&record.id) {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(error)
+                                    .font(theme::font(theme::TEXT_MICRO))
+                                    .color(p.error_text),
+                            )
+                            .wrap(),
+                        );
+                    }
+                },
+            );
+        });
+        right_actions(ui, |ui| {
+            if widgets::button_ex(
+                ui,
+                "Archive",
+                Some(Icon::Archive),
+                widgets::ButtonVariant::Ghost,
+                widgets::ButtonSize::Xs,
+                exists,
+                &p,
+            )
+            .on_hover_text("Remove the folder and keep branch + sessions in the archive")
+            .clicked()
+            {
+                row_action = Some("archive");
+            }
+            if widgets::button_ex(
+                ui,
+                "Session",
+                Some(Icon::MessageSquare),
+                widgets::ButtonVariant::Ghost,
+                widgets::ButtonSize::Xs,
+                exists,
+                &p,
+            )
+            .on_hover_text("Start a new session in this worktree")
+            .clicked()
+            {
+                row_action = Some("session");
+            }
         });
         if row_action == Some("archive") {
             archive_id = Some(record.id.clone());
@@ -1004,79 +1046,100 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
 
     if !archived.is_empty() {
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
             widgets::section_label(ui, "Archived worktrees", &p);
         });
         for entry in &archived {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            let mut row_action = None;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} · {}", entry.name, entry.branch))
-                            .font(theme::font_medium(theme::TEXT_UI_LABEL))
-                            .color(p.fg),
-                    );
-                    let head = entry
-                        .head_sha
-                        .as_deref()
-                        .map(|sha| format!(" · {}", sha.chars().take(7).collect::<String>()))
-                        .unwrap_or_default();
-                    let sessions = if entry.session_ids.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {} session(s)", entry.session_ids.len())
-                    };
-                    let discarded = if entry.discarded_changes {
-                        " · uncommitted changes discarded with confirmation"
-                    } else {
-                        ""
-                    };
-                    ui.label(
-                        RichText::new(format!("{}{head}{sessions}{discarded}", entry.path,))
-                            .font(theme::font_mono(theme::TEXT_MICRO))
-                            .color(p.fg_muted),
-                    );
-                    if let Some(error) = app.ui.worktrees.restore_errors.get(&entry.id) {
-                        ui.label(
-                            RichText::new(error)
-                                .font(theme::font(theme::TEXT_MICRO))
-                                .color(p.error_text),
+                let text_width = (ui.available_width() - 6.0).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(text_width);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{} · {}", entry.name, entry.branch))
+                                    .font(theme::font_medium(theme::TEXT_UI_LABEL))
+                                    .color(p.fg),
+                            )
+                            .truncate(),
                         );
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    if widgets::button_ex(
-                        ui,
-                        "Forget",
-                        Some(Icon::Trash),
-                        widgets::ButtonVariant::Ghost,
-                        widgets::ButtonSize::Xs,
-                        true,
-                        &p,
-                    )
-                    .on_hover_text("Remove the archive record; the branch is kept")
-                    .clicked()
-                    {
-                        forget_id = Some(entry.id.clone());
-                    }
-                    if widgets::button_ex(
-                        ui,
-                        "Restore",
-                        Some(Icon::Refresh),
-                        widgets::ButtonVariant::Neutral,
-                        widgets::ButtonSize::Xs,
-                        true,
-                        &p,
-                    )
-                    .clicked()
-                    {
-                        restore_id = Some(entry.id.clone());
-                    }
-                });
+                        let head = entry
+                            .head_sha
+                            .as_deref()
+                            .map(|sha| format!(" · {}", sha.chars().take(7).collect::<String>()))
+                            .unwrap_or_default();
+                        let sessions = if entry.session_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {} session(s)", entry.session_ids.len())
+                        };
+                        let discarded = if entry.discarded_changes {
+                            " · uncommitted changes discarded with confirmation"
+                        } else {
+                            ""
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{}{head}{sessions}{discarded}", entry.path))
+                                    .font(theme::font_mono(theme::TEXT_MICRO))
+                                    .color(p.fg_muted),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(error) = app.ui.worktrees.restore_errors.get(&entry.id) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error)
+                                        .font(theme::font(theme::TEXT_MICRO))
+                                        .color(p.error_text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    },
+                );
             });
+            right_actions(ui, |ui| {
+                if widgets::button_ex(
+                    ui,
+                    "Forget",
+                    Some(Icon::Trash),
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    &p,
+                )
+                .on_hover_text("Remove the archive record; the branch is kept")
+                .clicked()
+                {
+                    row_action = Some("forget");
+                }
+                if widgets::button_ex(
+                    ui,
+                    "Restore",
+                    Some(Icon::Refresh),
+                    widgets::ButtonVariant::Neutral,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    &p,
+                )
+                .clicked()
+                {
+                    row_action = Some("restore");
+                }
+            });
+            if row_action == Some("forget") {
+                forget_id = Some(entry.id.clone());
+            }
+            if row_action == Some("restore") {
+                restore_id = Some(entry.id.clone());
+            }
         }
     }
     if let Some(id) = restore_id
@@ -1104,22 +1167,24 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
             .collect();
         if !unregistered.is_empty() {
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.0);
                 widgets::section_label(ui, "Other checkouts", &p);
             });
             for checkout in unregistered {
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {}",
-                            checkout.branch.as_deref().unwrap_or("detached"),
-                            checkout.path
-                        ))
-                        .font(theme::font_mono(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    );
+                ui.add_space(4.0);
+                truncated_line(
+                    ui,
+                    format!(
+                        "{} · {}",
+                        checkout.branch.as_deref().unwrap_or("detached"),
+                        checkout.path
+                    ),
+                    theme::font_mono(theme::TEXT_MICRO),
+                    p.fg_muted,
+                    12.0,
+                );
+                right_actions(ui, |ui| {
                     if widgets::button_ex(
                         ui,
                         "Add to project",
@@ -1160,40 +1225,29 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
     ui.add_space(10.0);
     surfaces_hline(ui, &p);
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        widgets::section_label(ui, "Setup & teardown commands", &p);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
-            let editing = app
-                .ui
-                .worktrees
-                .commands_editor
-                .as_ref()
-                .is_some_and(|editor| editor.project_id == project_id);
-            if widgets::button_ex(
-                ui,
-                if editing { "Close editor" } else { "Edit" },
-                Some(Icon::Pencil),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Xs,
-                true,
-                &p,
-            )
-            .clicked()
-            {
-                edit_commands = true;
-            }
-        });
+    let editing = app
+        .ui
+        .worktrees
+        .commands_editor
+        .as_ref()
+        .is_some_and(|editor| editor.project_id == project_id);
+    section_header(ui, &p, "Setup & teardown commands", |ui| {
+        if widgets::button_ex(
+            ui,
+            if editing { "Close editor" } else { "Edit" },
+            Some(Icon::Pencil),
+            widgets::ButtonVariant::Ghost,
+            widgets::ButtonSize::Xs,
+            true,
+            &p,
+        )
+        .clicked()
+        {
+            edit_commands = true;
+        }
     });
     if edit_commands {
-        let editing_same = app
-            .ui
-            .worktrees
-            .commands_editor
-            .as_ref()
-            .is_some_and(|editor| editor.project_id == project_id);
-        if editing_same {
+        if editing {
             app.ui.worktrees.commands_editor = None;
         } else {
             let commands = app.model.workspace_store.project_commands(&project_id);
@@ -1214,67 +1268,89 @@ pub fn panel_section(ui: &mut Ui, app: &mut RustChamber, repo: &str) {
         if let Some(editor) = app.ui.worktrees.commands_editor.as_mut() {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - 12.0).max(120.0));
-                    ui.label(
-                        RichText::new(
-                            "Setup commands (one per line) — run when a worktree is created",
-                        )
-                        .font(theme::font(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    );
-                    widgets::textarea_ex(
-                        ui,
-                        &mut editor.setup,
-                        "e.g. npm install",
-                        true,
-                        &p,
-                        egui::Id::unique("worktree-setup-commands"),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Teardown commands (one per line) — run after a worktree is archived",
-                        )
-                        .font(theme::font(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    );
-                    widgets::textarea_ex(
-                        ui,
-                        &mut editor.teardown,
-                        "e.g. docker compose down",
-                        true,
-                        &p,
-                        egui::Id::unique("worktree-teardown-commands"),
-                    );
-                    ui.horizontal(|ui| {
-                        if widgets::primary_button(ui, "Save commands", None, &p).clicked() {
-                            save_commands = true;
-                        }
-                        if widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
-                            cancel_commands = true;
-                        }
-                    });
-                });
+                let field_width = (ui.available_width() - 12.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(field_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(field_width);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Setup commands (one per line) — run when a worktree is created",
+                                )
+                                .font(theme::font(theme::TEXT_MICRO))
+                                .color(p.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                        widgets::textarea_ex(
+                            ui,
+                            &mut editor.setup,
+                            "e.g. npm install",
+                            true,
+                            &p,
+                            egui::Id::unique("worktree-setup-commands"),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Teardown commands (one per line) — run after a worktree is archived",
+                                )
+                                .font(theme::font(theme::TEXT_MICRO))
+                                .color(p.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                        widgets::textarea_ex(
+                            ui,
+                            &mut editor.teardown,
+                            "e.g. docker compose down",
+                            true,
+                            &p,
+                            egui::Id::unique("worktree-teardown-commands"),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if widgets::primary_button(ui, "Save commands", None, &p).clicked() {
+                                save_commands = true;
+                            }
+                            if widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                                cancel_commands = true;
+                            }
+                        });
+                    },
+                );
             });
         }
         ui.add_space(6.0);
     } else {
         let commands = app.model.workspace_store.project_commands(&project_id);
+        let summary = if commands.is_empty() {
+            "No setup or teardown commands configured for this project.".to_string()
+        } else {
+            format!(
+                "{} setup · {} teardown command(s). Run in a visible terminal tab; flags are redacted in the audit log.",
+                commands.setup.len(),
+                commands.teardown.len()
+            )
+        };
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            let summary = if commands.is_empty() {
-                "No setup or teardown commands configured for this project.".to_string()
-            } else {
-                format!(
-                    "{} setup · {} teardown command(s). Run in a visible terminal tab; flags are redacted in the audit log.",
-                    commands.setup.len(),
-                    commands.teardown.len()
-                )
-            };
-            ui.label(
-                RichText::new(summary)
-                    .font(theme::font(theme::TEXT_META))
-                    .color(p.fg_muted),
+            let width = (ui.available_width() - 4.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(summary)
+                                .font(theme::font(theme::TEXT_META))
+                                .color(p.fg_muted),
+                        )
+                        .wrap(),
+                    );
+                },
             );
         });
     }

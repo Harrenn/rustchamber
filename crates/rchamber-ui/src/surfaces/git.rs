@@ -28,6 +28,9 @@ const FILE_ROW_HEIGHT: f32 = 32.0;
 const COMMIT_ROW_HEIGHT: f32 = 52.0;
 const PATCH_MAX_HEIGHT: f32 = 320.0;
 const LOG_PAGE: usize = 20;
+/// Opening the panel again only re-runs git reads when the cached snapshot is
+/// older than this; the refresh button and every mutation still refresh at once.
+const REOPEN_REFRESH_SECS: f64 = 3.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UpdateMode {
@@ -169,6 +172,7 @@ struct GitState {
     root: Option<PathBuf>,
     loaded: bool,
     spin_until: f64,
+    last_refresh: f64,
     status: Status,
     branches: Vec<String>,
     commits: Vec<Commit>,
@@ -433,13 +437,15 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let start = app.workspace_directory();
     let reopened = mark_visible_and_check_reopened(ui.ctx(), state.loaded);
 
+    let forced_refresh = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(refresh_flag_id()))
+        .unwrap_or(false);
     if !state.loaded || state.start != start {
         load(&mut state, &start, now);
-    } else if reopened
-        || ui
-            .ctx()
-            .data_mut(|data| data.remove_temp::<bool>(refresh_flag_id()))
-            .unwrap_or(false)
+    } else if forced_refresh
+        || (reopened
+            && (state.last_refresh <= 0.0 || now - state.last_refresh > REOPEN_REFRESH_SECS))
     {
         refresh(&mut state, now);
     }
@@ -607,6 +613,7 @@ fn load(state: &mut GitState, start: &str, now: f64) {
 
 fn refresh(state: &mut GitState, now: f64) {
     state.spin_until = now + 0.6;
+    state.last_refresh = now;
     let Some(root) = state.root.clone() else {
         return;
     };

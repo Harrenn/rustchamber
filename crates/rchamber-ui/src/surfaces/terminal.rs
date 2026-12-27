@@ -106,6 +106,7 @@ struct TerminalState {
     /// Latest settings snapshot; read by `new_tab` so only new tabs change.
     options: TerminalOptions,
     notice: Option<String>,
+    header_menu_open: bool,
 }
 
 impl Default for TerminalState {
@@ -120,6 +121,7 @@ impl Default for TerminalState {
             close_panel: false,
             options: TerminalOptions::default(),
             notice: None,
+            header_menu_open: false,
         }
     }
 }
@@ -296,28 +298,43 @@ impl TerminalState {
                 if surfaces::expand_button(ui, p, expanded).clicked() {
                     toggle_expanded = true;
                 }
-                if surfaces::panel_button(ui, p, Icon::Stop, "Kill process").clicked() {
-                    kill = true;
-                }
-                if surfaces::panel_button(ui, p, Icon::Paperclip, "Paste").clicked() {
-                    paste = true;
-                }
-                if surfaces::panel_button(
-                    ui,
-                    p,
-                    Icon::Copy,
-                    if has_selection {
-                        "Copy selection"
-                    } else {
-                        "Copy output"
-                    },
-                )
-                .clicked()
-                {
-                    copy = true;
-                }
-                if surfaces::panel_action(ui, p, Icon::Refresh, true, "Restart shell").clicked() {
-                    restart = true;
+                let more_id = Id::unique("terminal-header-more");
+                let more = surfaces::panel_button(ui, p, Icon::More, "More terminal actions");
+                let mut open = self.header_menu_open;
+                crate::app::menu_popup(ui.ctx(), &more, more_id, &mut open, p, 4.0, |ui, _| {
+                    ui.set_width(220.0);
+                    if widgets::menu_item(
+                        ui,
+                        if has_selection {
+                            "Copy selection"
+                        } else {
+                            "Copy output"
+                        },
+                        Some(Icon::Copy),
+                        None,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        copy = true;
+                    }
+                    if widgets::menu_item(ui, "Paste", Some(Icon::Paperclip), None, p).clicked() {
+                        paste = true;
+                    }
+                    widgets::menu_separator(ui, p);
+                    if widgets::menu_item(ui, "Restart shell", Some(Icon::Refresh), None, p)
+                        .clicked()
+                    {
+                        restart = true;
+                    }
+                    if widgets::menu_item(ui, "Kill process", Some(Icon::Stop), None, p).clicked() {
+                        kill = true;
+                    }
+                });
+                if more.clicked() {
+                    self.header_menu_open = !self.header_menu_open;
+                } else if !open {
+                    self.header_menu_open = false;
                 }
                 if surfaces::panel_button(ui, p, Icon::Plus, "New terminal").clicked() {
                     new_tab = true;
