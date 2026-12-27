@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-27
 
 - **First run:** a fresh profile opens a skippable onboarding sheet over Home. Welcome offers
   a local setup checklist (live OpenCode 2.x detection driven by backend events, a 2 s
@@ -71,6 +71,14 @@
   system voice or an HTTP TTS endpoint; XLSX cell-level diff, a CSV/TSV table viewer and
   submodule pointer summaries. See `docs/features/` for the first-run, platform and
   voice/quick-chat guides.
+- **Interface polish:** first-run and tour now sit on a frosted, blurred backdrop with a
+  large editorial tour card and six painted preview scenes; the Welcome step no longer
+  scrolls. The composer footer is a single slim icon row (attach, permissions, optional
+  multi-run/goal/dictation actions, model, effort, agent, round send/stop). Panel tabs use
+  a deterministic no-scroll strip that shrinks labels, folds extra tabs into an overflow
+  menu, and keeps terminal header actions in a menu. The Git panel loads snapshots on a
+  worker thread, avoids refresh churn on reopen and uses uniform 16px side padding across
+  sections, with the Worktrees section reflowed for narrow panels.
 
 ## 0.4.0 - 2026-12-26
 
