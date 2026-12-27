@@ -576,8 +576,9 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         }
     }
 
+    let scroll_salt = format!("git-scroll-{}", state.start);
     ScrollArea::vertical()
-        .id_salt("git-scroll")
+        .id_salt(scroll_salt)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if state.root.is_none() {
