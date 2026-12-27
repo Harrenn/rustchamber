@@ -223,6 +223,29 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
   get a Recovery card with a real Retry, and **Get started** reopens the sheet after a skip.
   The six-slide product tour ends in Add project and replays from **Settings → About** or the
   command palette. See [`docs/features/first-run.md`](docs/features/first-run.md).
+- **Search and triage** — local full-text search across messages from the palette with role
+  scopes, content search in files, unread flags, pinned lists, an Overview page, and a
+  pending-permission dock across sessions.
+- **Git workflow** — operation journal with safe retry reconciliation, Sync/Publish with
+  ahead/behind, dirty-switch guard, conflict workbench with Resolve with AI, stashes,
+  update branch, history actions, repo-local identity profiles and signing, AI commit
+  drafting, and GitHub PR status, review comments and pull requests.
+- **Worktrees and parallel runs** — branch-isolated worktrees with setup/teardown commands,
+  archive and restore, plus "Run on several models", a runs overview with Keep this, and
+  explicit result fusion.
+- **Walkthroughs** — AI-ordered chapters over a diff with hunk previews, shared reviewed
+  progress, stale markers and Markdown export.
+- **Scheduled tasks and goals** — daily, weekly, once and cron prompts while the app is
+  open, loop files with approval fingerprints, session goals with a token budget and an
+  evaluator loop.
+- **Usage and stats** — a local, exportable usage roll-up with a real Usage & Stats page,
+  efficiency metrics, cost warnings and opt-in provider quota cards.
+- **Integrations and trust** — a curated remote MCP catalog with consent-sheet install and
+  backups, project config trust prompts, and an enterprise `policy.json` for managed
+  installs. See [`docs/features/platform-appetite.md`](docs/features/platform-appetite.md).
+- **Quick Chat and voice** — an always-on-top Quick Chat viewport, a drop-down summon
+  shortcut, dictation through an OpenAI-compatible STT endpoint and read-aloud through the
+  system voice or TTS. See [`docs/features/voice-and-quick-chat.md`](docs/features/voice-and-quick-chat.md).
 - **Chat** — streaming Markdown, reasoning, tool and shell cards, plans, permission prompts,
   errors, retries, and completion times.
 - **Projects** — a local project registry with an add-project modal, folder browsing,
