@@ -87,6 +87,9 @@ enum PaletteCommand {
     MoveSessionToWorktree,
     RunOnSeveralModels,
     OpenRunOverview,
+    OpenScheduledTasks,
+    NewScheduledTask,
+    SetSessionGoal,
 }
 
 #[derive(Clone, Debug)]
@@ -1592,6 +1595,27 @@ fn action_entries(
         shortcut: None,
         command: PaletteCommand::OpenRunOverview,
     });
+    entries.push(Entry {
+        label: "Scheduled tasks…".into(),
+        detail: "tasks that run while RustChamber is open".into(),
+        icon: Icon::CalendarClock,
+        shortcut: None,
+        command: PaletteCommand::OpenScheduledTasks,
+    });
+    entries.push(Entry {
+        label: "New scheduled task…".into(),
+        detail: "send a saved prompt on a schedule to a new or existing session".into(),
+        icon: Icon::CalendarClock,
+        shortcut: None,
+        command: PaletteCommand::NewScheduledTask,
+    });
+    entries.push(Entry {
+        label: "Set session goal…".into(),
+        detail: "arm a goal with a token budget and evaluator for this session".into(),
+        icon: Icon::Spark,
+        shortcut: None,
+        command: PaletteCommand::SetSessionGoal,
+    });
     rank_entries(entries, needle, has_query, limit)
 }
 
@@ -2152,6 +2176,9 @@ fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) 
         }
         PaletteCommand::RunOnSeveralModels => crate::runs::open_launch(app),
         PaletteCommand::OpenRunOverview => crate::runs::open_overview(app),
+        PaletteCommand::OpenScheduledTasks => crate::schedule::open_list(app),
+        PaletteCommand::NewScheduledTask => crate::schedule::open_new(app),
+        PaletteCommand::SetSessionGoal => crate::goals::open_dialog(app),
     }
 }
 

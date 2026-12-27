@@ -449,6 +449,10 @@ pub struct UiState {
     pub worktrees: crate::worktrees::WorktreeUi,
     /// Parallel run launch/overview/fusion state.
     pub runs: crate::runs::RunsUi,
+    /// Scheduled tasks list/editor and loop approval state.
+    pub schedule: crate::schedule::ScheduleUi,
+    /// Session goal dialog state.
+    pub goals: crate::goals::GoalUi,
     /// Temporarily show the terminal panel in a worktree directory (setup or
     /// teardown commands). Cleared when the panel closes or the session changes.
     pub terminal_cwd_override: Option<String>,
@@ -698,6 +702,9 @@ impl RustChamber {
             ui.search_open = true;
             ui.focus_search = true;
         }
+        if std::env::var("RCHAMBER_OPEN_SCHEDULED").is_ok() {
+            ui.schedule.dialog_open = true;
+        }
         if let Ok(panel) = std::env::var("RCHAMBER_OPEN_ADD_PROJECT") {
             let projects = model
                 .workspace_projects()
@@ -753,6 +760,8 @@ impl RustChamber {
             ssh_directory,
             opencode_binary: settings.opencode_binary.clone(),
             audit_enabled: settings.audit_enabled,
+            housekeeping_model: settings.housekeeping_model.clone(),
+            worktree_root: settings.worktree_root.clone(),
         };
         let backend = Backend::spawn(config, Arc::clone(&wake));
         crate::perf::startup_checkpoint("backend_spawned");
@@ -1507,6 +1516,9 @@ impl RustChamber {
             || self.ui.runs.overview_open
             || self.ui.runs.launch.is_some()
             || self.ui.runs.fuse.is_some()
+            || self.ui.schedule.dialog_open
+            || self.ui.schedule.editor.is_some()
+            || self.ui.goals.dialog.is_some()
     }
 
     fn open_palette(&mut self, prefix: Option<&str>) {
@@ -2224,6 +2236,19 @@ impl eframe::App for RustChamber {
         }
         crate::first_run::frame(self, &ctx);
         crate::tour::frame(self, &ctx);
+        let helper_key = format!(
+            "{:?}|{:?}",
+            self.settings.housekeeping_model, self.settings.worktree_root
+        );
+        let helper_id = Id::unique("helper-settings-sent");
+        let last_helper = ctx.data(|data| data.get_temp::<String>(helper_id));
+        if last_helper.as_deref() != Some(helper_key.as_str()) {
+            ctx.data_mut(|data| data.insert_temp(helper_id, helper_key));
+            self.backend.send(Action::SetHelperSettings {
+                housekeeping_model: self.settings.housekeeping_model.clone(),
+                worktree_root: self.settings.worktree_root.clone(),
+            });
+        }
         self.keyboard(&ctx);
         if !self.ui.context_open {
             self.ui.expanded = false;
@@ -2639,6 +2664,8 @@ impl eframe::App for RustChamber {
         crate::overview::show(&ctx, self);
         crate::worktrees::show(&ctx, self);
         crate::runs::show(&ctx, self);
+        crate::schedule::show(&ctx, self);
+        crate::goals::show(&ctx, self);
         crate::export::dialog(&ctx, self);
         if self.ui.show_settings {
             settings::show(&ctx, self);

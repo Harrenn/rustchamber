@@ -502,6 +502,47 @@ pub enum Action {
     WalkthroughCancel {
         request_id: u64,
     },
+    /// Create or update a scheduled task.
+    SaveScheduledTask {
+        task: Box<crate::scheduled::ScheduledTask>,
+    },
+    DeleteScheduledTask {
+        id: String,
+    },
+    SetScheduledTaskEnabled {
+        id: String,
+        enabled: bool,
+    },
+    /// Run a task immediately (does not consume its next scheduled slot).
+    RunScheduledTaskNow {
+        id: String,
+    },
+    /// Remove a queued run for a task if its inbox item is still waiting.
+    CancelScheduledTaskQueued {
+        id: String,
+    },
+    /// Approve one loop file at an exact content hash.
+    ApproveLoop {
+        path: String,
+        sha256: String,
+    },
+    /// Arm a session goal (evaluator continuation loop).
+    SetGoal {
+        session_id: String,
+        objective: String,
+        token_budget: Option<u64>,
+        eval_model: Option<ModelRef>,
+        arm_with_next_message: bool,
+    },
+    GoalCommand {
+        session_id: String,
+        command: crate::goals::GoalCommand,
+    },
+    /// Update helper model settings used for evaluator calls.
+    SetHelperSettings {
+        housekeeping_model: Option<ModelRef>,
+        worktree_root: Option<String>,
+    },
 }
 
 /// One model selected in the parallel launch dialog.
@@ -844,6 +885,15 @@ pub enum BackendEvent {
         result:
             Result<crate::walkthrough::WalkthroughPayload, crate::walkthrough::WalkthroughError>,
     },
+    /// Full scheduled-task state after any change or scheduler tick.
+    ScheduledTasks {
+        tasks: Vec<crate::scheduled::ScheduledTask>,
+        runs: Vec<crate::scheduled::ScheduledRun>,
+        loops: Vec<crate::scheduled::LoopApproval>,
+        leader: bool,
+    },
+    /// Full goal map after any change.
+    Goals(std::collections::BTreeMap<String, crate::goals::Goal>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1015,4 +1065,8 @@ pub struct LaunchConfig {
     pub ssh_directory: Option<String>,
     pub opencode_binary: Option<String>,
     pub audit_enabled: bool,
+    /// Small model used for evaluator and walkthrough-style helper calls.
+    pub housekeeping_model: Option<ModelRef>,
+    /// Optional root for per-run worktrees.
+    pub worktree_root: Option<String>,
 }
