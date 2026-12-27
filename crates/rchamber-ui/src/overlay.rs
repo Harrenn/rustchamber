@@ -3,7 +3,7 @@
 //! restoration. Callers supply the dialog body; overlay state lives in egui's
 //! temporary data keyed by the dialog id.
 
-use eframe::egui::{self, Context, Id, Ui};
+use eframe::egui::{self, Context, Frame, Id, Ui};
 
 use crate::motion;
 use crate::theme;
@@ -107,7 +107,9 @@ pub struct Modal<'a> {
     id: Id,
     title: &'a str,
     width: Option<f32>,
+    frame: Option<Frame>,
     initial_focus: Option<Id>,
+    backdrop_color: Option<egui::Color32>,
     escape: bool,
     backdrop: bool,
 }
@@ -118,7 +120,9 @@ impl<'a> Modal<'a> {
             id,
             title,
             width: None,
+            frame: None,
             initial_focus: None,
+            backdrop_color: None,
             escape: true,
             backdrop: false,
         }
@@ -126,6 +130,12 @@ impl<'a> Modal<'a> {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Replaces the default dialog frame (fill, corner radius, padding, shadow).
+    pub fn frame(mut self, frame: Frame) -> Self {
+        self.frame = Some(frame);
         self
     }
 
@@ -141,6 +151,12 @@ impl<'a> Modal<'a> {
 
     pub fn backdrop(mut self, allowed: bool) -> Self {
         self.backdrop = allowed;
+        self
+    }
+
+    /// Replaces the default scrim colour (`p.scrim()`).
+    pub fn backdrop_color(mut self, color: egui::Color32) -> Self {
+        self.backdrop_color = Some(color);
         self
     }
 
@@ -172,9 +188,10 @@ impl<'a> Modal<'a> {
             .width
             .unwrap_or(560.0)
             .min((screen.width() - 32.0).max(220.0));
+        let frame = self.frame.unwrap_or_else(|| theme::dialog_frame(&p));
         let mut modal = egui::Modal::new(self.id)
-            .frame(theme::dialog_frame(&p))
-            .backdrop_color(p.scrim());
+            .frame(frame)
+            .backdrop_color(self.backdrop_color.unwrap_or_else(|| p.scrim()));
         modal.area = modal.area.accessible_name(self.title);
         let response = modal.show(ctx, |ui| {
             ui.set_width(width);

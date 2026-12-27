@@ -4,6 +4,7 @@ pub mod a11y;
 pub mod add_project;
 pub mod app;
 pub mod app_icon;
+pub mod backdrop;
 pub mod blocks;
 pub mod changes;
 pub mod chat;

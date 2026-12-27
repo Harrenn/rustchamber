@@ -71,6 +71,7 @@ pub const COPY_PASSWORD_HELPER: &str = "Saved in your OS keychain — never writ
 pub const COPY_GUIDE_URL: &str = "https://opencode.ai/docs";
 
 pub const ONBOARDING_ID: &str = "first-run/onboarding";
+pub const BACKDROP_KEY: &str = "first-run";
 
 fn modal_id() -> Id {
     Id::unique(ONBOARDING_ID)
@@ -591,6 +592,7 @@ pub fn close(app: &mut RustChamber, ctx: &egui::Context) {
     app.ui.first_run.explicit = false;
     app.ui.first_run.local.ready_since = None;
     app.ui.first_run.remote.connecting = false;
+    crate::backdrop::clear(ctx, BACKDROP_KEY);
     overlay::restore_focus(ctx, modal_id());
 }
 
@@ -782,6 +784,12 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
         return;
     }
     let p = app.palette.clone();
+    // Capture the blurred backdrop before drawing the sheet; while the
+    // capture is pending this returns early with an input-blocking layer.
+    let backdrop = match crate::backdrop::prepare(ctx, BACKDROP_KEY, &p) {
+        crate::backdrop::Backdrop::Pending => return,
+        ready => ready,
+    };
     let mut state = std::mem::take(&mut app.ui.first_run);
     let now = app.elapsed_seconds();
 
@@ -812,34 +820,48 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
         .width(width)
         .escape(false)
         .backdrop(false)
+        .backdrop_color(crate::backdrop::scrim_for(&p, backdrop))
         .initial_focus(Some(
             state
                 .pending_focus
                 .unwrap_or_else(|| stage_focus(state.stage)),
         ))
         .show(ctx, |ui| {
-            let max_height = (ctx.content_rect().height() - 96.0).max(180.0);
-            egui::ScrollArea::vertical()
-                .id_salt("first-run/sheet")
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
+            // Welcome and Ready render at their natural height with no
+            // scrolling. Only the long setup stages scroll, and only when the
+            // content really exceeds the available window height.
+            match state.stage {
+                OnboardingStage::Welcome => {
                     ui.set_width(ui.available_width());
-                    match state.stage {
-                        OnboardingStage::Welcome => {
-                            welcome_ui(ui, &p, &mut state, &mut pending);
-                        }
-                        OnboardingStage::Local => {
-                            local_ui(ui, app, &p, &mut state, now, &mut pending);
-                        }
-                        OnboardingStage::Remote => {
-                            remote_ui(ui, app, &p, &mut state, &mut pending);
-                        }
-                        OnboardingStage::Ready => {
-                            ready_ui(ui, app, &p, &mut state, &mut pending);
-                        }
-                    }
-                });
+                    welcome_ui(ui, &p, &mut state, &mut pending);
+                }
+                OnboardingStage::Ready => {
+                    ui.set_width(ui.available_width());
+                    ready_ui(ui, app, &p, &mut state, &mut pending);
+                }
+                OnboardingStage::Local | OnboardingStage::Remote => {
+                    let max_height = (ctx.content_rect().height() - 112.0).max(180.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("first-run/sheet")
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match state.stage {
+                                OnboardingStage::Local => {
+                                    local_ui(ui, app, &p, &mut state, now, &mut pending);
+                                }
+                                OnboardingStage::Remote => {
+                                    remote_ui(ui, app, &p, &mut state, &mut pending);
+                                }
+                                _ => {}
+                            }
+                        });
+                }
+            }
         });
 
     app.ui.first_run = state;
@@ -1079,19 +1101,18 @@ fn welcome_ui(ui: &mut Ui, p: &Palette, state: &mut State, pending: &mut Pending
         }
     }
 
-    ui.add_space(4.0);
     let (logo_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     logo::paint(
         ui.painter(),
-        Rect::from_center_size(logo_rect.center(), Vec2::splat(44.0)),
+        Rect::from_center_size(logo_rect.center(), Vec2::splat(40.0)),
         p.primary,
     );
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     heading(ui, p, COPY_WELCOME_TITLE, true);
     ui.add_space(4.0);
     body_text(ui, p, COPY_WELCOME_BODY, true);
-    ui.add_space(20.0);
+    ui.add_space(16.0);
 
     let local_clicked = {
         let _ = state;
@@ -1119,7 +1140,7 @@ fn welcome_ui(ui: &mut Ui, p: &Palette, state: &mut State, pending: &mut Pending
     if remote_clicked {
         *pending = PendingAction::Goto(OnboardingStage::Remote);
     }
-    ui.add_space(16.0);
+    ui.add_space(10.0);
     ui.vertical_centered(|ui| {
         if widgets::ghost_button(ui, COPY_SKIP, None, p).clicked() {
             *pending = PendingAction::Skip;
