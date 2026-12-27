@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::widgets::text_edit::TextEditState;
 use eframe::egui::{
@@ -173,6 +174,9 @@ struct GitState {
     loaded: bool,
     spin_until: f64,
     last_refresh: f64,
+    pending_seq: u64,
+    has_snapshot: bool,
+    loading: bool,
     status: Status,
     branches: Vec<String>,
     commits: Vec<Commit>,
@@ -435,6 +439,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .data(|data| data.get_temp::<GitState>(id))
         .unwrap_or_default();
     let start = app.workspace_directory();
+    take_snapshot(ui.ctx(), &mut state);
     let reopened = mark_visible_and_check_reopened(ui.ctx(), state.loaded);
 
     let forced_refresh = ui
@@ -442,18 +447,18 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .data_mut(|data| data.remove_temp::<bool>(refresh_flag_id()))
         .unwrap_or(false);
     if !state.loaded || state.start != start {
-        load(&mut state, &start, now);
+        load(ui.ctx(), &mut state, &start, now);
     } else if forced_refresh
         || (reopened
             && (state.last_refresh <= 0.0 || now - state.last_refresh > REOPEN_REFRESH_SECS))
     {
-        refresh(&mut state, now);
+        spawn_refresh(ui.ctx(), &mut state, now);
     }
 
     sync_draft_event(&mut state, app);
     sync_pr_create_event(&mut state, app);
 
-    let spinning = now < state.spin_until;
+    let spinning = state.loading || now < state.spin_until;
     let mut actions = Actions::default();
     let mut close = false;
     let mut toggle_expanded = false;
@@ -509,6 +514,28 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                     .color(p.fg_muted),
             );
         });
+        ui.data_mut(|data| data.insert_temp(id, state));
+        return;
+    }
+    if state.root.is_some() && !state.has_snapshot {
+        ui.add_space(28.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.add(egui::Spinner::new().size(14.0));
+            ui.label(
+                RichText::new("Loading repository…")
+                    .font(theme::font(12.5))
+                    .color(p.fg_muted),
+            );
+            if !state.loading && widgets::ghost_button(ui, "Try again", None, &p).clicked() {
+                actions.refresh = true;
+            }
+        });
+        let acted = actions.any();
+        apply(ui.ctx(), &mut state, app, actions, now);
+        if acted {
+            ui.ctx().request_repaint();
+        }
         ui.data_mut(|data| data.insert_temp(id, state));
         return;
     }
@@ -572,9 +599,173 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     ui.data_mut(|data| data.insert_temp(id, state));
 }
 
-fn load(state: &mut GitState, start: &str, now: f64) {
+#[derive(Default)]
+struct GitSnapshot {
+    root: Option<PathBuf>,
+    error: Option<String>,
+    status: Status,
+    branches: Vec<String>,
+    commits: Vec<Commit>,
+    remotes: Vec<Remote>,
+    stashes: Vec<StashEntry>,
+    operation: OperationState,
+    local_identity: Option<LocalIdentity>,
+    credential_helper: bool,
+    journal_unresolved: Vec<JournalEntry>,
+    journal_error: Option<String>,
+    conflict_selected: Option<String>,
+    conflict_preview: String,
+    diff: Vec<FileDiff>,
+    selected: Option<(String, bool)>,
+}
+
+struct GitSnapshotResult {
+    seq: u64,
+    snapshot: GitSnapshot,
+}
+
+type GitSnapshotSlot = Arc<Mutex<Option<GitSnapshotResult>>>;
+
+fn snapshot_slot(ctx: &egui::Context) -> GitSnapshotSlot {
+    let slot_id = Id::unique("rchamber-git-surface/snapshot-slot");
+    if let Some(slot) = ctx.data(|data| data.get_temp::<GitSnapshotSlot>(slot_id)) {
+        return slot;
+    }
+    let slot: GitSnapshotSlot = Arc::new(Mutex::new(None));
+    ctx.data_mut(|data| data.insert_temp(slot_id, slot.clone()));
+    slot
+}
+
+/// All blocking git and journal reads for one snapshot. Runs on a worker
+/// thread, never on the UI thread.
+fn compute_snapshot(
+    root: PathBuf,
+    selected: Option<(String, bool)>,
+    log_limit: usize,
+    previous_conflict: Option<String>,
+) -> GitSnapshot {
+    let mut snapshot = GitSnapshot {
+        root: Some(root.clone()),
+        ..GitSnapshot::default()
+    };
+    match rchamber_git::status(&root) {
+        Ok(status) => {
+            snapshot.status = status;
+            snapshot.error = None;
+        }
+        Err(error) => snapshot.error = Some(error.to_string()),
+    }
+    snapshot.branches = rchamber_git::branches(&root).unwrap_or_default();
+    snapshot.commits = rchamber_git::log(&root, log_limit.max(LOG_PAGE)).unwrap_or_default();
+    snapshot.remotes = rchamber_git::remotes(&root).unwrap_or_default();
+    snapshot.stashes = rchamber_git::stash::list(&root).unwrap_or_default();
+    snapshot.operation = rchamber_git::state::detect(&root).unwrap_or_default();
+    snapshot.local_identity = rchamber_git::identity::read_local(&root).ok();
+    snapshot.credential_helper = rchamber_git::credential_helper_enabled(&root).unwrap_or(false);
+    let mut conflict_selected =
+        previous_conflict.filter(|path| snapshot.operation.conflicted.contains(path));
+    if conflict_selected.is_none() {
+        conflict_selected = snapshot.operation.conflicted.first().cloned();
+    }
+    if let Some(path) = conflict_selected.as_deref() {
+        snapshot.conflict_preview =
+            rchamber_git::state::conflict_patch(&root, path, 16 * 1024).unwrap_or_default();
+    }
+    snapshot.conflict_selected = conflict_selected;
+    let key = repo_key(&root);
+    match JournalStore::open_default() {
+        Ok(store) => {
+            snapshot.journal_unresolved = store.unresolved_for(&key).unwrap_or_default();
+            snapshot.journal_error = None;
+        }
+        Err(error) => snapshot.journal_error = Some(error),
+    }
+    if let Some((path, staged)) = selected {
+        let present = snapshot.status.files.iter().any(|file| {
+            file.path == path
+                && if staged {
+                    file.staged
+                } else {
+                    file.has_worktree_changes()
+                }
+        });
+        if present {
+            snapshot.diff = rchamber_git::diff(&root, Some(&path), staged, 3).unwrap_or_default();
+            snapshot.selected = Some((path, staged));
+        }
+    }
+    snapshot
+}
+
+fn apply_snapshot(state: &mut GitState, snapshot: GitSnapshot) {
+    state.root = snapshot.root;
+    state.error = snapshot.error;
+    state.status = snapshot.status;
+    state.branches = snapshot.branches;
+    state.commits = snapshot.commits;
+    state.remotes = snapshot.remotes;
+    state.stashes = snapshot.stashes;
+    state.operation = snapshot.operation;
+    state.local_identity = snapshot.local_identity;
+    state.credential_helper = snapshot.credential_helper;
+    state.journal_unresolved = snapshot.journal_unresolved;
+    state.journal_error = snapshot.journal_error;
+    state.conflict_selected = snapshot.conflict_selected;
+    state.conflict_preview = snapshot.conflict_preview;
+    state.diff = snapshot.diff;
+    state.selected = snapshot.selected;
+    state.has_snapshot = true;
+    state.loading = false;
+}
+
+/// Starts a background snapshot read and returns immediately so opening or
+/// refreshing the panel never blocks the UI thread.
+fn spawn_refresh(ctx: &egui::Context, state: &mut GitState, now: f64) {
+    state.spin_until = now + 0.6;
+    state.last_refresh = now;
+    state.loading = true;
+    state.pending_seq = state.pending_seq.wrapping_add(1);
+    let seq = state.pending_seq;
+    let Some(root) = state.root.clone() else {
+        state.loading = false;
+        return;
+    };
+    let slot = snapshot_slot(ctx);
+    let selected = state.selected.clone();
+    let log_limit = state.log_limit.max(LOG_PAGE);
+    let conflict_selected = state.conflict_selected.clone();
+    let repaint = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rchamber-git-snapshot".into())
+        .spawn(move || {
+            let snapshot = compute_snapshot(root, selected, log_limit, conflict_selected);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(GitSnapshotResult { seq, snapshot });
+            }
+            repaint.request_repaint();
+        });
+    if spawned.is_err() {
+        state.loading = false;
+        state.spin_until = 0.0;
+    }
+}
+
+fn take_snapshot(ctx: &egui::Context, state: &mut GitState) {
+    let slot = snapshot_slot(ctx);
+    let result = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(result) = result
+        && result.seq == state.pending_seq
+    {
+        apply_snapshot(state, result.snapshot);
+    }
+}
+
+fn load(ctx: &egui::Context, state: &mut GitState, start: &str, now: f64) {
     state.start = start.to_string();
     state.loaded = true;
+    state.has_snapshot = false;
+    state.loading = false;
+    state.last_refresh = 0.0;
     state.error = None;
     state.status = Status::default();
     state.branches.clear();
@@ -607,72 +798,7 @@ fn load(state: &mut GitState, start: &str, now: f64) {
     state.pr_loading = false;
     state.root = rchamber_git::discover(Path::new(start));
     if state.root.is_some() {
-        refresh(state, now);
-    }
-}
-
-fn refresh(state: &mut GitState, now: f64) {
-    state.spin_until = now + 0.6;
-    state.last_refresh = now;
-    let Some(root) = state.root.clone() else {
-        return;
-    };
-    match rchamber_git::status(&root) {
-        Ok(status) => {
-            state.status = status;
-            state.error = None;
-        }
-        Err(error) => state.error = Some(error.to_string()),
-    }
-    state.branches = rchamber_git::branches(&root).unwrap_or_default();
-    state.commits = rchamber_git::log(&root, state.log_limit.max(LOG_PAGE)).unwrap_or_default();
-    state.remotes = rchamber_git::remotes(&root).unwrap_or_default();
-    state.stashes = rchamber_git::stash::list(&root).unwrap_or_default();
-    state.operation = rchamber_git::state::detect(&root).unwrap_or_default();
-    state.local_identity = rchamber_git::identity::read_local(&root).ok();
-    state.credential_helper = rchamber_git::credential_helper_enabled(&root).unwrap_or(false);
-    if let Some(selected) = state.conflict_selected.clone()
-        && !state.operation.conflicted.contains(&selected)
-    {
-        state.conflict_selected = None;
-        state.conflict_preview.clear();
-    }
-    if state.conflict_selected.is_none() {
-        state.conflict_selected = state.operation.conflicted.first().cloned();
-    }
-    if let Some(path) = state.conflict_selected.as_deref() {
-        state.conflict_preview =
-            rchamber_git::state::conflict_patch(&root, path, 16 * 1024).unwrap_or_default();
-    } else {
-        state.conflict_preview.clear();
-    }
-    let key = repo_key(&root);
-    match JournalStore::open_default() {
-        Ok(store) => {
-            state.journal_unresolved = store.unresolved_for(&key).unwrap_or_default();
-            state.journal_error = None;
-        }
-        Err(error) => {
-            state.journal_error = Some(error);
-        }
-    }
-    if let Some((path, staged)) = state.selected.clone() {
-        let present = state.status.files.iter().any(|file| {
-            file.path == path
-                && if staged {
-                    file.staged
-                } else {
-                    file.has_worktree_changes()
-                }
-        });
-        if present {
-            state.diff = rchamber_git::diff(&root, Some(&path), staged, 3).unwrap_or_default();
-        } else {
-            state.selected = None;
-            state.diff.clear();
-        }
-    } else {
-        state.diff.clear();
+        spawn_refresh(ctx, state, now);
     }
 }
 
@@ -4183,7 +4309,7 @@ fn show_dialog(
         DialogOutcome::Close => state.dialog = Dialog::None,
         DialogOutcome::SyncNow => {
             state.dialog = Dialog::None;
-            run_sync(state, app, now);
+            run_sync(ctx, state, app, now);
         }
         DialogOutcome::OpenStashForSync => {
             state.dialog = Dialog::StashPush {
@@ -4254,7 +4380,7 @@ fn show_dialog(
             }) {
                 Ok(()) => {
                     state.dialog = Dialog::None;
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                     app.model.toast(
                         ToastKind::Success,
                         format!("Published {branch} to {remote}"),
@@ -4277,7 +4403,7 @@ fn show_dialog(
         } => match rchamber_git::stash::push(&root, &message, include_untracked) {
             Ok(true) => {
                 state.dialog = Dialog::None;
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model
                     .toast(ToastKind::Success, "Saved changes to stashes");
             }
@@ -4300,15 +4426,15 @@ fn show_dialog(
             restore_stash,
         } => {
             state.dialog = Dialog::None;
-            run_update_branch(state, app, source, mode, restore_stash, now);
+            run_update_branch(ctx, state, app, source, mode, restore_stash, now);
         }
         DialogOutcome::Revert { hash } => {
             state.dialog = Dialog::None;
-            run_history_mutation(state, app, &root, "revert", &hash, false, now);
+            run_history_mutation(ctx, state, app, &root, "revert", &hash, false, now);
         }
         DialogOutcome::CherryPick { hash } => {
             state.dialog = Dialog::None;
-            run_history_mutation(state, app, &root, "cherry-pick", &hash, true, now);
+            run_history_mutation(ctx, state, app, &root, "cherry-pick", &hash, true, now);
         }
         DialogOutcome::Reset { hash, mode } => {
             state.dialog = Dialog::None;
@@ -4321,7 +4447,7 @@ fn show_dialog(
             }
             match rchamber_git::reset_to(&root, &hash, mode) {
                 Ok(()) => {
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                     app.model.toast(
                         ToastKind::Success,
                         format!(
@@ -4355,7 +4481,7 @@ fn show_dialog(
             match request_switch(ctx, &root, &name, Some(&hash)) {
                 Ok(SwitchResult::Switched) => {
                     state.dialog = Dialog::None;
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                     app.model.toast(
                         ToastKind::Success,
                         format!("Created branch {name} at {}", short_hash(&hash)),
@@ -4376,20 +4502,20 @@ fn show_dialog(
         DialogOutcome::DropStash { index } => match rchamber_git::stash::drop(&root, index) {
             Ok(()) => {
                 state.dialog = Dialog::None;
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(ToastKind::Success, "Dropped stash");
             }
             Err(error) => {
                 state.dialog = Dialog::None;
                 app.model.toast(ToastKind::Error, format!("Git: {error}"));
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
             }
         },
         DialogOutcome::Abort { operation } => {
             match rchamber_git::state::abort_operation(&root, operation) {
                 Ok(()) => {
                     state.dialog = Dialog::None;
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                     app.model.toast(
                         ToastKind::Info,
                         format!("Aborted the {}", operation.label()),
@@ -4498,7 +4624,7 @@ fn muted(ui: &mut Ui, p: &Palette, text: &str) {
     );
 }
 
-fn run_sync(state: &mut GitState, app: &mut RustChamber, now: f64) {
+fn run_sync(ctx: &egui::Context, state: &mut GitState, app: &mut RustChamber, now: f64) {
     let Some(root) = state.root.clone() else {
         return;
     };
@@ -4546,7 +4672,7 @@ fn run_sync(state: &mut GitState, app: &mut RustChamber, now: f64) {
             error: Some(error),
             dirty_files: None,
         };
-        refresh(state, now);
+        spawn_refresh(ctx, state, now);
         return;
     }
     let (store, id) = match begin_journal(&root, "pull", Some(&remote), &branch) {
@@ -4566,7 +4692,7 @@ fn run_sync(state: &mut GitState, app: &mut RustChamber, now: f64) {
         Ok(MutationOutcome::Conflict) => {
             let _ = store.finish(id, JournalStatus::Ok, Some("Stopped with conflicts"));
             state.dialog = Dialog::None;
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             app.model.toast(
                 ToastKind::Warning,
                 "Pull stopped with conflicts — resolve them below.",
@@ -4579,7 +4705,7 @@ fn run_sync(state: &mut GitState, app: &mut RustChamber, now: f64) {
                 error: Some(error.to_string()),
                 dirty_files: None,
             };
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             return;
         }
     }
@@ -4590,15 +4716,16 @@ fn run_sync(state: &mut GitState, app: &mut RustChamber, now: f64) {
             error: Some(error),
             dirty_files: None,
         };
-        refresh(state, now);
+        spawn_refresh(ctx, state, now);
         return;
     }
     state.dialog = Dialog::None;
-    refresh(state, now);
+    spawn_refresh(ctx, state, now);
     app.model.toast(ToastKind::Success, "Synced with upstream");
 }
 
 fn run_update_branch(
+    ctx: &egui::Context,
     state: &mut GitState,
     app: &mut RustChamber,
     source: String,
@@ -4677,7 +4804,7 @@ fn run_update_branch(
         Ok(MutationOutcome::Conflict) => {
             let _ = store.finish(id, JournalStatus::Ok, Some("Stopped with conflicts"));
             state.dialog = Dialog::None;
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             app.model.toast(
                 ToastKind::Warning,
                 format!(
@@ -4693,23 +4820,23 @@ fn run_update_branch(
                 let _ = rchamber_git::stash::pop(&root, 0);
             }
             reopen(state, error.to_string());
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             return;
         }
     }
     state.dialog = Dialog::None;
-    refresh(state, now);
+    spawn_refresh(ctx, state, now);
     if stashed && restore_stash {
         match rchamber_git::stash::pop(&root, 0) {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(
                     ToastKind::Success,
                     "Updated branch and restored stashed changes",
                 );
             }
             Err(error) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if state.operation.has_conflicts() {
                     app.model.toast(
                         ToastKind::Warning,
@@ -4744,6 +4871,7 @@ fn capitalize(value: &str) -> String {
 }
 
 fn run_history_mutation(
+    ctx: &egui::Context,
     state: &mut GitState,
     app: &mut RustChamber,
     root: &Path,
@@ -4774,7 +4902,7 @@ fn run_history_mutation(
     match outcome {
         Ok(MutationOutcome::Completed) => {
             let _ = store.finish(id, JournalStatus::Ok, None);
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             app.model.toast(
                 ToastKind::Success,
                 if cherry_pick {
@@ -4786,7 +4914,7 @@ fn run_history_mutation(
         }
         Ok(MutationOutcome::Conflict) => {
             let _ = store.finish(id, JournalStatus::Ok, Some("Stopped with conflicts"));
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             app.model.toast(
                 ToastKind::Warning,
                 format!(
@@ -4797,7 +4925,7 @@ fn run_history_mutation(
         }
         Err(error) => {
             let _ = store.finish(id, JournalStatus::Failed, Some(&error.to_string()));
-            refresh(state, now);
+            spawn_refresh(ctx, state, now);
             app.model.toast(ToastKind::Error, format!("Git: {error}"));
         }
     }
@@ -4811,7 +4939,7 @@ fn apply(
     now: f64,
 ) {
     if actions.refresh {
-        refresh(state, now);
+        spawn_refresh(ctx, state, now);
     }
     if let Some(dialog) = actions.open_dialog.take() {
         state.dialog = dialog;
@@ -4822,7 +4950,7 @@ fn apply(
             Ok(()) => {
                 app.model
                     .toast(ToastKind::Success, "Initialized git repository");
-                load(state, &start, now);
+                load(ctx, state, &start, now);
             }
             Err(error) => {
                 app.model.toast(ToastKind::Error, format!("Git: {error}"));
@@ -4898,7 +5026,7 @@ fn apply(
                             profile.name
                         ),
                     );
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                 }
                 Err(error) => app
                     .model
@@ -4919,7 +5047,7 @@ fn apply(
                         ToastKind::Info,
                         "Disabled the credential helper for this repository",
                     );
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                 }
                 Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
             }
@@ -4937,7 +5065,7 @@ fn apply(
                         ToastKind::Success,
                         "Enabled the credential helper for this repository (local config only)",
                     );
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                 }
                 Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
             }
@@ -4978,7 +5106,7 @@ fn apply(
                         }
                     }
                     state.journal_notice = message;
-                    refresh(state, now);
+                    spawn_refresh(ctx, state, now);
                 }
                 Err(error) => {
                     state.journal_error = Some(error);
@@ -4996,7 +5124,7 @@ fn apply(
         };
         match rchamber_git::state::continue_operation(&root, operation) {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(
                     ToastKind::Success,
                     format!("Continued the {}", operation.label()),
@@ -5004,7 +5132,7 @@ fn apply(
             }
             Err(error) => {
                 app.model.toast(ToastKind::Error, format!("Git: {error}"));
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
             }
         }
     }
@@ -5036,7 +5164,7 @@ fn apply(
     if let Some(index) = actions.stash_apply {
         match rchamber_git::stash::apply(&root, index) {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if state.operation.has_conflicts() {
                     app.model.toast(
                         ToastKind::Warning,
@@ -5047,7 +5175,7 @@ fn apply(
                 }
             }
             Err(error) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if state.operation.has_conflicts() {
                     app.model.toast(
                         ToastKind::Warning,
@@ -5062,7 +5190,7 @@ fn apply(
     if let Some(index) = actions.stash_pop {
         match rchamber_git::stash::pop(&root, index) {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if state.operation.has_conflicts() {
                     app.model.toast(
                         ToastKind::Warning,
@@ -5073,7 +5201,7 @@ fn apply(
                 }
             }
             Err(error) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if state.operation.has_conflicts() {
                     app.model.toast(
                         ToastKind::Warning,
@@ -5117,11 +5245,12 @@ fn apply(
     }
 
     if weights_changed(&actions) {
-        refresh(state, now);
+        spawn_refresh(ctx, state, now);
     }
 
     if let Some(path) = actions.stage.as_ref() {
         report(
+            ctx,
             state,
             app,
             rchamber_git::stage(&root, path),
@@ -5131,6 +5260,7 @@ fn apply(
     }
     if let Some(path) = actions.unstage.as_ref() {
         report(
+            ctx,
             state,
             app,
             rchamber_git::unstage(&root, path),
@@ -5140,6 +5270,7 @@ fn apply(
     }
     if let Some((path, staged)) = actions.discard.as_ref() {
         report(
+            ctx,
             state,
             app,
             rchamber_git::discard(&root, path, *staged),
@@ -5150,7 +5281,7 @@ fn apply(
     if let Some(branch) = actions.checkout.as_ref() {
         match request_switch(ctx, &root, branch, None) {
             Ok(SwitchResult::Switched) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model
                     .toast(ToastKind::Success, format!("Checked out {branch}"));
             }
@@ -5171,7 +5302,7 @@ fn apply(
                     Ok(_) => {}
                     Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
                 }
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
             }
             Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
         }
@@ -5193,11 +5324,11 @@ fn apply(
         );
         match result {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(ToastKind::Success, "Fetched from remote");
             }
             Err(error) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(ToastKind::Error, format!("Git: {error}"));
             }
         }
@@ -5231,11 +5362,11 @@ fn apply(
         };
         match result {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(ToastKind::Success, "Pulled from upstream");
             }
             Err(error) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if state.operation.has_conflicts() || state.operation.in_progress() {
                     app.model.toast(
                         ToastKind::Warning,
@@ -5260,11 +5391,11 @@ fn apply(
         };
         match result {
             Ok(()) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(ToastKind::Success, "Pushed to upstream");
             }
             Err(error) => {
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 app.model.toast(ToastKind::Error, format!("Git: {error}"));
             }
         }
@@ -5279,7 +5410,7 @@ fn apply(
                 state.draft_highlights.clear();
                 state.draft_notice = None;
                 app.model.toast(ToastKind::Success, "Committed changes");
-                refresh(state, now);
+                spawn_refresh(ctx, state, now);
                 if actions.commit_sync {
                     let upstream = state.status.upstream.clone();
                     let parts = upstream
@@ -5297,11 +5428,11 @@ fn apply(
                     };
                     match result {
                         Ok(()) => {
-                            refresh(state, now);
+                            spawn_refresh(ctx, state, now);
                             app.model.toast(ToastKind::Success, "Pushed to upstream");
                         }
                         Err(error) => {
-                            refresh(state, now);
+                            spawn_refresh(ctx, state, now);
                             app.model.toast(ToastKind::Error, format!("Git: {error}"));
                         }
                     }
@@ -5366,6 +5497,7 @@ fn weights_changed(actions: &Actions) -> bool {
 }
 
 fn report(
+    ctx: &egui::Context,
     state: &mut GitState,
     app: &mut RustChamber,
     result: Result<(), GitError>,
@@ -5376,7 +5508,7 @@ fn report(
         Ok(()) => app.model.toast(ToastKind::Success, success),
         Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
     }
-    refresh(state, now);
+    spawn_refresh(ctx, state, now);
 }
 
 fn status_color(p: &Palette, letter: char) -> Color32 {
