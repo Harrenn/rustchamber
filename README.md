@@ -274,6 +274,7 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
   actions (permissions, extension changes, exec/network/file-write host calls, connections)
   append to a hash-chained JSONL audit log with `rchamber audit verify`.
 - **Desktop integration** — tray/menu-bar status and close-to-tray (Windows and macOS), a global summon shortcut (or `rchamber --summon` on Linux), desktop notifications with Allow once / Deny / Open for any session, `rchamber://` links, and `--open-session`, `--workspace`, `--summon`, `--new-instance` CLI entry. See [`docs/features/desktop-integration.md`](docs/features/desktop-integration.md).
+- **Quick Chat, drop-down shortcut and voice** — a compact always-on-top Quick Chat viewport for the active session, an opt-in Quake-style drop-down shortcut (or `rchamber --quake` / `rchamber --quick-chat` on Linux), opt-in dictation through an OpenAI-compatible speech-to-text endpoint with an audio-file fallback, and read-aloud through the offline system voice or an OpenAI-compatible speech endpoint. API keys stay in the OS keychain. See [`docs/features/voice-and-quick-chat.md`](docs/features/voice-and-quick-chat.md).
 
 ![RustChamber chat with session context](docs/screenshots/chat.png)
 
@@ -292,7 +293,18 @@ menu-bar icon shows the server connection, whether the active session is working
 waiting for permission (`!`); its menu opens RustChamber, starts a new session, or quits. Closing
 the window can hide it to the tray while sessions keep running. A validated summon shortcut (for
 example `Ctrl+Alt+K`) shows and focuses the window from any app; Linux desktops bind
-`rchamber --summon` in their own keyboard settings instead.
+`rchamber --summon` in their own keyboard settings instead. An opt-in second shortcut (or
+`rchamber --quake`) drops the window from the top of the display and hides it again, and
+**Quick Chat** opens a compact always-on-top window for the active session (tray, palette,
+`Ctrl+Alt+Q`, or `rchamber --quick-chat`).
+
+**Settings → Voice & Speech** turns on dictation and read-aloud. Dictation records from the
+microphone on Windows and macOS (audio files are accepted everywhere) and posts to an
+OpenAI-compatible transcription endpoint; the transcript is inserted into the draft for
+editing and never sent automatically. Read aloud speaks assistant answers with the offline
+system voice or an OpenAI-compatible speech endpoint, skipping code blocks and links. API
+keys live only in the OS keychain, and nothing is sent to a network endpoint unless you
+configure one.
 
 Desktop notifications report a finished agent turn while RustChamber is in the background,
 minimized, or hidden in the tray, a new permission request on any session, and a lost server

@@ -25,6 +25,8 @@ Options:
   --open-session <id>   Open a session in the running window, or at launch
   --workspace <dir>     Start with this project folder
   --summon              Show and focus the running window
+  --quake               Drop the running window from the top of the display, or hide it again
+  --quick-chat          Open the compact Quick Chat window for the active session
   --new-instance        Start another window as a separate process
   -V, --version         Print the version
   -h, --help            Print this help
@@ -64,6 +66,8 @@ pub struct LaunchArgs {
     pub open_session: Option<String>,
     pub new_instance: bool,
     pub summon: bool,
+    pub quake: bool,
+    pub quick_chat: bool,
     pub workspace: Option<String>,
     pub links: Vec<String>,
 }
@@ -174,6 +178,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             if arg == "--summon" {
                 launch.summon = true;
+                continue;
+            }
+            if arg == "--quake" {
+                launch.quake = true;
+                continue;
+            }
+            if arg == "--quick-chat" {
+                launch.quick_chat = true;
                 continue;
             }
             if let Some(inline) = option_inline(arg, "--open-session") {
@@ -517,6 +529,18 @@ mod tests {
             parsed.links_with_session(),
             vec!["rchamber://session/ses_abc123".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_quake_and_quick_chat_flags() {
+        let parsed = launch(&["--quake", "--quick-chat"]);
+        assert!(parsed.quake);
+        assert!(parsed.quick_chat);
+        assert!(!parsed.summon);
+        assert!(parsed.links_with_session().is_empty());
+        let plain = launch(&[]);
+        assert!(!plain.quake);
+        assert!(!plain.quick_chat);
     }
 
     #[test]

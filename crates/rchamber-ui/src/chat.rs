@@ -113,6 +113,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
 struct MessageActionSlot {
     actions: Vec<(String, String, String)>,
     sender: rchamber_app::ActionSink,
+    /// Whether read-aloud is enabled in Settings → Voice.
+    read_aloud: bool,
+    /// Assistant message id currently being voiced, when started from a footer.
+    speaking: Option<String>,
 }
 
 fn message_actions(app: &RustChamber) -> MessageActionSlot {
@@ -140,11 +144,25 @@ fn message_actions(app: &RustChamber) -> MessageActionSlot {
     MessageActionSlot {
         actions,
         sender: app.backend.sink(),
+        read_aloud: app.settings.voice.read_aloud_enabled,
+        speaking: app.voice.speaking_message().map(str::to_string),
     }
 }
 
 fn set_message_actions(ctx: &egui::Context, slot: MessageActionSlot) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique("message-actions"), slot));
+}
+
+/// Text and id of the newest assistant answer in `messages` that has text,
+/// used by the palette read-aloud action.
+pub(crate) fn last_assistant_text(messages: &[Message]) -> Option<(String, String)> {
+    messages.iter().rev().find_map(|message| {
+        let Message::Assistant(assistant) = message else {
+            return None;
+        };
+        let text = assistant_text(assistant);
+        (!text.is_empty()).then(|| (assistant.id.clone(), text))
+    })
 }
 
 fn assistant_text(assistant: &AssistantMessage) -> String {
@@ -1771,6 +1789,10 @@ fn message_footer(
         .map(|usage| usage.total())
         .filter(|total| *total > 0.0);
 
+    let slot = ui
+        .ctx()
+        .data(|data| data.get_temp::<MessageActionSlot>(egui::Id::unique("message-actions")));
+
     let font = theme::font_mono(theme::TEXT_MICRO);
     let mut x = row.left();
     if let Some(duration) = &duration {
@@ -1910,12 +1932,58 @@ fn message_footer(
                 )
             });
         }
+
+        if slot.as_ref().is_some_and(|slot| slot.read_aloud) {
+            let speaking_this = slot.as_ref().and_then(|slot| slot.speaking.as_deref())
+                == Some(assistant.id.as_str());
+            let read = Rect::from_min_size(
+                Pos2::new(row.right() - ACTION_SIZE * 4.0 - 16.0, row.top()),
+                Vec2::splat(ACTION_SIZE),
+            );
+            let response = ui.interact(read, id.with("read-aloud"), Sense::click());
+            crate::widgets::pointer(ui, &response);
+            if response.hovered() {
+                ui.painter().rect_filled(
+                    read,
+                    CornerRadius::same(theme::radius::SM),
+                    p.hover.gamma_multiply(reveal),
+                );
+            }
+            icons::paint(
+                ui,
+                if speaking_this {
+                    Icon::Stop
+                } else {
+                    Icon::Volume
+                },
+                Rect::from_center_size(read.center(), Vec2::splat(ACTION_ICON)),
+                if response.hovered() || speaking_this {
+                    p.fg.gamma_multiply(reveal)
+                } else {
+                    p.fg_muted.gamma_multiply(reveal)
+                },
+            );
+            if response
+                .on_hover_text(if speaking_this {
+                    "Stop reading aloud"
+                } else {
+                    "Read aloud"
+                })
+                .clicked()
+            {
+                if speaking_this {
+                    crate::voice::request_stop(ui.ctx());
+                } else {
+                    let text = assistant_text(assistant);
+                    if !text.is_empty() {
+                        crate::voice::request_speak(ui.ctx(), &assistant.id, &text);
+                    }
+                }
+            }
+        }
     }
 
-    let slot = ui
-        .ctx()
-        .data(|data| data.get_temp::<MessageActionSlot>(egui::Id::unique("message-actions")));
-    if let Some(slot) = slot
+    if let Some(slot) = slot.as_ref()
         && !slot.actions.is_empty()
         && reveal > 0.001
     {
@@ -4951,6 +5019,20 @@ mod tests {
             skills: Vec::new(),
             metadata: None,
         }
+    }
+
+    #[test]
+    fn last_assistant_text_picks_newest_answer_with_text() {
+        let messages: Vec<Message> = serde_json::from_value(serde_json::json!([
+            { "type": "assistant", "id": "a1", "content": [{ "type": "text", "text": "First answer" }] },
+            { "type": "assistant", "id": "a2", "content": [{ "type": "reasoning", "text": "only thinking" }] },
+            { "type": "user", "id": "u1", "text": "thanks" }
+        ]))
+        .expect("fixture parses");
+        let (id, text) = last_assistant_text(&messages).expect("an answer with text exists");
+        assert_eq!(id, "a1");
+        assert_eq!(text, "First answer");
+        assert!(last_assistant_text(&messages[1..]).is_none());
     }
 
     #[test]

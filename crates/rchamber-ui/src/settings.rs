@@ -102,6 +102,7 @@ enum Section {
     Editor,
     Git,
     Integrations,
+    Voice,
 }
 
 impl Section {
@@ -125,6 +126,7 @@ impl Section {
             Section::Editor => Icon::Pencil,
             Section::Git => Icon::Branch,
             Section::Integrations => Icon::Link,
+            Section::Voice => Icon::Mic,
         }
     }
 }
@@ -144,6 +146,7 @@ fn nav_title(section: Section) -> &'static str {
         Section::Editor => "Editor",
         Section::Git => "Git & GitHub",
         Section::Integrations => "Integrations (Remote MCP)",
+        Section::Voice => "Voice & Speech",
         _ => "",
     }
 }
@@ -175,7 +178,7 @@ pub struct Page {
     keywords: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 18] = [
+pub static PAGES: [Page; 19] = [
     Page {
         section: Section::General,
         label: "General",
@@ -395,6 +398,12 @@ pub static PAGES: [Page; 18] = [
             "shortcut",
             "global",
             "summon",
+            "quake",
+            "drop-down",
+            "dropdown",
+            "quick chat",
+            "quickchat",
+            "always on top",
             "cli",
             "url",
             "rchamber://",
@@ -510,6 +519,31 @@ pub static PAGES: [Page; 18] = [
             "opencode config",
         ],
     },
+    Page {
+        section: Section::Voice,
+        label: "Voice & Speech",
+        description: "Opt-in dictation (speech to text) and read-aloud (text to speech) endpoints, API keys and voices.",
+        group: Group::General,
+        keywords: &[
+            "voice",
+            "speech",
+            "dictation",
+            "dictate",
+            "microphone",
+            "mic",
+            "transcribe",
+            "transcription",
+            "whisper",
+            "speech to text",
+            "stt",
+            "read aloud",
+            "text to speech",
+            "tts",
+            "speak",
+            "audio",
+            "keychain",
+        ],
+    },
 ];
 
 pub fn open_page(ctx: &egui::Context, index: usize) {
@@ -563,6 +597,7 @@ fn nav_rank(section: Section) -> u8 {
         Section::Editor => 7,
         Section::Git => 8,
         Section::Integrations => 11,
+        Section::Voice => 14,
     }
 }
 
@@ -937,6 +972,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Editor => crate::settings_editor::show(ui, app, &p),
                         Section::Git => crate::settings_git::show(ui, app, &p),
                         Section::Integrations => crate::settings_integrations::show(ui, app, &p),
+                        Section::Voice => crate::settings_voice::show(ui, app, &p),
                     });
                 });
 
@@ -5479,7 +5515,7 @@ mod tests {
 
     #[test]
     fn compute_lands_after_appearance_without_shifting_extensions() {
-        assert_eq!(PAGES.len(), 18);
+        assert_eq!(PAGES.len(), 19);
         assert_eq!(PAGES[5].section, Section::Extensions);
         assert!(PAGES.iter().any(|page| page.section == Section::Compute));
         assert!(
@@ -5487,6 +5523,7 @@ mod tests {
                 .iter()
                 .any(|page| page.section == Section::Integrations)
         );
+        assert!(PAGES.iter().any(|page| page.section == Section::Voice));
         let order: Vec<Section> = nav_pages(Group::General)
             .iter()
             .map(|page| page.section)
@@ -5522,6 +5559,9 @@ mod tests {
             ("import", Section::Transfer),
             ("mcp", Section::Integrations),
             ("integrations", Section::Integrations),
+            ("voice", Section::Voice),
+            ("read aloud", Section::Voice),
+            ("quake", Section::Desktop),
         ] {
             let results = super::search_results(query);
             assert!(!results.is_empty(), "{query} returned no pages");

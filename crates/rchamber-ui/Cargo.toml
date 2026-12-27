@@ -45,6 +45,7 @@ url.workspace = true
 zip.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal.workspace = true
 global-hotkey.workspace = true
 tray-icon.workspace = true
 

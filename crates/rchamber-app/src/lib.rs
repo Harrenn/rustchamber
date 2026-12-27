@@ -22,6 +22,7 @@ pub mod snippets;
 pub mod state;
 pub mod usage;
 pub mod vault;
+pub mod voice;
 pub mod walkthrough;
 pub mod workspace;
 pub mod worktree;
