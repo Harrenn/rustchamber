@@ -33,24 +33,39 @@ const EDITOR_MAX_HEIGHT: f32 =
     EDITOR_MAX_LINES * EDITOR_LINE_HEIGHT + EDITOR_PAD_TOP + EDITOR_PAD_BOTTOM;
 const EDITOR_FONT: f32 = 14.0;
 
-const FOOTER_PAD_X: f32 = 12.0;
+const FOOTER_PAD_X: f32 = 8.0;
 const FOOTER_PAD_END: f32 = 8.0;
-const FOOTER_PAD_Y: f32 = 3.0;
-const FOOTER_BUTTON: f32 = 24.0;
+const FOOTER_PAD_Y: f32 = 5.0;
+/// Square hit target for icon buttons in the composer footer.
+const FOOTER_BUTTON: f32 = 30.0;
+/// Diameter of the round send / stop button.
+const FOOTER_SEND: f32 = 30.0;
+const FOOTER_ICON: f32 = 16.0;
 const FOOTER_SEND_GLYPH: f32 = 16.0;
-const FOOTER_GAP: f32 = 6.0;
+const FOOTER_STOP_GLYPH: f32 = 13.0;
+/// Gap between adjacent icons in the left cluster.
+const FOOTER_GAP: f32 = 4.0;
+/// Gap between controls in the right cluster (model, effort, agent, trailing icons).
+const FOOTER_ITEM_GAP: f32 = 6.0;
+/// Minimum space between the left icon cluster and the model controls.
 const FOOTER_GROUP_GAP: f32 = 10.0;
-const SEND_HEIGHT: f32 = theme::BUTTON_HEIGHT;
-const FOOTER_HEIGHT: f32 = SEND_HEIGHT + FOOTER_PAD_Y * 2.0;
-const FOOTER_CHIP: f32 = 22.0;
-const SHIELD_RESERVE: f32 = 142.0;
-const SEND_RESERVE: f32 = 96.0;
+const FOOTER_HEIGHT: f32 = FOOTER_BUTTON + FOOTER_PAD_Y * 2.0;
+/// Content width from which the optional Layers / Goal icons are shown.
+const FOOTER_OPTIONAL_MIN: f32 = 520.0;
+/// Content width from which model, effort, and agent show their text labels.
+const FOOTER_LABELS_MIN: f32 = 432.0;
+/// Content width from which the icon-only effort and agent pickers stay visible.
+const FOOTER_PICKERS_MIN: f32 = 300.0;
 const LABEL_MAX_WIDTH: f32 = 220.0;
 const FLIP_LABEL_CAP: f32 = 96.0;
 const THINK_LABEL_CAP: f32 = 96.0;
-const AGENT_CHROME: f32 = 24.0;
+/// Reserved width for the agent control when it shows a label. It includes a
+/// small cushion so the icon-only fallback (one `FOOTER_BUTTON`) never exceeds
+/// the reserved width when the label cap drops below the text threshold.
+const AGENT_CHROME: f32 = 30.0;
 const MODEL_CHROME: f32 = 36.0;
-const EFFORT_CHROME: f32 = 24.0;
+/// Reserved width for the effort control; same cushion as `AGENT_CHROME`.
+const EFFORT_CHROME: f32 = 30.0;
 const MODEL_LABEL_MIN: f32 = 48.0;
 
 const MODEL_ROW: f32 = 31.0;
@@ -987,7 +1002,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             text_id,
             home,
             busy,
-            &mut draft,
+            &draft,
             has_attachments,
             &key,
             &mut actions,
@@ -1472,19 +1487,26 @@ fn paste_choice_button(ui: &mut Ui, label: &str, p: &Palette) -> bool {
     response.clicked()
 }
 
-fn placeholder_text(ui: &Ui, home: bool, busy: bool) -> String {
-    let _ = home;
-    let (long, short) = if busy {
+/// Long and short placeholder copy for the editor. The long variant teaches
+/// the `@`, `$`, and `/` triggers; the short one is used when it does not fit.
+fn placeholder_copy(busy: bool) -> (&'static str, &'static str) {
+    if busy {
         (
             "Agent is running — press Enter to queue next message…",
             "Queue next message…",
         )
     } else {
         (
-            "Ask OpenCode, reference @files, or run /commands…",
-            "Ask OpenCode…",
+            "Plan, build, or ask. @ to mention, $ for skills, / for commands",
+            "Plan, build, or ask…",
         )
-    };
+    }
+}
+
+fn placeholder_text(ui: &Ui, home: bool, busy: bool) -> String {
+    let _ = home;
+    let (long, short) = placeholder_copy(busy);
+    let room = ui.available_width() - EDITOR_PAD_X * 2.0;
     let fits = ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
@@ -1494,7 +1516,7 @@ fn placeholder_text(ui: &Ui, home: bool, busy: bool) -> String {
             )
             .size()
             .x
-            <= ui.available_width() - EDITOR_PAD_X * 2.0
+            <= room
     });
     if fits {
         long.to_string()
@@ -1622,8 +1644,7 @@ fn footer_caps(available: f32, agent_text: f32, effort_text: Option<f32>) -> Foo
     } else {
         0.0
     };
-    let fixed =
-        FOOTER_BUTTON + FOOTER_GROUP_GAP * 3.0 + AGENT_CHROME + MODEL_CHROME + effort_chrome;
+    let fixed = FOOTER_SEND + FOOTER_ITEM_GAP * 3.0 + AGENT_CHROME + MODEL_CHROME + effort_chrome;
     let mut room = available - fixed - agent - effort;
     if room < MODEL_LABEL_MIN {
         let need = MODEL_LABEL_MIN - room;
@@ -1637,6 +1658,51 @@ fn footer_caps(available: f32, agent_text: f32, effort_text: Option<f32>) -> Foo
         effort,
         model: room.clamp(0.0, LABEL_MAX_WIDTH),
     }
+}
+
+/// Which optional footer controls fit at a given content width. `content` is
+/// the inner width of the footer row (composer width minus horizontal padding).
+/// `room` for `footer_caps` is derived by subtracting the left cluster, the
+/// trailing icon buttons, and the gap between the clusters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FooterPlan {
+    /// Subtle icon button opening the multi-model launcher.
+    layers: bool,
+    /// Subtle icon button opening the session goal dialog (chat sessions only).
+    goal: bool,
+    /// Model, effort, and agent show their text labels.
+    labels: bool,
+    /// Effort and agent pickers are shown (as icons when `labels` is false).
+    pickers: bool,
+}
+
+fn footer_plan(content: f32, home: bool) -> FooterPlan {
+    let optional = content >= FOOTER_OPTIONAL_MIN;
+    FooterPlan {
+        layers: optional,
+        goal: optional && !home,
+        labels: content >= FOOTER_LABELS_MIN,
+        pickers: content >= FOOTER_PICKERS_MIN,
+    }
+}
+
+fn footer_left_width(plan: FooterPlan) -> f32 {
+    let count = 2 + usize::from(plan.layers) + usize::from(plan.goal);
+    count as f32 * FOOTER_BUTTON + (count - 1) as f32 * FOOTER_GAP
+}
+
+fn footer_trailing_width(dictation: bool, follow_up: bool) -> f32 {
+    let mic = if dictation {
+        FOOTER_BUTTON + FOOTER_ITEM_GAP
+    } else {
+        0.0
+    };
+    let queue = if follow_up {
+        FOOTER_BUTTON + FOOTER_ITEM_GAP
+    } else {
+        0.0
+    };
+    mic + queue
 }
 
 fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -1664,18 +1730,42 @@ fn effort_label(app: &RustChamber) -> Option<String> {
     Some(display_effort(reference.variant.as_deref()))
 }
 
-fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(FOOTER_BUTTON), Sense::click());
-    crate::widgets::pointer(ui, &response);
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::radius::SM), p.hover);
-    }
-    let ink = if pending || !allow_all {
+/// The shield stays neutral in both permission modes; only a waiting approval
+/// tints it with the warning colour (and adds the pending dot).
+fn permission_ink(p: &Palette, pending: bool, hovered: bool) -> Color32 {
+    if pending {
         p.warning_text
+    } else if hovered {
+        p.fg
     } else {
         p.fg_muted
+    }
+}
+
+/// Icon button for the tool-permission mode. Neutral unless an approval is
+/// waiting, in which case the icon turns amber and a dot marks the pending ask.
+fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(FOOTER_BUTTON), Sense::click());
+    let label = if allow_all {
+        "Allow all in session"
+    } else {
+        "Ask before tools"
     };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    crate::widgets::pointer(ui, &response);
+    let corner = CornerRadius::same(theme::radius::SM);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, corner, p.hover);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(2.0, p.focus_ring),
+            StrokeKind::Outside,
+        );
+    }
+    let ink = permission_ink(p, pending, response.hovered());
     icons::paint(
         ui,
         if allow_all {
@@ -1683,12 +1773,12 @@ fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> 
         } else {
             Icon::ShieldUser
         },
-        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(FOOTER_ICON)),
         ink,
     );
     if pending {
         ui.painter().circle_filled(
-            Pos2::new(rect.right() - 3.0, rect.top() + 3.0),
+            Pos2::new(rect.right() - 7.5, rect.top() + 7.5),
             2.5,
             p.coral,
         );
@@ -1696,6 +1786,49 @@ fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> 
     response
 }
 
+fn permission_control(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    home: bool,
+    allow_all: bool,
+    pending: bool,
+    actions: &mut Vec<Action>,
+) {
+    let shield = permission_icon(ui, p, allow_all, pending);
+    let tip = if allow_all {
+        "Allow all in session — tools run immediately in this workspace. Click to ask before every tool."
+    } else {
+        "Ask before tools — shell commands, edits outside the workspace, and network calls need approval. Click to allow all in this session."
+    };
+    if widgets::tooltip(shield, tip).clicked() {
+        let next = !allow_all;
+        if home {
+            app.ui.home_allow_all = next;
+        } else if let Some(chat) = &app.model.active {
+            actions.push(Action::SetSessionPermissions {
+                id: chat.session.id.clone(),
+                allow_all: next,
+            });
+        }
+        app.model.toast(
+            if next {
+                rchamber_app::ToastKind::Warning
+            } else {
+                rchamber_app::ToastKind::Info
+            },
+            if next {
+                "Permissions: allow all for this session"
+            } else {
+                "Permissions: ask always"
+            },
+        );
+    }
+}
+
+/// One slim row inside the composer: icon-only actions on the left, model,
+/// effort, and agent pickers plus trailing icons and the round send/stop
+/// button on the right. Text chips and the separator line are intentionally gone.
 fn composer_footer(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -1703,13 +1836,29 @@ fn composer_footer(
     text_id: Id,
     home: bool,
     busy: bool,
-    draft: &mut String,
+    draft: &str,
     has_attachments: bool,
     key: &str,
     actions: &mut Vec<Action>,
     send: &mut bool,
 ) {
     let can_send = !draft.trim().is_empty() || has_attachments;
+    let dictation = app.settings.voice.dictation_enabled;
+    let follow_up = busy && can_send;
+    let pending = app
+        .model
+        .active
+        .as_ref()
+        .map(|chat| chat.pending.len())
+        .unwrap_or(0);
+    let allow_all = if home {
+        app.ui.home_allow_all
+    } else {
+        app.model
+            .active
+            .as_ref()
+            .is_some_and(|chat| chat.session.allows_all())
+    };
     egui::Frame::new()
         .inner_margin(Margin {
             left: FOOTER_PAD_X as i8,
@@ -1718,191 +1867,110 @@ fn composer_footer(
             bottom: FOOTER_PAD_Y as i8,
         })
         .show(ui, |ui| {
-            ui.painter().hline(
-                ui.max_rect().x_range(),
-                ui.cursor().min.y,
-                Stroke::new(theme::HAIRLINE, p.border_soft),
-            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
-                let compact = ui.available_width() < 560.0;
-                composer_attachment_controls(ui, app, p, key);
-                dictation_controls(ui, app, p, key);
-                if !compact {
-                    if footer_chip(ui, p, "Run on several models", Some(Icon::Layers))
-                        .on_hover_text("Send one prompt to several models in parallel")
-                        .clicked()
-                    {
-                        crate::runs::open_launch(app);
-                    }
-                    if !home
-                        && footer_chip(ui, p, "Goal", Some(Icon::Spark))
-                            .on_hover_text("Set a session goal with a token budget and evaluator")
-                            .clicked()
-                    {
-                        crate::goals::open_dialog(app);
-                    }
-                    if footer_chip(ui, p, "@ Files", None).clicked() {
-                        insert_text_at_caret(ui.ctx(), text_id, draft, "@");
-                        ui.memory_mut(|memory| memory.request_focus(text_id));
-                    }
-                    if footer_chip(ui, p, "/ Commands", None).clicked() {
-                        insert_text_at_caret(ui.ctx(), text_id, draft, "/");
-                        ui.memory_mut(|memory| memory.request_focus(text_id));
-                    }
-                }
-                let pending = app
-                    .model
-                    .active
-                    .as_ref()
-                    .map(|chat| chat.pending.len())
-                    .unwrap_or(0);
-                let allow_all = if home {
-                    app.ui.home_allow_all
+                let content = ui.available_width();
+                let plan = footer_plan(content, home);
+                let left_width = footer_left_width(plan);
+                let trailing = footer_trailing_width(dictation, follow_up);
+                let caps = if plan.labels {
+                    let room = (content - left_width - FOOTER_GROUP_GAP - trailing).max(0.0);
+                    footer_caps(
+                        room,
+                        text_width(ui, &agent_label(app), theme::font_mono(11.5)),
+                        effort_label(app)
+                            .map(|label| text_width(ui, &label, theme::font_mono(11.5))),
+                    )
                 } else {
-                    app.model
-                        .active
-                        .as_ref()
-                        .is_some_and(|chat| chat.session.allows_all())
-                };
-                let reserved = if compact {
-                    (FOOTER_BUTTON + FOOTER_GROUP_GAP) * 3.0
-                } else {
-                    SHIELD_RESERVE + SEND_RESERVE
-                };
-                let right_space = (ui.available_width() - reserved).max(0.0);
-                let caps = if compact {
                     FooterCaps {
                         agent: 0.0,
                         effort: 0.0,
                         model: 0.0,
                     }
-                } else {
-                    footer_caps(
-                        right_space,
-                        text_width(ui, &agent_label(app), theme::font_mono(11.5)),
-                        effort_label(app)
-                            .map(|label| text_width(ui, &label, theme::font_mono(11.5))),
-                    )
                 };
+
+                composer_attachment_controls(ui, app, p, key);
+                permission_control(ui, app, p, home, allow_all, pending > 0, actions);
+                if plan.layers {
+                    let response = widgets::icon_button_hit(
+                        ui,
+                        Icon::Layers,
+                        FOOTER_ICON,
+                        FOOTER_BUTTON,
+                        p.fg_muted,
+                    );
+                    widgets::name(&response, "Run on several models");
+                    if widgets::tooltip(response, "Run on several models").clicked() {
+                        crate::runs::open_launch(app);
+                    }
+                }
+                if plan.goal {
+                    let response = widgets::icon_button_hit(
+                        ui,
+                        Icon::Spark,
+                        FOOTER_ICON,
+                        FOOTER_BUTTON,
+                        p.fg_muted,
+                    );
+                    widgets::name(&response, "Set session goal");
+                    if widgets::tooltip(response, "Set session goal").clicked() {
+                        crate::goals::open_dialog(app);
+                    }
+                }
+
+                // The last left icon already advanced the cursor by `FOOTER_GAP`;
+                // add the rest so the cluster gap is exactly `FOOTER_GROUP_GAP`.
+                ui.add_space(FOOTER_GROUP_GAP - FOOTER_GAP);
+                ui.spacing_mut().item_spacing = Vec2::new(FOOTER_ITEM_GAP, 0.0);
                 model_control(ui, app, p, home, actions, caps.model, text_id);
-                agent_control(ui, app, p, home, actions, caps.agent);
                 thinking_control(ui, app, p, home, actions, caps.effort, text_id);
+                if plan.pickers {
+                    agent_control(ui, app, p, home, actions, caps.agent);
+                }
+
+                let mut choice = ActionChoice::None;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GROUP_GAP, 0.0);
-                    match composer_action_buttons(ui, p, can_send, busy, compact) {
-                        ActionChoice::Send => *send = true,
-                        ActionChoice::Stop => {
-                            if let Some(id) = app.model.active_id().map(str::to_string) {
-                                actions.push(Action::Interrupt(id));
-                            }
-                        }
-                        ActionChoice::None => {}
-                    }
-                    let label = if allow_all {
-                        "Allow all in session"
+                    ui.spacing_mut().item_spacing = Vec2::new(FOOTER_ITEM_GAP, 0.0);
+                    let primary = if busy {
+                        footer_circle_button(ui, p, CircleAction::Stop)
                     } else {
-                        "Ask before tools"
+                        footer_circle_button_with(ui, p, CircleAction::Send, can_send)
                     };
-                    let shield = if compact {
-                        permission_icon(ui, p, allow_all, pending > 0)
+                    let primary_tip = if busy {
+                        "Stop the agent"
                     } else {
-                        permission_pill(ui, p, label, allow_all, pending > 0)
+                        "Send (Enter)"
                     };
-                    if shield
-                        .on_hover_text(if allow_all {
-                            "Tools run immediately inside this workspace. Click to ask before every tool."
+                    if widgets::tooltip(primary, primary_tip).clicked() {
+                        choice = if busy {
+                            ActionChoice::Stop
+                        } else if can_send {
+                            ActionChoice::Send
                         } else {
-                            "Shell commands, file edits outside the workspace, and network calls require approval."
-                        })
-                        .clicked()
-                    {
-                        let next = !allow_all;
-                        if home {
-                            app.ui.home_allow_all = next;
-                        } else if let Some(chat) = &app.model.active {
-                            actions.push(Action::SetSessionPermissions {
-                                id: chat.session.id.clone(),
-                                allow_all: next,
-                            });
-                        }
-                        app.model.toast(
-                            if next {
-                                rchamber_app::ToastKind::Warning
-                            } else {
-                                rchamber_app::ToastKind::Info
-                            },
-                            if next {
-                                "Permissions: allow all for this session"
-                            } else {
-                                "Permissions: ask always"
-                            },
-                        );
+                            ActionChoice::None
+                        };
                     }
-                    if busy && can_send {
-                        let rect = ui.min_rect();
-                        let target = Rect::from_min_size(
-                            Pos2::new(
-                                rect.right() - FOOTER_BUTTON,
-                                rect.top() - 4.0 - FOOTER_BUTTON,
-                            ),
-                            Vec2::splat(FOOTER_BUTTON),
-                        );
-                        let response = ui.interact(
-                            target,
-                            Id::unique(("composer-follow-up", key)),
-                            Sense::click(),
-                        );
-                        icons::paint(
-                            ui,
-                            Icon::ArrowUp,
-                            Rect::from_center_size(target.center(), Vec2::splat(FOOTER_SEND_GLYPH)),
-                            p.primary,
-                        );
-                        if response.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if follow_up {
+                        let queue = footer_circle_button(ui, p, CircleAction::Queue);
+                        if widgets::tooltip(queue, "Queue follow-up message (Enter)").clicked() {
+                            choice = ActionChoice::Send;
                         }
-                        if response.clicked() {
-                            *send = true;
-                        }
+                    }
+                    if dictation {
+                        dictation_controls(ui, app, p, key);
                     }
                 });
+                match choice {
+                    ActionChoice::Send => *send = true,
+                    ActionChoice::Stop => {
+                        if let Some(id) = app.model.active_id().map(str::to_string) {
+                            actions.push(Action::Interrupt(id));
+                        }
+                    }
+                    ActionChoice::None => {}
+                }
             });
         });
-}
-
-fn footer_chip(ui: &mut Ui, p: &Palette, label: &str, icon: Option<Icon>) -> Response {
-    let font = theme::font_mono(theme::TEXT_TAG);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let icon_space = if icon.is_some() { 14.0 } else { 0.0 };
-    let width = galley.size().x + icon_space + 16.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, FOOTER_CHIP), Sense::click());
-    crate::widgets::pointer(ui, &response);
-    let fill = if response.hovered() {
-        p.hover
-    } else {
-        p.tag_bg
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::XS), fill);
-    let mut x = rect.left() + 8.0;
-    if let Some(icon) = icon {
-        icons::paint(
-            ui,
-            icon,
-            Rect::from_center_size(Pos2::new(x + 6.0, rect.center().y), Vec2::splat(11.0)),
-            p.fg_muted,
-        );
-        x += icon_space;
-    }
-    ui.painter().galley(
-        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        if response.hovered() { p.fg } else { p.fg_muted },
-    );
-    response
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1912,178 +1980,193 @@ enum ActionChoice {
     Stop,
 }
 
-fn composer_action_buttons(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CircleAction {
+    Send,
+    Queue,
+    Stop,
+}
+
+/// Round action button at the right edge of the footer: primary arrow when
+/// idle, soft error square while the agent is busy, and an adjacent primary
+/// arrow to queue a follow-up when the draft has content while busy.
+fn footer_circle_button(ui: &mut Ui, p: &Palette, action: CircleAction) -> Response {
+    footer_circle_button_with(ui, p, action, true)
+}
+
+fn footer_circle_button_with(
     ui: &mut Ui,
     p: &Palette,
-    can_send: bool,
-    busy: bool,
-    compact: bool,
-) -> ActionChoice {
-    let (label, hint) = if busy {
-        ("Stop", "\u{238b}")
-    } else {
-        ("Send", "\u{21b5}")
-    };
-    let label_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        theme::font_semibold(theme::TEXT_BUTTON),
-        Color32::PLACEHOLDER,
+    action: CircleAction,
+    enabled: bool,
+) -> Response {
+    let enabled = enabled || action == CircleAction::Stop;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(FOOTER_SEND),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
-    let hint_galley = ui.painter().layout_no_wrap(
-        hint.to_string(),
-        theme::font_mono(10.5),
-        Color32::PLACEHOLDER,
-    );
-    let width = if compact {
-        SEND_HEIGHT
-    } else {
-        12.0 + label_galley.size().x + 6.0 + hint_galley.size().x + 8.0 + 12.0
+    let label = match action {
+        CircleAction::Send => "Send",
+        CircleAction::Queue => "Queue follow-up",
+        CircleAction::Stop => "Stop",
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, SEND_HEIGHT), Sense::click());
-    let enabled = busy || can_send;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled {
         crate::widgets::pointer(ui, &response);
     }
-    let (fill, border, ink) = if busy {
-        (p.error_soft, Some(p.error_border), p.error_text)
-    } else {
-        (
-            if response.hovered() && enabled {
+    let radius = CornerRadius::same((FOOTER_SEND * 0.5).round() as u8);
+    let (glyph, glyph_size) = match action {
+        CircleAction::Send | CircleAction::Queue => (Icon::ArrowUp, FOOTER_SEND_GLYPH),
+        CircleAction::Stop => (Icon::Stop, FOOTER_STOP_GLYPH),
+    };
+    let ink = match action {
+        CircleAction::Send if !enabled => p.disabled,
+        CircleAction::Send | CircleAction::Queue => p.on_primary,
+        CircleAction::Stop => p.error_text,
+    };
+    let fill = match action {
+        CircleAction::Send if !enabled => p.alpha(p.primary, if p.dark { 56 } else { 44 }),
+        CircleAction::Send | CircleAction::Queue => {
+            if response.hovered() {
                 p.primary_hover
             } else {
                 p.primary
-            },
-            None,
-            p.on_primary,
-        )
+            }
+        }
+        CircleAction::Stop => p.error_soft,
     };
-    let fill = if enabled {
-        fill
-    } else {
-        p.alpha(fill, if p.dark { 90 } else { 110 })
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::DEMO), fill);
-    if let Some(border) = border {
+    ui.painter().rect_filled(rect, radius, fill);
+    if action == CircleAction::Stop {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(theme::radius::DEMO),
-            Stroke::new(theme::BORDER, border),
+            radius,
+            Stroke::new(theme::BORDER, p.error_border),
             StrokeKind::Inside,
         );
     }
-    let ink = if enabled { ink } else { p.disabled };
-    if compact {
-        icons::paint(
-            ui,
-            if busy { Icon::Stop } else { Icon::Send },
-            Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
-            ink,
-        );
-    } else {
-        ui.painter().galley(
-            Pos2::new(
-                rect.left() + 12.0,
-                rect.center().y - label_galley.size().y * 0.5,
-            ),
-            label_galley,
-            ink,
-        );
-        let hint_rect = Rect::from_center_size(
-            Pos2::new(
-                rect.right() - 12.0 - (hint_galley.size().x + 8.0) * 0.5,
-                rect.center().y,
-            ),
-            Vec2::new(hint_galley.size().x + 8.0, 15.0),
-        );
-        ui.painter()
-            .rect_filled(hint_rect, CornerRadius::same(3), p.alpha(ink, 24));
-        ui.painter().galley(
-            Pos2::new(
-                hint_rect.center().x - hint_galley.size().x * 0.5,
-                rect.center().y - hint_galley.size().y * 0.5,
-            ),
-            hint_galley,
-            ink.gamma_multiply(0.82),
-        );
-    }
-    if !enabled || !response.clicked() {
-        return ActionChoice::None;
-    }
-    if busy {
-        ActionChoice::Stop
-    } else {
-        ActionChoice::Send
-    }
-}
-
-fn permission_pill(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    allow_all: bool,
-    pending: bool,
-) -> Response {
-    let font = theme::font_mono(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let width = galley.size().x + 12.0 + 14.0 + 6.0 + 12.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
-    crate::widgets::pointer(ui, &response);
-    let (fill, border, ink) = if pending {
-        (p.warning_soft, p.warning_border, p.warning_text)
-    } else if allow_all {
-        (p.tag_bg, p.border, p.fg_muted)
-    } else {
-        (p.warning_soft, p.warning_border, p.warning_text)
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::SM), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(theme::radius::SM),
-        Stroke::new(theme::HAIRLINE, border),
-        StrokeKind::Inside,
-    );
     icons::paint(
         ui,
-        if allow_all {
-            Icon::ShieldCheck
-        } else {
-            Icon::ShieldUser
-        },
-        Rect::from_center_size(
-            Pos2::new(rect.left() + 12.0 + 7.0, rect.center().y),
-            Vec2::splat(14.0),
-        ),
+        glyph,
+        Rect::from_center_size(rect.center(), Vec2::splat(glyph_size)),
         ink,
     );
-    ui.painter().galley(
-        Pos2::new(
-            rect.left() + 12.0 + 14.0 + 6.0,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        ink,
-    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same((FOOTER_SEND * 0.5).round() as u8 + 1),
+            Stroke::new(2.0, p.focus_ring),
+            StrokeKind::Outside,
+        );
+    }
     response
 }
 
-/// Dictation chip in the composer footer. Hidden until dictation is enabled in
-/// Settings → Voice. Its label always says what a click will do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterIconTone {
+    /// Neutral icon that brightens on hover.
+    Muted,
+    /// Error-coloured icon with a neutral hover surface.
+    Error,
+    /// Error-coloured icon on a persistent soft error surface (recording).
+    ErrorSoft,
+    /// Non-interactive, faint icon (transcribing).
+    Disabled,
+}
+
+fn tone_colors(p: &Palette, tone: FooterIconTone, hovered: bool) -> (Color32, Color32) {
+    match tone {
+        FooterIconTone::Muted => (
+            if hovered { p.fg } else { p.fg_muted },
+            if hovered {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            },
+        ),
+        FooterIconTone::Error => (
+            p.error_text,
+            if hovered {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            },
+        ),
+        FooterIconTone::ErrorSoft => (p.error_text, p.error_soft),
+        FooterIconTone::Disabled => (p.fg_faint, Color32::TRANSPARENT),
+    }
+}
+
+/// Icon-only footer control with a 30px hit surface, AccessKit button name,
+/// hover surface, error tint for recording, and a focus ring.
+fn footer_icon_action(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    tone: FooterIconTone,
+) -> Response {
+    let enabled = tone != FooterIconTone::Disabled;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(FOOTER_BUTTON),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if enabled {
+        crate::widgets::pointer(ui, &response);
+    }
+    let corner = CornerRadius::same(theme::radius::SM);
+    let (ink, fill) = tone_colors(p, tone, response.hovered() && enabled);
+    if fill.a() > 0 {
+        ui.painter().rect_filled(rect, corner, fill);
+    }
+    if tone == FooterIconTone::ErrorSoft && enabled {
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(theme::BORDER, p.error_border),
+            StrokeKind::Inside,
+        );
+    }
+    icons::paint(
+        ui,
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(FOOTER_ICON)),
+        ink,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(2.0, p.focus_ring),
+            StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+/// Icon button next to the send button for voice dictation. Hidden until
+/// dictation is enabled in Settings → Voice. Its tooltip and accessible name
+/// always say what a click will do.
 fn dictation_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
     if !app.settings.voice.dictation_enabled {
         return;
     }
     let view = app.voice.dictation_view(key);
-    let (label, icon, active, enabled, hover) = match &view {
+    let (label, icon, tone, enabled, hover) = match &view {
         crate::voice::DictationView::Idle => {
             if crate::voice_capture::capture_supported() {
                 (
                     "Dictate",
                     Icon::Mic,
-                    false,
+                    FooterIconTone::Muted,
                     true,
                     "Dictate: start recording, then click Stop to transcribe into this draft. Nothing is sent automatically.",
                 )
@@ -2091,100 +2174,39 @@ fn dictation_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str
                 (
                     "Dictate",
                     Icon::Mic,
-                    false,
+                    FooterIconTone::Muted,
                     true,
                     "Microphone capture is unavailable in this build. Click to choose an audio file to transcribe.",
                 )
             }
         }
         crate::voice::DictationView::Recording { .. } => (
-            "Stop",
+            "Stop dictation",
             Icon::Stop,
-            true,
+            FooterIconTone::ErrorSoft,
             true,
             "Stop recording and transcribe. The transcript is inserted into this draft for editing.",
         ),
         crate::voice::DictationView::Transcribing => (
-            "Transcribing…",
+            "Transcribing",
             Icon::Clock,
-            false,
+            FooterIconTone::Disabled,
             false,
             "Waiting for the speech-to-text service.",
         ),
         crate::voice::DictationView::Error(_) => (
             "Retry dictation",
             Icon::Warning,
-            false,
+            FooterIconTone::Error,
             true,
             "The last dictation attempt failed. See the message above the footer, then try again.",
         ),
     };
-    let response = dictation_chip(ui, p, label, icon, active, enabled);
+    let response = footer_icon_action(ui, p, icon, label, tone);
     if enabled && response.clicked() {
         crate::voice::toggle_dictation(app, ui.ctx(), key);
     }
-    response.on_hover_text(hover);
-}
-
-fn dictation_chip(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    icon: Icon,
-    active: bool,
-    enabled: bool,
-) -> Response {
-    let font = theme::font_mono(theme::TEXT_TAG);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let width = galley.size().x + 14.0 + 16.0;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, FOOTER_CHIP),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if enabled {
-        crate::widgets::pointer(ui, &response);
-    }
-    let (fill, border, ink) = if active {
-        (p.error_soft, Some(p.error_border), p.error_text)
-    } else if response.hovered() && enabled {
-        (p.hover, None, p.fg)
-    } else {
-        (
-            p.tag_bg,
-            None,
-            if enabled { p.fg_muted } else { p.fg_faint },
-        )
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::XS), fill);
-    if let Some(border) = border {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(theme::radius::XS),
-            Stroke::new(theme::HAIRLINE, border),
-            StrokeKind::Inside,
-        );
-    }
-    let mut x = rect.left() + 7.0;
-    icons::paint(
-        ui,
-        icon,
-        Rect::from_center_size(Pos2::new(x + 5.5, rect.center().y), Vec2::splat(11.0)),
-        ink,
-    );
-    x += 14.0;
-    ui.painter().galley(
-        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        ink,
-    );
-    response
+    widgets::tooltip(response, hover);
 }
 
 /// Status row above the composer footer while dictation is recording,
@@ -2278,7 +2300,9 @@ fn dictation_status_row(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &s
 }
 
 fn composer_attachment_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
-    let response = footer_chip(ui, p, "+ Attach", None);
+    let response =
+        widgets::icon_button_hit(ui, Icon::Paperclip, FOOTER_ICON, FOOTER_BUTTON, p.fg_muted);
+    widgets::name(&response, "Attach files");
     let id = Id::unique(("attach-menu", key.to_string()));
     let mut open = app.ui.attach_menu;
     let mut items: Vec<Response> = Vec::new();
@@ -2305,6 +2329,7 @@ fn composer_attachment_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette,
     } else if !open {
         app.ui.attach_menu = false;
     }
+    widgets::tooltip(response, "Attach files");
 }
 
 fn model_control(
@@ -4848,8 +4873,8 @@ mod tests {
                 for effort in [None, Some(26.0f32), Some(96.0)] {
                     let caps = footer_caps(available, agent, effort);
                     let effort_chrome = if effort.is_some() { EFFORT_CHROME } else { 0.0 };
-                    let total = FOOTER_BUTTON
-                        + FOOTER_GROUP_GAP * 3.0
+                    let total = FOOTER_SEND
+                        + FOOTER_ITEM_GAP * 3.0
                         + caps.agent
                         + AGENT_CHROME
                         + caps.model
@@ -4882,6 +4907,158 @@ mod tests {
         assert_eq!(tiny.model, MODEL_LABEL_MIN);
         assert!(tiny.agent < FLIP_LABEL_CAP - AGENT_CHROME);
         assert_eq!(tiny.effort, 0.0);
+    }
+
+    #[test]
+    fn footer_plan_drops_optional_and_text_controls_as_width_tightens() {
+        let wide_chat = footer_plan(747.0, false);
+        assert!(wide_chat.layers && wide_chat.goal && wide_chat.labels && wide_chat.pickers);
+
+        let wide_home = footer_plan(747.0, true);
+        assert!(wide_home.layers && !wide_home.goal && wide_home.labels && wide_home.pickers);
+
+        let optional_edge = footer_plan(FOOTER_OPTIONAL_MIN, false);
+        assert!(optional_edge.layers && optional_edge.goal && optional_edge.labels);
+        let below_optional = footer_plan(FOOTER_OPTIONAL_MIN - 0.5, false);
+        assert!(!below_optional.layers && !below_optional.goal && below_optional.labels);
+
+        let labels_edge = footer_plan(FOOTER_LABELS_MIN, false);
+        assert!(labels_edge.labels && labels_edge.pickers);
+        let below_labels = footer_plan(FOOTER_LABELS_MIN - 0.5, false);
+        assert!(!below_labels.labels && below_labels.pickers);
+
+        let below_pickers = footer_plan(FOOTER_PICKERS_MIN - 0.5, false);
+        assert!(!below_pickers.labels && !below_pickers.pickers);
+    }
+
+    #[test]
+    fn footer_row_fits_from_tiny_to_wide_composers() {
+        for window in [
+            250.0f32, 320.0, 360.0, 400.0, 440.0, 480.0, 520.0, 560.0, 600.0, 720.0, 900.0,
+        ] {
+            let content = composer_width(window) - FOOTER_PAD_X - FOOTER_PAD_END;
+            for home in [true, false] {
+                for dictation in [false, true] {
+                    for follow_up in [false, true] {
+                        for (agent, effort) in
+                            [(24.0f32, None), (57.0, Some(26.0)), (96.0, Some(96.0))]
+                        {
+                            let plan = footer_plan(content, home);
+                            let left = footer_left_width(plan);
+                            let trailing = footer_trailing_width(dictation, follow_up);
+                            let room = content - left - FOOTER_GROUP_GAP - trailing;
+                            let ltr = if plan.labels {
+                                let caps = footer_caps(room.max(0.0), agent, effort);
+                                assert!(
+                                    caps.model >= MODEL_LABEL_MIN - 0.01,
+                                    "window {window} home {home} model cap {}",
+                                    caps.model
+                                );
+                                let effort_part = if effort.is_some() {
+                                    FOOTER_ITEM_GAP + EFFORT_CHROME + caps.effort
+                                } else {
+                                    0.0
+                                };
+                                MODEL_CHROME
+                                    + caps.model
+                                    + effort_part
+                                    + FOOTER_ITEM_GAP
+                                    + AGENT_CHROME
+                                    + caps.agent
+                            } else {
+                                let mut width = FOOTER_BUTTON;
+                                if plan.pickers {
+                                    if effort.is_some() {
+                                        width += FOOTER_ITEM_GAP + FOOTER_BUTTON;
+                                    }
+                                    width += FOOTER_ITEM_GAP + FOOTER_BUTTON;
+                                }
+                                width
+                            };
+                            let total = left
+                                + FOOTER_GROUP_GAP
+                                + ltr
+                                + FOOTER_ITEM_GAP
+                                + FOOTER_SEND
+                                + trailing;
+                            assert!(
+                                total <= content + 0.01,
+                                "window {window} content {content} home {home} dictation {dictation} follow_up {follow_up} agent {agent} effort {effort:?} plan {plan:?} total {total}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permission_shield_is_only_amber_while_pending() {
+        let p = Palette::dark();
+        assert_eq!(permission_ink(&p, false, false), p.fg_muted);
+        assert_eq!(permission_ink(&p, false, true), p.fg);
+        assert_eq!(permission_ink(&p, true, false), p.warning_text);
+        assert_eq!(permission_ink(&p, true, true), p.warning_text);
+    }
+
+    #[test]
+    fn footer_icon_controls_expose_accessible_buttons() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(600.0);
+            let p = Palette::dark();
+            let attach = widgets::icon_button_hit(
+                ui,
+                Icon::Paperclip,
+                FOOTER_ICON,
+                FOOTER_BUTTON,
+                p.fg_muted,
+            );
+            widgets::name(&attach, "Attach files");
+            let layers =
+                widgets::icon_button_hit(ui, Icon::Layers, FOOTER_ICON, FOOTER_BUTTON, p.fg_muted);
+            widgets::name(&layers, "Run on several models");
+            permission_icon(ui, &p, false, false);
+            permission_icon(ui, &p, true, true);
+            footer_circle_button(ui, &p, CircleAction::Send);
+            footer_circle_button(ui, &p, CircleAction::Queue);
+            footer_circle_button(ui, &p, CircleAction::Stop);
+            footer_icon_action(ui, &p, Icon::Mic, "Dictate", FooterIconTone::Muted);
+            footer_icon_action(
+                ui,
+                &p,
+                Icon::Stop,
+                "Stop dictation",
+                FooterIconTone::ErrorSoft,
+            );
+        });
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree update");
+        for label in [
+            "Attach files",
+            "Run on several models",
+            "Ask before tools",
+            "Allow all in session",
+            "Send",
+            "Queue follow-up",
+            "Stop",
+            "Dictate",
+            "Stop dictation",
+        ] {
+            assert!(
+                update
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == egui::Role::Button
+                        && node.label() == Some(label)),
+                "missing accessible button {label:?}"
+            );
+        }
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -5188,10 +5365,43 @@ mod tests {
         assert_eq!(ATTACHMENT_NAME_MAX, 200.0);
         assert_eq!(QUEUE_ROW, 26.0);
         assert_eq!(EDITOR_MIN_HEIGHT, 40.0);
-        assert_eq!(FOOTER_BUTTON, 24.0);
-        assert_eq!(FOOTER_CHIP, 22.0);
-        assert_eq!(SEND_HEIGHT, 26.0);
-        assert_eq!(FOOTER_HEIGHT, 32.0);
+        assert_eq!(FOOTER_BUTTON, 30.0);
+        assert_eq!(FOOTER_SEND, 30.0);
+        assert_eq!(FOOTER_ICON, 16.0);
+        assert_eq!(FOOTER_HEIGHT, 40.0);
+    }
+
+    #[test]
+    fn placeholder_copy_teaches_mentions_skills_and_commands() {
+        let (long, short) = placeholder_copy(false);
+        assert_eq!(
+            long,
+            "Plan, build, or ask. @ to mention, $ for skills, / for commands"
+        );
+        assert!(long.contains('@') && long.contains('$') && long.contains('/'));
+        assert!(short.ends_with('…'));
+        assert!(short.chars().count() < long.chars().count());
+
+        let (busy_long, busy_short) = placeholder_copy(true);
+        assert!(busy_long.contains("queue"));
+        assert!(busy_short.starts_with("Queue"));
+    }
+
+    #[test]
+    fn placeholder_switches_to_the_short_copy_when_narrow() {
+        egui::__run_test_ui(|ui| {
+            let (long, short) = placeholder_copy(false);
+            ui.scope(|ui| {
+                ui.set_width(720.0);
+                assert_eq!(placeholder_text(ui, true, false), long);
+                assert_eq!(placeholder_text(ui, false, false), long);
+            });
+            ui.scope(|ui| {
+                ui.set_width(210.0);
+                assert_eq!(placeholder_text(ui, true, false), short);
+                assert_eq!(placeholder_text(ui, false, true), placeholder_copy(true).1);
+            });
+        });
     }
 
     #[test]
