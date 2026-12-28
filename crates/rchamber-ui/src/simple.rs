@@ -202,7 +202,7 @@ impl Run {
                 .and_then(|v| v.get("mode"))
                 .and_then(|v| v.as_str())
             {
-                Some("auto") => "Auto · workspace writes",
+                Some("auto") => "Auto · AGY YOLO unless restricted by session rules",
                 Some("ask" | "") | None => "Ask · review required",
                 _ => "Safety · sandbox only",
             },

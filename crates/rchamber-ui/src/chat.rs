@@ -414,11 +414,13 @@ fn transcript(
                         if agy_plan && last_request==Some(index) && !chat.busy && chat.pending.is_empty() && chat.agent.as_deref()==Some("plan") && let Some(i)=final_step(turn) && turn.steps[i].agent.as_deref()==Some("plan") && turn.steps[i].error.is_none(){
                             let step=turn.steps[i];let dir=chat.session.directory().unwrap_or_default();
                             let runnable=local && std::path::Path::new(dir).is_absolute() && !app.ui.neon.running() && app.ui.neon.message!=step.id;
-                            if ui.add_enabled(runnable,egui::Button::new("Implement with Neon Orchestrator")).on_hover_text("Send this plan to sandboxed AGY in this local project. Bypasses Swarm.").clicked(){
+                            let mode=chat.session.metadata.as_ref().and_then(|m|m.get("rchamberApproval")).and_then(|m|m.as_str()).unwrap_or("ask");
+                            let hint=if mode=="auto" {"Auto: AGY can run commands outside the sandbox and access files and the network without asking."} else {"Send this plan to sandboxed AGY in this local project. Bypasses Swarm."};
+                            if ui.add_enabled(runnable,egui::Button::new("Implement with Neon Orchestrator")).on_hover_text(hint).clicked(){
                                 let answer=step.content.iter().filter_map(|p|if let Part::Text(t)=p{Some(t.text.as_str())}else{None}).collect::<Vec<_>>().join("\n");
                                 let request=turn.user.map(|u|u.text.as_str()).unwrap_or_default();
                                 let plan=format!("Request: {request}\nApproved plan:\n{answer}");
-                                let policy=serde_json::json!({"rules":chat.session.permissions,"mode":chat.session.approval()});
+                                let policy=serde_json::json!({"rules":chat.session.permissions,"mode":mode});
                                 app.ui.neon.start(ui.ctx().clone(),session_id.into(),step.id.clone(),dir.into(),plan,Some(policy));
                             }
                         }

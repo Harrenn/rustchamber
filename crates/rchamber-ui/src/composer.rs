@@ -1813,9 +1813,9 @@ fn composer_footer(
                         ActionChoice::None => {}
                     }
                     let (label, next, hint) = match approval.as_str() {
-                        "auto" => ("Auto", "ask".to_string(), "Automatically approve requests. Click for Ask."),
+                        "auto" => ("Auto", "ask".to_string(), "AGY YOLO: commands can run outside the sandbox without asking. Click for Ask."),
                         "" | "ask" => ("Ask", app.settings.simple.safety.clone(), "Review permission requests. Click for Safety."),
-                        _ => ("Safety", "auto".to_string(), "Review risky or uncertain actions. Click for Auto."),
+                        _ => ("Safety", "auto".to_string(), "Click for Auto: AGY can access files, network and commands outside the sandbox without asking."),
                     };
                     let shield = if compact {
                         permission_icon(ui, p, allow_all, pending > 0)

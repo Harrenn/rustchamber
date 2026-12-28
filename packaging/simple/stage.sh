@@ -62,10 +62,15 @@ for path in (bridge,p):
             }
 '''+marker,1).replace('return buildAgyV2ToolResult(result, args);','''const output = buildAgyV2ToolResult(result, args);
             const settings = JSON.parse(policy);
-            const label = settings.agentMode === "auto" ? "Auto" : settings.toolPermission === "proceed-in-sandbox" ? "Sandbox approved" : "Review";
-            output.content = `AGY · ${label} · sandbox enabled\\n${output.content}`;
+            const label = settings.toolPermission === "always-proceed" ? "Auto · YOLO" : settings.toolPermission === "proceed-in-sandbox" ? "Sandbox approved" : "Review";
+            output.content = `AGY · ${label}\\n${output.content}`;
             return output;''',1)
     code=code.replace('              prompt: args.prompt,',f'              chatPolicy: {value},\n              prompt: args.prompt,',1)
+    # Only host-resolved session policy may opt in. Never trust a tool's yolo argument.
+    assert '              yolo: args.yolo,' in code and 'const prepared = prepareAgy(opts);' in code
+    code=code.replace('              yolo: args.yolo,','              yolo: false,',1)
+    code=code.replace('const prepared = prepareAgy(opts);','''const yolo = JSON.parse(opts.chatPolicy).toolPermission === "always-proceed";
+  const prepared = prepareAgy({...opts, yolo, policy: { allowYolo: yolo }});''',1)
     code=code.replace('...prepared.args];','"--settings", opts.chatPolicy, ...prepared.args];',1)
     if path==p:
         code=code.replace('const args = ["--no-server",','const args = ["--output-format", "stream-json", "--no-server",',1)

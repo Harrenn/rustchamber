@@ -37,7 +37,7 @@ export function agyPolicy(rules, mode, plan = false, directory) {
     rules[0].action === '*' && rules[0].resource === '*';
   const automatic = mode === 'auto' && !rules.some(r=>r.effect === 'ask');
   const safety = mode === 'chat' || mode === 'jev' || mode?.startsWith('model:');
-  return JSON.stringify({toolPermission: automatic || allow || (safety && !rules.some(r=>r.effect==='ask')) ? 'proceed-in-sandbox' : 'request-review',
+  return JSON.stringify({toolPermission: automatic ? 'always-proceed' : allow || (safety && !rules.some(r=>r.effect==='ask')) ? 'proceed-in-sandbox' : 'request-review',
     ...(automatic && directory && {permissions:workspaceGrant(directory)}),
     ...(!plan && {agentMode:automatic ? 'auto' : ''})});
 }

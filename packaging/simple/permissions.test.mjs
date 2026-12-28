@@ -15,6 +15,15 @@ const ctx = {session:{get: async () => ({id:'other', permissions:[allow]})}};
 await assert.rejects(sessionPolicy(ctx, {sessionID:'current'}), /mismatch/);
 await assert.rejects(sessionPolicy(ctx, {}), /missing/);
 assert.equal(JSON.parse(agyPolicy([], 'auto')).agentMode,'auto');
+for (const plan of [true,false]) {
+  const policy = (rules,mode) => JSON.parse(agyPolicy(rules,mode,plan)).toolPermission;
+  assert.equal(policy([], 'auto'),'always-proceed');
+  assert.equal(policy([{...allow,effect:'ask'}], 'auto'),'request-review');
+  assert.throws(()=>policy([{...allow,effect:'deny'}], 'auto'));
+  for (const mode of ['ask','chat','jev','model:local/small',undefined]) {
+    assert.notEqual(policy([],mode),'always-proceed');
+  }
+}
 assert.equal(JSON.parse(agyPolicy({rules:[],mode:'auto'})).agentMode,undefined);
 assert.equal(JSON.parse(agyPolicy([], 'chat')).toolPermission,'proceed-in-sandbox');
 let reviews = 0;
