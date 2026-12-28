@@ -241,17 +241,26 @@ impl Run {
                         .map(|s| s.elapsed().as_secs())
                         .unwrap_or_default();
                     let status = self.activity.lock().unwrap().clone();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Stop").clicked() {
-                            self.stop.store(true, Ordering::SeqCst);
-                        }
-                        ui.monospace(format!("{}:{:02}", seconds / 60, seconds % 60));
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let line = format!("Neon Orchestrator · {status}");
-                            ui.add(egui::Label::new(&line).truncate())
-                                .on_hover_text(format!("{line} · {}", self.policy));
-                        });
-                    });
+                    // The chat scroll area can offer an unbounded vertical extent.
+                    // Reserve one control row so bottom-follow keeps the plan visible.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(24.)),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.button("Stop").clicked() {
+                                self.stop.store(true, Ordering::SeqCst);
+                            }
+                            ui.monospace(format!("{}:{:02}", seconds / 60, seconds % 60));
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let line = format!("Neon Orchestrator · {status}");
+                                    ui.add(egui::Label::new(&line).truncate())
+                                        .on_hover_text(format!("{line} · {}", self.policy));
+                                },
+                            );
+                        },
+                    );
                 }
             }
         }
@@ -455,6 +464,51 @@ fn worker_line(dir: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn neon_running_keeps_chat_visible() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut run = Run::default();
+        run.rx = Some(rx);
+        run.session = "session".into();
+        run.started = Some(Instant::now());
+        for width in [320., 720.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 500.),
+                )),
+                ..Default::default()
+            };
+            for status in [
+                "Sending approved plan",
+                "Reading a very long file name with spaces that must truncate.rs",
+            ] {
+                *run.activity.lock().unwrap() = status.into();
+                let _ = ctx.run_ui(input.clone(), |ui| {
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.label("Approved plan");
+                            ui.button("Implement with Neon Orchestrator")
+                                .on_hover_text("test");
+                            let top = ui.cursor().top();
+                            run.render(ui, "session");
+                            let height = ui.cursor().top() - top;
+                            assert!(
+                                (12.0..=44.0).contains(&height),
+                                "progress row height: {height}"
+                            );
+                            assert!(ui.min_rect().width() <= width + 1.);
+                        });
+                });
+            }
+        }
+        tx.send("Completed".into()).unwrap();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| run.render(ui, "session"));
+        assert!(!run.running());
+        assert_eq!(run.result, "Completed");
+    }
     #[test]
     fn worker_status_replaces_and_groups() {
         let dir = std::env::temp_dir().join(format!("rch-workers-{}", std::process::id()));
