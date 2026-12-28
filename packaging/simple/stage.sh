@@ -15,6 +15,7 @@ cp "$bin" "$app/Contents/MacOS/rchamber"
 cp -cR "$src/Resources/"{bin,AppIcon.icns,custom-agy} "$res/"
 cp -cR "$src/Resources/plugins/shims/agy" "$res/plugins/shims/"
 cp -R "$here/swarm" "$res/"
+cp "$here/permissions.mjs" "$res/"
 python3 - "$src/Resources/opencode-config.template.json" "$res" <<'PY'
 import json,sys,pathlib
 src,res=map(pathlib.Path,sys.argv[1:]);cfg=json.loads(src.read_text());
@@ -29,6 +30,26 @@ planned=prefix+'"--mode", "plan", ...prepared.args'
 if planned not in source:
     assert source.count(prefix+'...prepared.args') == 1
     bridge.write_text(source.replace(prefix+'...prepared.args',planned))
+# Pin the policy at the host boundary, before the tool can start the CLI.
+entry=res/'custom-agy/bridge.mjs'
+code=entry.read_text()
+if 'agyPolicy(' not in code:
+    assert 'prompt, timeout } = JSON.parse' in code and '{ signal: controller.signal }' in code
+    code=code.replace('prompt, timeout } = JSON.parse','prompt, timeout, permissions } = JSON.parse').replace('process.chdir(directory);', '''let policy;
+try { policy = agyPolicy(permissions); }
+catch (e) { console.log(JSON.stringify({error:e.message})); process.exit(0); }
+process.chdir(directory);''').replace('{ signal: controller.signal }','{ signal: controller.signal, policy }')
+    entry.write_text('import { agyPolicy } from "../permissions.mjs";\n'+code)
+for path in (bridge,p):
+    code=path.read_text()
+    if '"--settings", opts.chatPolicy' in code: continue
+    assert '...prepared.args];' in code and '              prompt: args.prompt,' in code
+    value='context.policy' if path==bridge else 'await sessionPolicy(ctx, context)'
+    if path==p:
+        code='import { sessionPolicy } from "../../../../permissions.mjs";\n'+code
+    code=code.replace('              prompt: args.prompt,',f'              chatPolicy: {value},\n              prompt: args.prompt,',1)
+    code=code.replace('...prepared.args];','"--settings", opts.chatPolicy, ...prepared.args];',1)
+    path.write_text(code)
 PY
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"

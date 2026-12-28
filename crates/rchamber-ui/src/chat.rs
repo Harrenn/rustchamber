@@ -418,7 +418,7 @@ fn transcript(
                                 let answer=step.content.iter().filter_map(|p|if let Part::Text(t)=p{Some(t.text.as_str())}else{None}).collect::<Vec<_>>().join("\n");
                                 let request=turn.user.map(|u|u.text.as_str()).unwrap_or_default();
                                 let plan=format!("Request: {request}\nApproved plan:\n{answer}");
-                                app.ui.neon.start(ui.ctx().clone(),session_id.into(),step.id.clone(),dir.into(),plan);
+                                app.ui.neon.start(ui.ctx().clone(),session_id.into(),step.id.clone(),dir.into(),plan,chat.session.permissions.clone());
                             }
                         }
                     }

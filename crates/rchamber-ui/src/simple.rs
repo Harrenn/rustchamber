@@ -155,6 +155,7 @@ impl Run {
         id: String,
         dir: String,
         plan: String,
+        permissions: Option<serde_json::Value>,
     ) {
         if self.running() {
             return;
@@ -170,7 +171,8 @@ impl Run {
             thread: None,
         };
         self.thread = Some(std::thread::spawn(move || {
-            let answer = execute(&dir, &plan, stop).unwrap_or_else(|e| format!("AGY stopped: {e}"));
+            let answer = execute(&dir, &plan, permissions, stop)
+                .unwrap_or_else(|e| format!("AGY stopped: {e}"));
             let _ = tx.send(answer);
             ctx.request_repaint();
         }));
@@ -212,14 +214,19 @@ impl Run {
         }
     }
 }
-fn payload(dir: &str, plan: &str) -> String {
-    serde_json::json!({"directory":dir,"model":NEON,"timeout":0,"prompt":format!("Implement the user-approved plan below in this workspace. Inspect existing work, preserve unrelated changes, verify results and report them.\n{plan}")}).to_string()
+fn payload(dir: &str, plan: &str, permissions: Option<serde_json::Value>) -> String {
+    serde_json::json!({"permissions":permissions,"directory":dir,"model":NEON,"timeout":0,"prompt":format!("Implement the user-approved plan below in this workspace. Inspect existing work, preserve unrelated changes, verify results and report them.\n{plan}")}).to_string()
 }
-fn execute(dir: &str, plan: &str, stop: Arc<AtomicBool>) -> Result<String, String> {
+fn execute(
+    dir: &str,
+    plan: &str,
+    permissions: Option<serde_json::Value>,
+    stop: Arc<AtomicBool>,
+) -> Result<String, String> {
     let bridge = std::path::PathBuf::from(
         std::env::var_os("RCHAMBER_AGY_BRIDGE_DIR").ok_or("Missing AGY bridge")?,
     );
-    let input = payload(dir, plan);
+    let input = payload(dir, plan, permissions);
     run_bridge(&bridge, input, stop)
 }
 fn run_bridge(
@@ -292,8 +299,13 @@ mod tests {
     use super::*;
     #[test]
     fn direct_plan_ignores_swarm() {
-        let data: serde_json::Value =
-            serde_json::from_str(&payload("/project", "test plan")).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&payload(
+            "/project",
+            "test plan",
+            Some(serde_json::json!([{"effect":"deny"}])),
+        ))
+        .unwrap();
+        assert_eq!(data["permissions"][0]["effect"], "deny");
         assert_eq!(data["model"], "gemini-pro-orchestrator-neon");
         assert_eq!(data["timeout"], 0);
         assert_eq!(data["directory"], "/project");
