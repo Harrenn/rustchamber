@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 const NEON: &str = "gemini-pro-orchestrator-neon";
+mod continuation;
+use continuation::{Continuation, Outcome};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -34,6 +36,20 @@ impl Default for Options {
     }
 }
 impl Options {
+    pub fn for_chat<'a>(&'a self, chat: Option<&rchamber_app::Chat>) -> std::borrow::Cow<'a, Self> {
+        let Some(meta) = chat
+            .and_then(|c| c.session.metadata.as_ref())
+            .and_then(|v| v.get("rchamberContinuation"))
+        else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut local = self.clone();
+        local.agy = false;
+        if let Some(worker) = meta["worker"].as_str() {
+            local.normal = worker.into();
+        }
+        std::borrow::Cow::Owned(local)
+    }
     pub fn worker(&self) -> &str {
         if self.agy { &self.model } else { &self.normal }
     }
@@ -154,6 +170,7 @@ pub fn settings(ui: &mut Ui, app: &mut RustChamber) {
 }
 #[derive(Default)]
 pub struct Run {
+    pub(super) recovery: Option<Continuation>,
     activity: Arc<Mutex<String>>,
     started: Option<Instant>,
     pub session: String,
@@ -161,7 +178,7 @@ pub struct Run {
     pub result: String,
     policy: &'static str,
     stop: Arc<AtomicBool>,
-    rx: Option<mpsc::Receiver<String>>,
+    rx: Option<mpsc::Receiver<Outcome>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for Run {
@@ -192,6 +209,7 @@ impl Run {
         let stop = Arc::new(AtomicBool::new(false));
         let activity = Arc::new(Mutex::new("Sending approved plan".to_owned()));
         *self = Self {
+            recovery: None,
             activity: activity.clone(),
             started: Some(Instant::now()),
             session: sid,
@@ -211,8 +229,11 @@ impl Run {
             thread: None,
         };
         self.thread = Some(std::thread::spawn(move || {
-            let answer = execute(&dir, &plan, permissions, stop, activity)
-                .unwrap_or_else(|e| format!("AGY stopped: {e}"));
+            let mut answer = execute(&dir, &plan, permissions, stop, activity)
+                .unwrap_or_else(|e| Outcome::Failed(e));
+            if let Outcome::Recoverable(card) = &mut answer {
+                card.capture(&plan, dir);
+            }
             let _ = tx.send(answer);
             ctx.request_repaint();
         }));
@@ -223,11 +244,18 @@ impl Run {
         }
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
-                Ok(text) => {
-                    if text.starts_with("AGY stopped:") {
-                        self.message.clear();
+                Ok(outcome) => {
+                    match outcome {
+                        Outcome::Done(text) => self.result = text,
+                        Outcome::Failed(error) => {
+                            self.message.clear();
+                            self.result = format!("AGY stopped: {error}");
+                        }
+                        Outcome::Recoverable(card) => {
+                            self.message.clear();
+                            self.recovery = Some(card);
+                        }
                     }
-                    self.result = text;
                     self.rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -282,7 +310,7 @@ fn execute(
     permissions: Option<serde_json::Value>,
     stop: Arc<AtomicBool>,
     activity: Arc<Mutex<String>>,
-) -> Result<String, String> {
+) -> Result<Outcome, String> {
     let bridge = std::path::PathBuf::from(
         std::env::var_os("RCHAMBER_AGY_BRIDGE_DIR").ok_or("Missing AGY bridge")?,
     );
@@ -294,7 +322,7 @@ fn run_bridge(
     input: String,
     stop: Arc<AtomicBool>,
     activity: Arc<Mutex<String>>,
-) -> Result<String, String> {
+) -> Result<Outcome, String> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(bridge.join("bun"));
     #[cfg(unix)]
@@ -354,13 +382,16 @@ fn run_bridge(
         .map_err(|_| "reader failed")?
         .map_err(|e| e.to_string())?;
     let data: serde_json::Value = serde_json::from_str(&result).map_err(|_| "invalid response")?;
+    if let Some(card) = Continuation::from_failure(&data) {
+        return Ok(Outcome::Recoverable(card));
+    }
     if let Some(err) = data["error"].as_str() {
         return Err(err.into());
     }
     data["text"]
         .as_str()
         .filter(|t| !t.trim().is_empty())
-        .map(String::from)
+        .map(|s| Outcome::Done(s.into()))
         .ok_or("empty response".into())
 }
 pub fn swarm_status(ui: &mut Ui, sid: &str) {
@@ -374,7 +405,7 @@ pub fn swarm_status(ui: &mut Ui, sid: &str) {
     {
         return;
     }
-    let key = egui::Id::new(("agy-worker-status", sid));
+    let key = egui::Id::unique(("agy-worker-status", sid));
     let cached = ui.ctx().data(|d| d.get_temp::<(Instant, String)>(key));
     let line = if let Some((checked, line)) = cached
         && checked.elapsed() < Duration::from_millis(480)
@@ -504,7 +535,7 @@ mod tests {
                 });
             }
         }
-        tx.send("Completed".into()).unwrap();
+        tx.send(Outcome::Done("Completed".into())).unwrap();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| run.render(ui, "session"));
         assert!(!run.running());
         assert_eq!(run.result, "Completed");

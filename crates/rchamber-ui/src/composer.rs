@@ -1084,7 +1084,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         }
         if !handled {
             let (text, guide) = expand_extension_command(&raw);
-            let opts=&app.settings.simple;
+            let opts=app.settings.simple.for_chat(app.model.active.as_ref().filter(|_|!home));
             let decorated=opts.prompt(&text,app.ui.swarm_enabled,current_agent(app).as_deref()==Some("plan"));
             let swarm=decorated!=text;
             let text=decorated;
@@ -1107,6 +1107,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 }
                 app.model.workspace_store.save();
                 actions.push(Action::CreateSession {
+                    continuation: None,
                     swarm,
                     directory,
                     prompt: Some(text),
@@ -1752,7 +1753,7 @@ fn composer_footer(
                 let compact = ui.available_width() < 560.0;
                 composer_attachment_controls(ui, app, p, key);
                 let plan=current_agent(app).as_deref()==Some("plan");
-                let swarm=&app.settings.simple;
+                let swarm=app.settings.simple.for_chat(app.model.active.as_ref().filter(|_|!home));
                 let disabled=plan || swarm.worker().is_empty();
                 let label=if app.ui.swarm_enabled && !disabled {"Swarm ✓"}else{"Swarm"};
                 if ui.add_enabled(!disabled,egui::Button::new(label).selected(app.ui.swarm_enabled && !disabled)).on_hover_text(if plan {"Plan takes priority".into()}else if disabled {"Choose a model in Settings → General".into()}else{format!("Use the swarm skill · up to {} × {}",swarm.limit,swarm.worker())}).clicked(){app.ui.swarm_enabled=!app.ui.swarm_enabled;}

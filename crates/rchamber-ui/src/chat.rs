@@ -359,7 +359,7 @@ fn transcript(
     let mut open_file: Option<String> = None;
     let mut approvals: Vec<Action> = Vec::new();
     let local=app.model.connections.active_id().is_none();
-    let agy_plan=app.settings.simple.neon_plan;
+    let agy_plan=app.settings.simple.neon_plan && !app.model.active.as_ref().is_some_and(|chat|chat.session.metadata.as_ref().is_some_and(|m|m.get("rchamberContinuation").is_some()));
     let mut md = std::mem::take(&mut app.md);
 
     if let Some(timeline) = &held {
@@ -416,7 +416,9 @@ fn transcript(
                             let runnable=local && std::path::Path::new(dir).is_absolute() && !app.ui.neon.running() && app.ui.neon.message!=step.id;
                             let mode=chat.session.metadata.as_ref().and_then(|m|m.get("rchamberApproval")).and_then(|m|m.as_str()).unwrap_or("ask");
                             let hint=if mode=="auto" {"Auto: AGY can run commands outside the sandbox and access files and the network without asking."} else {"Send this plan to sandboxed AGY in this local project. Bypasses Swarm."};
-                            if ui.add_enabled(runnable,egui::Button::new("Implement with Neon Orchestrator")).on_hover_text(hint).clicked(){
+                            let retry=app.ui.neon.session==session_id && app.ui.neon.recovery.as_ref().is_some_and(|c|c.visible());
+                            let label=if retry {"Retry AGY · Neon Orchestrator"} else {"Implement with Neon Orchestrator"};
+                            if ui.add_enabled(runnable,egui::Button::new(label)).on_hover_text(hint).clicked(){
                                 let answer=step.content.iter().filter_map(|p|if let Part::Text(t)=p{Some(t.text.as_str())}else{None}).collect::<Vec<_>>().join("\n");
                                 let request=turn.user.map(|u|u.text.as_str()).unwrap_or_default();
                                 let plan=format!("Request: {request}\nApproved plan:\n{answer}");
@@ -436,6 +438,12 @@ fn transcript(
                     approval_card(ui, p, request, index, pending.len(), &mut approvals);
                 }
                 app.ui.neon.render(ui,session_id);
+                if local && app.ui.neon.session == session_id
+                    && let Some(card) = &mut app.ui.neon.recovery
+                    && let Some(action) = card.render(ui,model,chat,&app.settings.simple) {
+                    app.ui.swarm_enabled = matches!(&action,Action::CreateSession{swarm:true,..});
+                    approvals.push(action);
+                }
                 if local && chat.busy { crate::simple::swarm_status(ui, session_id); }
                 tail_space(ui, session_id, area_rect, busy || agy_plan);
                 if pinned {

@@ -805,6 +805,7 @@ impl Inner {
                 self.activate(client, id).await;
             }
             Action::CreateSession {
+                continuation,
                 swarm,
                 directory,
                 prompt,
@@ -813,14 +814,31 @@ impl Inner {
                 agent,
                 approval,
             } => {
+                let mut inherited = None;
+                let mut approval = approval;
+                if let Some((source, _)) = &continuation {
+                    let original = match client.get_session(source).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.error("Could not check original session", err);
+                            return Control::Continue;
+                        }
+                    };
+                    if self.ssh_directory.is_some() || original.directory() != Some(directory.as_str()) || original.is_busy() || model.is_none() {
+                        self.error("Continuation blocked", ApiError::Other("Original chat must be idle in the same local workspace with a model selected".into()));
+                        return Control::Continue;
+                    }
+                    approval = original.metadata.as_ref().and_then(|m|m["rchamberApproval"].as_str()).unwrap_or("ask").to_owned();
+                    inherited = original.permissions;
+                }
                 let directory = self.ssh_directory.clone().unwrap_or(directory);
                 match client
                     .create_session(
                         &directory,
-                        None,
+                        continuation.as_ref().map(|_| "Continuation · Neon Orchestrator"),
                         agent.as_deref(),
                         model.as_ref(),
-                        None,
+                        inherited.as_ref(),
                     )
                     .await
                 {
@@ -828,10 +846,14 @@ impl Inner {
                         let id = session.id.clone();
                         mark_work_open(&mut session);
                         session.metadata.as_mut().unwrap()["rchamberApproval"] = json!(approval);
+                        if let Some((source, worker)) = &continuation {
+                            session.metadata.as_mut().unwrap()["rchamberContinuation"] = json!({"source":source,"swarm":swarm,"worker":worker});
+                        }
                         if let Some(metadata) = session.metadata.clone()
                             && let Err(err) = client.update_session_metadata(&id, metadata).await
                         {
                             self.error("Could not track session", err);
+                            if continuation.is_some() { return Control::Continue; }
                         }
                         self.emit(BackendEvent::SessionUpsert(Box::new(session)));
                         self.activate(client.clone(), id.clone()).await;

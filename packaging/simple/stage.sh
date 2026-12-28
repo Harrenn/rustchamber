@@ -44,7 +44,7 @@ catch (e) { console.log(JSON.stringify({error:e.message})); process.exit(0); }
 process.chdir(directory);''').replace('{ signal: controller.signal }','{ signal: controller.signal, policy }')
     # AGY explicitly ignores --mode plan with slash expansion disabled. Rust
     # prefixes this path with fixed literal text; free-form workers keep the flag.
-    code=code.replace('disableSlashCommands: true','disableSlashCommands: false').replace('JSON.stringify({ error: code })','JSON.stringify({ error: result.metadata?.details?.activityError || code })')
+    code=code.replace('disableSlashCommands: true','disableSlashCommands: false').replace('JSON.stringify({ error: code })','JSON.stringify({ error: result.metadata?.details?.activityError || code, recovery: result.metadata?.details?.recovery, journal: result.metadata?.details?.journal })')
     entry.write_text('import { agyPolicy } from "../permissions.mjs";\n'+code)
 for path in (bridge,p):
     code=path.read_text()
@@ -81,10 +81,14 @@ for path in (bridge,p):
         code=code.replace('import { readLive } from "./live.mjs";', 'import { readActivity } from "../activity.mjs";')
         old='readLive(proc.stdout, MAX_STDOUT_BYTES, scrubSecrets)'
     assert code.count(old)==1 and 'import { readActivity }' in code
-    code=code.replace(old,'readActivity(proc.stdout, MAX_STDOUT_BYTES, opts.workerSession)')
+    code=code.replace('import { readActivity }','import { readActivity, recoveryReason }').replace(old,'readActivity(proc.stdout, MAX_STDOUT_BYTES, opts.workerSession)')
     marker='    if (exit !== 0 || out.failed)' if path==bridge else '    if (exit !== 0)'
     assert code.count(marker)==1
-    code=code.replace(marker,'''    if (out.issue && (exit === 0 || out.issue.startsWith("Permission denied"))) {
+    code=code.replace(marker,'''    const recovery = !out.denied && (out.failed || exit !== 0) && (out.recovery || recoveryReason(stderrRaw));
+    if (recovery && !opts.signal?.aborted) {
+      throw new AgyError(recovery, recovery, { recovery, journal: out.journal || [], durationMs });
+    }
+    if (out.issue && (exit === 0 || out.denied || /permission denied|permission check failed/i.test(stderrRaw))) {
       const activityError = /permission|denied/i.test(stderrRaw) && !out.issue.startsWith("Permission denied")
         ? "AGY reported a permission restriction. Check workspace access before retrying." : out.issue;
       throw new AgyError(activityError, "AGY_FAILED", { activityError, durationMs, ...convIdField(convId) });

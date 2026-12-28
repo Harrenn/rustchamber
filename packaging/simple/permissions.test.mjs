@@ -55,3 +55,7 @@ for (const answer of ['external', 'routine and unsafe', null]) {
   assert.equal(await check('chat','run build',answer),'ask');
 }
 assert.equal(reviews,5);
+const parent = {id:'source',metadata:{rchamberContinuation:{source:'original'},rchamberApproval:'auto'}};
+const child = {id:'child',parentID:parent.id};
+const host = {session:{get:async({sessionID})=>sessionID===parent.id?parent:child}};
+for (const sessionID of [parent.id,child.id]) await assert.rejects(sessionPolicy(host,{sessionID},{}),/continuation/);

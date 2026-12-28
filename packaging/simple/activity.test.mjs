@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { readActivity } from './activity.mjs';
+import { readActivity, recoveryReason } from './activity.mjs';
 import { agyPolicy } from './permissions.mjs';
 
 const test = mkdtempSync(join(tmpdir(), 'agy-workspace '));
@@ -30,7 +30,7 @@ try {
   const answer = response => ({event:'result',result:{status:'SUCCESS',response}});
   async function replay(...events) {
     const buffer = Buffer.from(events.map(x=>JSON.stringify(x)).join('\n'));
-    return readActivity([buffer.subarray(0,7),buffer.subarray(7)],100000,'ses_test');
+    return readActivity([buffer.subarray(0,7),buffer.subarray(7)],100000);
   }
   const failure = await replay(deny,answer(''));
   assert.match(failure.issue,/Permission denied: write_file · \.gitignore/);
@@ -38,6 +38,20 @@ try {
   assert.match((await replay(deny,answer('partial'))).text,/permission denied[\s\S]*partial/i);
   assert.match((await replay(answer(''))).issue,/No final AGY answer/);
   assert.equal((await replay(answer('complete'))).text,'complete');
+  const quota = {event:'result',result:{status:'ERROR',error:{code:'RESOURCE_EXHAUSTED'}}};
+  const edit = {event:'step_update',step_update:{step_type:'tool',state:'DONE',tool_name:'write_file',tool_info:{parameters:{Path:'/home/test/work/a.rs',Content:'private'}}}};
+  const command = {event:'step_update',step_update:{step_type:'tool',state:'DONE',tool_name:'run_command',tool_info:{parameters:{CommandLine:'cargo test --token=private'},output:'Command exited with code 0. 13 passed, 0 failed'}}};
+  const partial = await replay(...Array(100).fill(edit),command,quota);
+  assert.equal(partial.recovery,'QUOTA_EXHAUSTED');
+  assert.equal(partial.journal.length,64);
+  assert.match(partial.journal.at(-1),/cargo test.*exit 0.*13 passed/);
+  assert.doesNotMatch(JSON.stringify(partial.journal),/private|\/home/);
+  assert.equal((await replay(deny,quota)).recovery,undefined);
+  assert.equal((await replay(answer('quota exceeded'))).recovery,undefined);
+  for (const text of ['quota exceeded','HTTP 429','usage limit reached','insufficient credits','rate_limit_exceeded']) assert.equal(recoveryReason(text),'QUOTA_EXHAUSTED');
+  assert.equal(recoveryReason('unauthenticated'),'AUTH_REQUIRED');
+  assert.equal(recoveryReason('service unavailable'),'PROVIDER_UNAVAILABLE');
+  for (const text of ['test failed','permission denied','user denied','cancelled','command exited 1']) assert.equal(recoveryReason(text),undefined);
 } finally {
   if (saved === undefined) delete process.env.RCHAMBER_AGY_SETTINGS;
   else process.env.RCHAMBER_AGY_SETTINGS = saved;

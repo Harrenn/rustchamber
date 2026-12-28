@@ -58,20 +58,39 @@ function reporter(session) {
   };
 }
 
+// Look only at terminal provider diagnostics, never successful answer text or tool output.
+export function recoveryReason(diagnostic) {
+  const text = String(diagnostic || '').slice(-8192);
+  if (/permission check failed|permission denied|user denied|cancelled|canceled|aborted by user/i.test(text)) return;
+  if (/resource[ _-]exhausted|quota[ _-](?:exceeded|exhausted|limit)|exceeded (?:your |the )?(?:current )?quota|(?:usage|rate|spending|credit)[ _-]limit|out of credits|insufficient (?:credits|balance)|credits? (?:exhausted|depleted)|too many requests|(?:http|status|code)\D{0,6}(?:429|402)\b/i.test(text)) return 'QUOTA_EXHAUSTED';
+  if (/unauthenticated|authentication (?:required|failed)|sign in required|auth_required|invalid_grant|(?:http|status|code)\D{0,6}401\b/i.test(text)) return 'AUTH_REQUIRED';
+  if (/service unavailable|provider unavailable|(?:http|status|code)\D{0,6}(?:502|503|504)\b/i.test(text)) return 'PROVIDER_UNAVAILABLE';
+}
+
 export async function readActivity(stream, limit, session) {
   const status = reporter(session);
   const decoder = new TextDecoder();
-  let result, issue, pending = '', dropping = false, lastFailure;
+  let result, issue, pending = '', dropping = false, lastFailure, terminalError;
+  const journal = [];
   function consume(line) {
     let event;
     try { event = JSON.parse(line); } catch { return; }
     if (event?.event === 'init') status.update('Connected to AGY');
     if (event?.event === 'result') result = event.result;
+    if (event?.event === 'error') terminalError = event.error;
     const step = event?.step_update;
     if (!step) return;
     if (step.step_type === 'agent_response') status.update('Generating response');
     if (step.step_type !== 'tool') return;
     const {label,tool,file} = describe(step);
+    if (!session && ['DONE','ERROR'].includes(step.state)) {
+      const info = step.tool_info || {};
+      const exit = info.exit_code ?? String(info.output || '').match(/Command exited with code (-?\d+)/)?.[1];
+      const outcome = step.state === 'ERROR' || info.error ? 'failed' : 'reported done';
+      const tests = String(info.output || '').match(/\b\d+ passed(?:, \d+ failed)?\b|\bRan \d+ tests?\b/)?.[0];
+      journal.push(`${tool}: ${label} · ${outcome}${Number.isInteger(Number(exit)) ? ` · exit ${Number(exit)}` : ''}${tests ? ` · ${tests}` : ''}`);
+      if (journal.length > 64) journal.shift();
+    }
     if (step.state === 'ERROR' || step.tool_info?.error) {
       const error = JSON.stringify(step.tool_info?.error || step.error || '');
       const detail = `${tool}${file ? ` · ${file}` : ''}`;
@@ -97,8 +116,11 @@ export async function readActivity(stream, limit, session) {
   } finally { status.close(); }
   const text = typeof result?.response === 'string' ? result.response.trim() : '';
   if (!text || result?.status !== 'SUCCESS' || result.finished_reason) {
+    const diagnostic = JSON.stringify([terminalError,result?.error,result?.status,result?.finished_reason,result?.message,result?.status==='ERROR' ? text : '']);
+    if (!issue && /permission check failed|permission denied|user denied/i.test(diagnostic)) issue='Permission denied by AGY. Check explicit policies and workspace access.';
+    const recovery = issue ? undefined : recoveryReason(diagnostic);
     const reason = String(result?.finished_reason || result?.status || 'stream ended').replace(/[^\w .-]/g,'').slice(0,60);
-    return {text:'',dropped:0,failed:true,issue:issue || lastFailure || `No final AGY answer (${reason}). Check for partial changes before retrying.`};
+    return {text:'',dropped:0,failed:true,journal,recovery,denied:!!issue,issue:issue || lastFailure || `No final AGY answer (${reason}). Check for partial changes before retrying.`};
   }
   const answer = issue ? `${issue}\n\n${text}` : text;
   return {text:answer.slice(0,limit), dropped:Math.max(0,answer.length-limit)};

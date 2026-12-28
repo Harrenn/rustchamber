@@ -44,6 +44,8 @@ pub enum Action {
     SetViewerSelection(Option<Value>),
     SelectSession(String),
     CreateSession {
+        // Original session and optional Normal worker for a user-confirmed AGY handoff.
+        continuation: Option<(String, Option<String>)>,
         swarm: bool,
         directory: String,
         prompt: Option<String>,
