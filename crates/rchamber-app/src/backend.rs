@@ -448,9 +448,19 @@ impl Inner {
             return;
         };
         tracing::debug!("bootstrapping OpenCode client");
-        let agents = with_retry(|| {
-            let client = client.clone();
-            async move { client.agents().await }
+        self.load_catalog(&client).await;
+        // OpenCode can return HTTP 200 with [] while built-in agents register.
+        let agents = with_retry(|| async {
+            let mut agents = client.agents().await?;
+            for _ in 0..5 {
+                if !agents.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(CATALOG_POLL_INTERVAL).await;
+                agents = client.agents().await?;
+            }
+            tracing::debug!(ids = ?agents.iter().map(|a| &a.id).collect::<Vec<_>>(), "loaded agents");
+            Ok(agents)
         })
         .await;
         let commands = with_retry(|| {
@@ -473,7 +483,6 @@ impl Inner {
             async move { client.skills().await }
         })
         .await;
-        self.load_catalog(&client).await;
         match agents {
             Ok(agents) => self.emit(BackendEvent::Agents(agents)),
             Err(err) => self.error("Could not load agents", err),
