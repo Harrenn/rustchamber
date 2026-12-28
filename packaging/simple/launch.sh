@@ -6,12 +6,15 @@ res="$contents/Resources"
 profile="${RUSTCHAMBER_CUSTOM_PROFILE:-$HOME/Applications/RustChamberSimple.profile}"
 mkdir -p "$profile"/{home,xdg/{config,data,cache,state},opencode-config/skills/swarm,bin}
 export OPENCODE_CONFIG_DIR="$profile/opencode-config"
+export RCHAMBER_AGY_STATUS_DIR="$profile/agy-status/$$"
+unset RCHAMBER_AGY_SETTINGS
 cp "$res/swarm/SKILL.md" "$OPENCODE_CONFIG_DIR/skills/swarm/SKILL.md"
 if [[ ! -f "$OPENCODE_CONFIG_DIR/opencode.json" ]];then
   sed "s|__PACKAGE_ROOT__|$contents/..|g" "$res/opencode-config.template.json" > "$OPENCODE_CONFIG_DIR/opencode.json"
 fi
 # Explicit opt-in only: the official CLI reads its own account; no tokens copied.
 if [[ -f "$profile/use-agy-account" ]];then
+  export RCHAMBER_AGY_SETTINGS="$HOME/.gemini/antigravity-cli/settings.json"
   { printf '%s\n' '#!/bin/bash';printf 'export HOME=%q\n' "$HOME";printf 'exec %q "$@"\n' "$res/bin/agy"; } > "$profile/bin/agy"
 else
   printf '#!/bin/bash\nexec %q "$@"\n' "$res/bin/agy" > "$profile/bin/agy"

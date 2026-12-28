@@ -15,7 +15,7 @@ cp "$bin" "$app/Contents/MacOS/rchamber"
 cp -cR "$src/Resources/"{bin,AppIcon.icns,custom-agy} "$res/"
 cp -cR "$src/Resources/plugins/shims/agy" "$res/plugins/shims/"
 cp -R "$here/swarm" "$res/"
-cp "$here/"{permissions,safety}.mjs "$res/"
+cp "$here/"{permissions,safety,activity}.mjs "$res/"
 python3 - "$src/Resources/opencode-config.template.json" "$res" <<'PY'
 import json,sys,pathlib
 src,res=map(pathlib.Path,sys.argv[1:]);cfg=json.loads(src.read_text());
@@ -36,9 +36,15 @@ code=entry.read_text()
 if 'agyPolicy(' not in code:
     assert 'prompt, timeout } = JSON.parse' in code and '{ signal: controller.signal }' in code
     code=code.replace('prompt, timeout } = JSON.parse','prompt, timeout, permissions } = JSON.parse').replace('process.chdir(directory);', '''let policy;
-try { policy = agyPolicy(permissions); }
+try {
+  if (!/^[A-Za-z]/.test(prompt)) throw Error('Plan handoff requires a literal, non-command prompt.');
+  policy = agyPolicy(permissions, undefined, true, directory);
+}
 catch (e) { console.log(JSON.stringify({error:e.message})); process.exit(0); }
 process.chdir(directory);''').replace('{ signal: controller.signal }','{ signal: controller.signal, policy }')
+    # AGY explicitly ignores --mode plan with slash expansion disabled. Rust
+    # prefixes this path with fixed literal text; free-form workers keep the flag.
+    code=code.replace('disableSlashCommands: true','disableSlashCommands: false').replace('JSON.stringify({ error: code })','JSON.stringify({ error: result.metadata?.details?.activityError || code })')
     entry.write_text('import { agyPolicy } from "../permissions.mjs";\n'+code)
 for path in (bridge,p):
     code=path.read_text()
@@ -61,6 +67,24 @@ for path in (bridge,p):
             return output;''',1)
     code=code.replace('              prompt: args.prompt,',f'              chatPolicy: {value},\n              prompt: args.prompt,',1)
     code=code.replace('...prepared.args];','"--settings", opts.chatPolicy, ...prepared.args];',1)
+    if path==p:
+        code=code.replace('const args = ["--no-server",','const args = ["--output-format", "stream-json", "--no-server",',1)
+        code=code.replace('chatPolicy: policy,','chatPolicy: policy, workerSession: context.sessionID,',1)
+        code='import { readActivity } from "../../../../activity.mjs";\n'+code
+        old='readCapped(proc.stdout, MAX_STDOUT_BYTES)'
+    else:
+        code=code.replace('import { readLive } from "./live.mjs";', 'import { readActivity } from "../activity.mjs";')
+        old='readLive(proc.stdout, MAX_STDOUT_BYTES, scrubSecrets)'
+    assert code.count(old)==1 and 'import { readActivity }' in code
+    code=code.replace(old,'readActivity(proc.stdout, MAX_STDOUT_BYTES, opts.workerSession)')
+    marker='    if (exit !== 0 || out.failed)' if path==bridge else '    if (exit !== 0)'
+    assert code.count(marker)==1
+    code=code.replace(marker,'''    if (out.issue && (exit === 0 || out.issue.startsWith("Permission denied"))) {
+      const activityError = /permission|denied/i.test(stderrRaw) && !out.issue.startsWith("Permission denied")
+        ? "AGY reported a permission restriction. Check workspace access before retrying." : out.issue;
+      throw new AgyError(activityError, "AGY_FAILED", { activityError, durationMs, ...convIdField(convId) });
+    }
+'''+marker)
     path.write_text(code)
 shim=res/'plugins/shims/agy/index.js'
 source=shim.read_text()

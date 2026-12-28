@@ -2,13 +2,13 @@ use crate::app::RustChamber;
 use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 const NEON: &str = "gemini-pro-orchestrator-neon";
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +154,8 @@ pub fn settings(ui: &mut Ui, app: &mut RustChamber) {
 }
 #[derive(Default)]
 pub struct Run {
+    activity: Arc<Mutex<String>>,
+    started: Option<Instant>,
     pub session: String,
     pub message: String,
     pub result: String,
@@ -188,7 +190,10 @@ impl Run {
         }
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(Mutex::new("Sending approved plan".to_owned()));
         *self = Self {
+            activity: activity.clone(),
+            started: Some(Instant::now()),
             session: sid,
             message: id,
             result: String::new(),
@@ -197,7 +202,7 @@ impl Run {
                 .and_then(|v| v.get("mode"))
                 .and_then(|v| v.as_str())
             {
-                Some("auto") => "Auto · sandbox only",
+                Some("auto") => "Auto · workspace writes",
                 Some("ask" | "") | None => "Ask · review required",
                 _ => "Safety · sandbox only",
             },
@@ -206,7 +211,7 @@ impl Run {
             thread: None,
         };
         self.thread = Some(std::thread::spawn(move || {
-            let answer = execute(&dir, &plan, permissions, stop)
+            let answer = execute(&dir, &plan, permissions, stop, activity)
                 .unwrap_or_else(|e| format!("AGY stopped: {e}"));
             let _ = tx.send(answer);
             ctx.request_repaint();
@@ -230,12 +235,22 @@ impl Run {
                     self.rx = None;
                 }
                 _ => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Neon Orchestrator · Plan · {}", self.policy));
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    let seconds = self
+                        .started
+                        .map(|s| s.elapsed().as_secs())
+                        .unwrap_or_default();
+                    let status = self.activity.lock().unwrap().clone();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Stop").clicked() {
                             self.stop.store(true, Ordering::SeqCst);
                         }
+                        ui.monospace(format!("{}:{:02}", seconds / 60, seconds % 60));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let line = format!("Neon Orchestrator · {status}");
+                            ui.add(egui::Label::new(&line).truncate())
+                                .on_hover_text(format!("{line} · {}", self.policy));
+                        });
                     });
                 }
             }
@@ -257,17 +272,19 @@ fn execute(
     plan: &str,
     permissions: Option<serde_json::Value>,
     stop: Arc<AtomicBool>,
+    activity: Arc<Mutex<String>>,
 ) -> Result<String, String> {
     let bridge = std::path::PathBuf::from(
         std::env::var_os("RCHAMBER_AGY_BRIDGE_DIR").ok_or("Missing AGY bridge")?,
     );
     let input = payload(dir, plan, permissions);
-    run_bridge(&bridge, input, stop)
+    run_bridge(&bridge, input, stop, activity)
 }
 fn run_bridge(
     bridge: &std::path::Path,
     input: String,
     stop: Arc<AtomicBool>,
+    activity: Arc<Mutex<String>>,
 ) -> Result<String, String> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(bridge.join("bun"));
@@ -277,7 +294,7 @@ fn run_bridge(
         cmd.process_group(0);
     }
     cmd.env_clear();
-    for key in ["PATH", "HOME", "TMPDIR", "LANG"] {
+    for key in ["PATH", "HOME", "TMPDIR", "LANG", "RCHAMBER_AGY_SETTINGS"] {
         if let Some(v) = std::env::var_os(key) {
             cmd.env(key, v);
         }
@@ -287,11 +304,19 @@ fn run_bridge(
         .current_dir(bridge)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(label) = line.strip_prefix("RCH_STATUS ") {
+                *activity.lock().unwrap() = label.chars().take(160).collect();
+            }
+        }
+    });
     std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let output = std::thread::spawn(move || {
         let mut buf = String::new();
@@ -329,9 +354,119 @@ fn run_bridge(
         .map(String::from)
         .ok_or("empty response".into())
 }
+pub fn swarm_status(ui: &mut Ui, sid: &str) {
+    let Some(base) = std::env::var_os("RCHAMBER_AGY_STATUS_DIR") else {
+        return;
+    };
+    if !sid.starts_with("ses_")
+        || !sid
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return;
+    }
+    let key = egui::Id::new(("agy-worker-status", sid));
+    let cached = ui.ctx().data(|d| d.get_temp::<(Instant, String)>(key));
+    let line = if let Some((checked, line)) = cached
+        && checked.elapsed() < Duration::from_millis(480)
+    {
+        line
+    } else {
+        let line = worker_line(&std::path::PathBuf::from(base).join(sid));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(key, (Instant::now(), line.clone())));
+        line
+    };
+    if !line.is_empty() {
+        ui.add(egui::Label::new(&line).truncate())
+            .on_hover_text(line);
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
+}
+
+fn worker_line(dir: &std::path::Path) -> String {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut groups = std::collections::BTreeMap::new();
+    let mut age = 0;
+    let mut count = 0;
+    let mut last = String::new();
+    for entry in entries.flatten().take(64) {
+        if entry.path().extension().and_then(|v| v.to_str()) != Some("json")
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > 1024
+            || !meta
+                .modified()
+                .is_ok_and(|t| t.elapsed().unwrap_or_default().as_secs() < 30)
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok((label, elapsed)) = serde_json::from_slice::<(String, u64)>(&bytes) else {
+            continue;
+        };
+        age = age.max(
+            elapsed.saturating_add(
+                meta.modified()
+                    .unwrap()
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_secs(),
+            ),
+        );
+        *groups
+            .entry(
+                label
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("Working")
+                    .to_lowercase(),
+            )
+            .or_insert(0) += 1;
+        last = label;
+        count += 1;
+    }
+    if count == 0 {
+        return String::new();
+    }
+    let summary = if count == 1 {
+        last
+    } else {
+        groups
+            .into_iter()
+            .map(|(k, n)| format!("{n} {k}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "AGY Swarm · {count} active · {summary} · {}:{:02}",
+        age / 60,
+        age % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_status_replaces_and_groups() {
+        let dir = std::env::temp_dir().join(format!("rch-workers-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("1.json"), r#"["Reading a.rs",12]"#).unwrap();
+        assert!(worker_line(&dir).contains("Reading a.rs"));
+        std::fs::write(dir.join("1.json"), r#"["Editing a.rs",13]"#).unwrap();
+        std::fs::write(dir.join("2.json"), r#"["Reading b.rs",4]"#).unwrap();
+        assert!(worker_line(&dir).contains("2 active · 1 editing, 1 reading"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(worker_line(&dir).is_empty());
+    }
     #[test]
     fn direct_plan_ignores_swarm() {
         let data: serde_json::Value = serde_json::from_str(&payload(

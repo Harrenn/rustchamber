@@ -434,6 +434,7 @@ fn transcript(
                     approval_card(ui, p, request, index, pending.len(), &mut approvals);
                 }
                 app.ui.neon.render(ui,session_id);
+                if local && chat.busy { crate::simple::swarm_status(ui, session_id); }
                 tail_space(ui, session_id, area_rect, busy || agy_plan);
                 if pinned {
                     ui.scroll_to_cursor_animation(
