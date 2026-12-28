@@ -418,7 +418,8 @@ fn transcript(
                                 let answer=step.content.iter().filter_map(|p|if let Part::Text(t)=p{Some(t.text.as_str())}else{None}).collect::<Vec<_>>().join("\n");
                                 let request=turn.user.map(|u|u.text.as_str()).unwrap_or_default();
                                 let plan=format!("Request: {request}\nApproved plan:\n{answer}");
-                                app.ui.neon.start(ui.ctx().clone(),session_id.into(),step.id.clone(),dir.into(),plan,chat.session.permissions.clone());
+                                let policy=serde_json::json!({"rules":chat.session.permissions,"mode":chat.session.approval()});
+                                app.ui.neon.start(ui.ctx().clone(),session_id.into(),step.id.clone(),dir.into(),plan,Some(policy));
                             }
                         }
                     }
@@ -3486,6 +3487,9 @@ fn error_card(ui: &mut Ui, p: &Palette, md: &mut Markdown, title: Option<&str>, 
 }
 
 fn permission_title(action: &str) -> String {
+    if action == "agy_delegate" {
+        return "Delegate to AGY".into();
+    }
     let lower = action.to_ascii_lowercase();
     if lower.contains("bash")
         || lower.contains("shell")
@@ -3671,7 +3675,15 @@ pub(crate) fn approval_card(
                 }
             });
         });
-        if let Some(command) = &command {
+        if let Some(reason) = request.message.as_deref().filter(|s| s.starts_with("Safety:")) {
+            ui.label(reason);
+        }
+        if request.action == "agy_delegate" {
+            ui.label("Approve this sandboxed task. AGY cannot forward later prompts from headless mode.");
+            egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                ui.monospace(request.resources.join("\n"));
+            });
+        } else if let Some(command) = &command {
             let width = ui.available_width();
             egui::Frame::new()
                 .fill(p.code_bg)
@@ -3730,7 +3742,7 @@ pub(crate) fn approval_card(
             if approval_button(ui, p, "Allow once", "↵", ApprovalKind::Primary) {
                 decision = Some("once");
             }
-            if approval_button(
+            if request.action != "agy_delegate" && approval_button(
                 ui,
                 p,
                 "Allow in this session",

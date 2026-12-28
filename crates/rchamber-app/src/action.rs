@@ -50,7 +50,7 @@ pub enum Action {
         files: Vec<PromptFile>,
         model: Option<ModelRef>,
         agent: Option<String>,
-        allow_all: bool,
+        approval: String,
     },
     Send {
         swarm: bool,
@@ -93,7 +93,7 @@ pub enum Action {
     },
     SetSessionPermissions {
         id: String,
-        allow_all: bool,
+        approval: String,
     },
     MarkSessionViewed(String),
     MarkAllSessionsViewed(Vec<String>),

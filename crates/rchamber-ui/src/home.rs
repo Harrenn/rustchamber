@@ -1130,7 +1130,7 @@ fn submit(ui: &Ui, app: &mut RustChamber, text: &str, skill: bool) {
         files,
         model,
         agent,
-        allow_all: app.ui.home_allow_all,
+        approval: app.ui.home_approval.clone(),
     });
     if let Some(target) = app.ui.home_project.clone() {
         app.model.workspace_store.new_session_drafts.remove(&target);

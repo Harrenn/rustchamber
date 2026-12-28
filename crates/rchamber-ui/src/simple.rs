@@ -19,6 +19,7 @@ pub struct Options {
     pub model: String,
     pub limit: u8,
     pub neon_plan: bool,
+    pub safety: String,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -28,6 +29,7 @@ impl Default for Options {
             model: "gemini-helium-medium".into(),
             limit: 3,
             neon_plan: false,
+            safety: "chat".into(),
         }
     }
 }
@@ -113,6 +115,29 @@ pub fn settings(ui: &mut Ui, app: &mut RustChamber) {
         ui.ctx().data_mut(|d| d.insert_temp(id, filter));
     }
     ui.add_space(8.);
+    ui.strong("Safety reviewer");
+    egui::ComboBox::from_id_salt("safety-reviewer")
+        .selected_text(match s.safety.as_str() {
+            "chat" => "Current chat model",
+            "jev" => "Jev · OpenCode Zen",
+            model => model.trim_start_matches("model:"),
+        })
+        .show_ui(ui, |ui| {
+            changed |= ui
+                .selectable_value(&mut s.safety, "chat".into(), "Current chat model")
+                .changed();
+            changed |= ui
+                .selectable_value(&mut s.safety, "jev".into(), "Jev · OpenCode Zen")
+                .changed();
+            for m in app.model.enabled_models() {
+                let key = format!("{}/{}", m.provider_id, m.id);
+                changed |= ui
+                    .selectable_value(&mut s.safety, format!("model:{key}"), key)
+                    .changed();
+            }
+        });
+    ui.weak("Safety sends action details to this reviewer. Select Safety in the composer to apply your choice. Uncertain requests stay in chat.");
+    ui.add_space(8.);
     ui.strong("Plan");
     ui.horizontal_wrapped(|ui| {
         changed |= ui
@@ -132,6 +157,7 @@ pub struct Run {
     pub session: String,
     pub message: String,
     pub result: String,
+    policy: &'static str,
     stop: Arc<AtomicBool>,
     rx: Option<mpsc::Receiver<String>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -166,6 +192,15 @@ impl Run {
             session: sid,
             message: id,
             result: String::new(),
+            policy: match permissions
+                .as_ref()
+                .and_then(|v| v.get("mode"))
+                .and_then(|v| v.as_str())
+            {
+                Some("auto") => "Auto · sandbox only",
+                Some("ask" | "") | None => "Ask · review required",
+                _ => "Safety · sandbox only",
+            },
             stop: stop.clone(),
             rx: Some(rx),
             thread: None,
@@ -197,7 +232,7 @@ impl Run {
                 _ => {
                     ui.horizontal_wrapped(|ui| {
                         ui.spinner();
-                        ui.label("Neon Orchestrator · Implementing");
+                        ui.label(format!("Neon Orchestrator · Plan · {}", self.policy));
                         if ui.button("Stop").clicked() {
                             self.stop.store(true, Ordering::SeqCst);
                         }

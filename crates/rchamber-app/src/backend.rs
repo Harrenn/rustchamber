@@ -811,27 +811,23 @@ impl Inner {
                 files,
                 model,
                 agent,
-                allow_all,
+                approval,
             } => {
                 let directory = self.ssh_directory.clone().unwrap_or(directory);
-                let permissions = allow_all.then(|| {
-                    serde_json::json!([
-                        { "action": "*", "resource": "*", "effect": "allow" }
-                    ])
-                });
                 match client
                     .create_session(
                         &directory,
                         None,
                         agent.as_deref(),
                         model.as_ref(),
-                        permissions.as_ref(),
+                        None,
                     )
                     .await
                 {
                     Ok(mut session) => {
                         let id = session.id.clone();
                         mark_work_open(&mut session);
+                        session.metadata.as_mut().unwrap()["rchamberApproval"] = json!(approval);
                         if let Some(metadata) = session.metadata.clone()
                             && let Err(err) = client.update_session_metadata(&id, metadata).await
                         {
@@ -931,25 +927,33 @@ impl Inner {
                 self.set_session_metadata_flag(&client, &id, "work", work)
                     .await;
             }
-            Action::SetSessionPermissions { id, allow_all } => {
-                let permissions = if allow_all {
-                    serde_json::json!([
-                        { "action": "*", "resource": "*", "effect": "allow" }
-                    ])
-                } else {
-                    serde_json::json!([])
+            Action::SetSessionPermissions { id, approval } => {
+                let update = async {
+                    let session = client.get_session(&id).await?;
+                    let mut metadata = session.metadata.unwrap_or_else(|| json!({}));
+                    if !metadata.is_object() {
+                        return Err(ApiError::Decode("Invalid session metadata".into()));
+                    }
+                    metadata["rchamberApproval"] = json!(approval);
+                    client.update_session_metadata(&id, metadata).await?;
+                    // Remove only the old composer's wildcard. Keep saved rules and denials.
+                    if let Some(Value::Array(mut rules)) = session.permissions {
+                        let count = rules.len();
+                        rules.retain(|r| !(r["action"] == "*" && r["resource"] == "*" && r["effect"] == "allow"));
+                        if rules.len() != count {
+                            client.update_session_permissions(&id, &Value::Array(rules)).await?;
+                        }
+                    }
+                    Ok::<(), ApiError>(())
                 };
-                match client.update_session_permissions(&id, &permissions).await {
+                match update.await {
                     Ok(()) => {
                         self.audit(
                             "user",
                             "permission",
-                            format!(
-                                "Session permissions set to {}",
-                                if allow_all { "allow all" } else { "ask" }
-                            ),
-                            if allow_all { "allowed" } else { "updated" },
-                            json!({ "session": id, "allow_all": allow_all }),
+                            format!("Session permissions set to {approval}"),
+                            "updated",
+                            json!({ "session": id, "approval": approval }),
                         );
                         match client.get_session(&id).await {
                             Ok(session) => {

@@ -15,7 +15,7 @@ cp "$bin" "$app/Contents/MacOS/rchamber"
 cp -cR "$src/Resources/"{bin,AppIcon.icns,custom-agy} "$res/"
 cp -cR "$src/Resources/plugins/shims/agy" "$res/plugins/shims/"
 cp -R "$here/swarm" "$res/"
-cp "$here/permissions.mjs" "$res/"
+cp "$here/"{permissions,safety}.mjs "$res/"
 python3 - "$src/Resources/opencode-config.template.json" "$res" <<'PY'
 import json,sys,pathlib
 src,res=map(pathlib.Path,sys.argv[1:]);cfg=json.loads(src.read_text());
@@ -44,12 +44,28 @@ for path in (bridge,p):
     code=path.read_text()
     if '"--settings", opts.chatPolicy' in code: continue
     assert '...prepared.args];' in code and '              prompt: args.prompt,' in code
-    value='context.policy' if path==bridge else 'await sessionPolicy(ctx, context)'
+    value='context.policy' if path==bridge else 'policy'
     if path==p:
         code='import { sessionPolicy } from "../../../../permissions.mjs";\n'+code
+        marker='            const result = await runAgy({'
+        assert marker in code and 'return buildAgyV2ToolResult(result, args);' in code
+        code=code.replace(marker, '''            let policy;
+            try { policy = await sessionPolicy(ctx, context, args); }
+            catch (e) {
+              return {content: e?.message?.startsWith("AGY blocked:") ? e.message : "AGY delegation denied or unavailable. Do not retry without user approval.", metadata:{error:true}};
+            }
+'''+marker,1).replace('return buildAgyV2ToolResult(result, args);','''const output = buildAgyV2ToolResult(result, args);
+            const settings = JSON.parse(policy);
+            const label = settings.agentMode === "auto" ? "Auto" : settings.toolPermission === "proceed-in-sandbox" ? "Sandbox approved" : "Review";
+            output.content = `AGY · ${label} · sandbox enabled\\n${output.content}`;
+            return output;''',1)
     code=code.replace('              prompt: args.prompt,',f'              chatPolicy: {value},\n              prompt: args.prompt,',1)
     code=code.replace('...prepared.args];','"--settings", opts.chatPolicy, ...prepared.args];',1)
     path.write_text(code)
+shim=res/'plugins/shims/agy/index.js'
+source=shim.read_text()
+assert 'setup: agy.setup,' in source
+shim.write_text('import { registerSafety } from "../../../safety.mjs";\n'+source.replace('setup: agy.setup,', 'async setup(ctx) { await registerSafety(ctx); await agy.setup(ctx); },'))
 PY
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"

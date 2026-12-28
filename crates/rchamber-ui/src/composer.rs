@@ -752,7 +752,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         } else {
             (false, false, false)
         };
-        let decision = if always || command {
+        let decision = if (always || command) && request.action != "agy_delegate" {
             Some("always")
         } else if once || plain {
             Some("once")
@@ -1113,7 +1113,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                     files,
                     model,
                     agent,
-                    allow_all: app.ui.home_allow_all,
+                    approval: app.ui.home_approval.clone(),
                 });
                 draft.clear();
             } else if let Some(id) = &session_id {
@@ -1772,14 +1772,12 @@ fn composer_footer(
                     .as_ref()
                     .map(|chat| chat.pending.len())
                     .unwrap_or(0);
-                let allow_all = if home {
-                    app.ui.home_allow_all
+                let approval = if home {
+                    app.ui.home_approval.clone()
                 } else {
-                    app.model
-                        .active
-                        .as_ref()
-                        .is_some_and(|chat| chat.session.allows_all())
+                    app.model.active.as_ref().map(|chat| chat.session.approval().to_owned()).unwrap_or_default()
                 };
+                let allow_all = approval == "auto";
                 let reserved = if compact {
                     (FOOTER_BUTTON + FOOTER_GROUP_GAP) * 3.0
                 } else {
@@ -1814,10 +1812,10 @@ fn composer_footer(
                         }
                         ActionChoice::None => {}
                     }
-                    let label = if allow_all {
-                        "Allow all in session"
-                    } else {
-                        "Ask before tools"
+                    let (label, next, hint) = match approval.as_str() {
+                        "auto" => ("Auto", "ask".to_string(), "Automatically approve requests. Click for Ask."),
+                        "" | "ask" => ("Ask", app.settings.simple.safety.clone(), "Review permission requests. Click for Safety."),
+                        _ => ("Safety", "auto".to_string(), "Review risky or uncertain actions. Click for Auto."),
                     };
                     let shield = if compact {
                         permission_icon(ui, p, allow_all, pending > 0)
@@ -1825,33 +1823,24 @@ fn composer_footer(
                         permission_pill(ui, p, label, allow_all, pending > 0)
                     };
                     if shield
-                        .on_hover_text(if allow_all {
-                            "Tools run immediately inside this workspace. Click to ask before every tool."
-                        } else {
-                            "Shell commands, file edits outside the workspace, and network calls require approval."
-                        })
+                        .on_hover_text(format!("{label}: {hint}"))
                         .clicked()
                     {
-                        let next = !allow_all;
                         if home {
-                            app.ui.home_allow_all = next;
+                            app.ui.home_approval = next.clone();
                         } else if let Some(chat) = &app.model.active {
                             actions.push(Action::SetSessionPermissions {
                                 id: chat.session.id.clone(),
-                                allow_all: next,
+                                approval: next.clone(),
                             });
                         }
                         app.model.toast(
-                            if next {
+                            if next == "auto" {
                                 rchamber_app::ToastKind::Warning
                             } else {
                                 rchamber_app::ToastKind::Info
                             },
-                            if next {
-                                "Permissions: allow all for this session"
-                            } else {
-                                "Permissions: ask always"
-                            },
+                            format!("Permissions: {next}"),
                         );
                     }
                     if busy && can_send {

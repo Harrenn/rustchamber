@@ -376,7 +376,7 @@ pub struct UiState {
     pub home_project: Option<String>,
     pub home_project_menu: bool,
     pub home_project_query: String,
-    pub home_allow_all: bool,
+    pub home_approval: String,
     pub home_session: bool,
     pub focus_home_composer: bool,
     pub connection_dialog: Option<ConnectionDialogState>,
@@ -654,7 +654,7 @@ impl RustChamber {
             .cloned()
             .unwrap_or_default();
         ui.home_project = Some(initial_target);
-        ui.home_allow_all = false;
+        ui.home_approval.clear();
         if let Ok(draft) = std::env::var("RCHAMBER_DRAFT") {
             ui.home_draft = draft;
             model.composer_focus = true;

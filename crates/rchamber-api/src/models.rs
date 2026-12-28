@@ -95,6 +95,12 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn approval(&self) -> &str {
+        if self.allows_all() { return "auto"; }
+        self.metadata.as_ref().and_then(|m| m.get("rchamberApproval"))
+            .and_then(Value::as_str).unwrap_or("ask")
+    }
+
     pub fn title(&self) -> &str {
         self.title
             .as_deref()
